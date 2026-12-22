@@ -137,6 +137,7 @@ the ambient ring effects. [PROVENANCE.md](PROVENANCE.md) lists them.
 | `installer/` | The TWRP zips' source, their build script and tools, and the installation guide |
 | `tools/` | Developer tools; see [tools/README.md](tools/README.md) |
 | `docs/HARDWARE.md` | What is inside the Echo and how each part is supported |
+| `docs/MUSE-GADGET.md` | Running Meta's Muse gadget SDK (voice, Action button) on biscuit |
 
 The kernel is also published as a git tree:
 [`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r247),
