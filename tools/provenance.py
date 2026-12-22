@@ -152,8 +152,16 @@ FOREIGN = [
      "source release, modified: of its 159 C sources and headers, 133 are "
      "unchanged, 24 "
      "were changed for Linux 7.0, 2 are new, and the Kconfig and Makefile "
-     "were written for this port. Branch biscuit-r243 of liamtw22/linux-mtk "
-     "commits Amazon's original files first and this port's changes on top"),
+     "were written for this port. Branch biscuit-r247 of liamtw22/linux-mtk "
+     "commits Amazon's original files first, this port's changes on top, and "
+     "then the change in mt6625l-report-local-disconnect.diff"),
+    ("`device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff`",
+     "GPL-2.0",
+     "this project's change to two files of the MT6625L driver above "
+     "(`mtk_compat.h` and `os/linux/gl_cfg80211.c`, already counted among "
+     "the new and the changed files), so that the driver reports a "
+     "disconnect that user space asked for; the kernel APKBUILD's prepare() "
+     "applies it to the copied driver (since r247)"),
     ("`lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt`",
      "Apache-2.0",
      "OHF-Voice/linux-voice-assistant at b0c53c41c11e, as the -voice package "
@@ -185,7 +193,8 @@ FOREIGN = [
      "GPL-3.0 (pmaports' licence)",
      "patches against postmarketOS pmaports 1ab5c4ed7. 0002 changes "
      "boot-deploy (GPL-2.0-or-later) and is the source of the image's "
-     "boot-deploy 0.24.0-r1; 0003 changes postmarketos-zram "
+     "boot-deploy 0.25.0-r10 (since v1.0.1; 0.24.0-r1 in v1.0); 0003 "
+     "changes postmarketos-zram "
      "(GPL-3.0-or-later); 0001 only deletes upstream files, which keep "
      "their licences and authors"),
 ]
@@ -540,8 +549,12 @@ def main():
     w("")
     w("The kernel itself is downloaded at build time from")
     w("`https://github.com/bengris32/linux-mtk` at the pinned commit; the")
-    w("patches, the driver tarball and that commit together are the source of")
-    w("the published `linux-amazon-biscuit` package.")
+    w("patches, the driver tarball, the driver change")
+    w("`mt6625l-report-local-disconnect.diff` and that commit together are the")
+    w("source of the published `linux-amazon-biscuit` package.")
+    w("")
+    w("Some contributed changes were written with AI assistance, as their")
+    w("commit trailers say.")
     w("")
 
     w("## Summary of copyleft obligations")

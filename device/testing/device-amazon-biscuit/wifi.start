@@ -19,8 +19,27 @@
 # development host, so it retries rather than giving up.
 
 CONF=/etc/wpa_supplicant/wpa_supplicant.conf
+# A network setup saved to be tried at this start (biscuit-setup.sh
+# trial_restart): its one-shot marker, and the guard held while it is tried.
+TRIAL=/opt/persist/wifi-trial
+GUARD=/run/wifi-trial.active
+# A network the settings page saved to be tried at this start
+# (biscuit-netcfg.py, the restart path) has the same marker, its first line
+# "page" (setup's reads "setup"), and this record of how the change ended,
+# which the page shows. No network name in either: both are on the persist
+# partition, outside the saved file.
+TRIAL_RESULT=/opt/persist/wifi-trial.result
+# Written when a page trial failed and its restart is asked for; the restart
+# takes it (tmpfs). The settings page refuses a new change meanwhile.
+TRIAL_RESTART=/run/wifi-trial.restart
+NETCFG=/usr/bin/biscuit-netcfg.py
+# Held by a running setup session (biscuit-setup.sh LOCKDIR).
+SETUP_LOCK=/run/biscuit-setup.lock
 IFACE=wlan0
 LOG=/var/log/wifi-start.log
+# Readable by root and the wheel group only. (A > or >> redirection keeps an
+# existing file's mode.)
+{ touch "$LOG"; chmod 640 "$LOG"; chgrp wheel "$LOG"; } 2>/dev/null
 ATTEMPTS=4
 
 log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
@@ -49,7 +68,46 @@ if [ -r /opt/persist/led-anim.env ]; then
 fi
 WIFI_ANIM=${LED_wifi_connecting:-act_wifi_connecting}
 WIFI_ERR_ANIM=${LED_wifi_error:-act_wifi_error}
+SETUP_OK_ANIM=${LED_setup_success:-act_setup_success}
 have_ip() { ip -o -4 addr show "$IFACE" 2>/dev/null | grep -q "inet "; }
+
+# wlan0's DHCP client is owned by biscuit-wlan-dhcp: a client that stays and
+# renews, one at a time, and a listener that asks for a new lease when the
+# station joins another network. "start" waits for a lease and exits 1 with
+# nothing left running when none comes, so an attempt still counts only with
+# an address and a failed one leaves no client behind (the -b of the call it
+# replaces left one in the background).
+#
+# Its way back: with the helper missing (or not executable) this does exactly
+# what the script did before it existed. With the helper failing in any other
+# way than "no lease" any client and listener it may have left are ended and
+# the old call is made, so that a broken helper cannot keep an Echo off its
+# network and send it to setup mode, whose join uses the same helper. "No
+# lease" (1) and "done" (0) count only with the verdict line the helper prints
+# last ("dhcp-done STATUS"): an empty or cut-short file also exits 0, having
+# done nothing.
+DHCP=/usr/libexec/biscuit-wlan-dhcp
+wlan_dhcp() { # start|start-bg|stop
+	if [ -x "$DHCP" ]; then
+		_out=$("$DHCP" "$1" </dev/null 2>/dev/null)
+		_dr=$?
+		case $_dr in
+		0|1)
+			case "$_out" in
+			*"dhcp-done $_dr") return $_dr ;;
+			esac
+			log "biscuit-wlan-dhcp $1 ended without its verdict (status $_dr); running udhcpc as before" ;;
+		*) log "biscuit-wlan-dhcp $1 failed (status $_dr); running udhcpc as before" ;;
+		esac
+		pkill -f "wpa_cli -i $IFACE -a $DHCP" 2>/dev/null
+		pkill -f "udhcpc -i $IFACE" 2>/dev/null
+	fi
+	case "$1" in
+	stop) pkill -f "udhcpc -i $IFACE" 2>/dev/null ;;
+	*) udhcpc -i $IFACE -b -q -t 4 -T 3 >/dev/null 2>&1 ;;
+	esac
+	return 0
+}
 
 # Hand over to first-boot setup mode.
 #
@@ -212,6 +270,219 @@ if [ -e "$BT_NOW" ]; then
 	fi
 fi
 
+# A network to try at this start comes from setup (the marker's first line is
+# "setup") or from the settings page ("page", then "action=join", "select" or
+# "forget"; biscuit-netcfg.py's restart path). The page's trial is the one
+# below with two differences: a network that works gets the kept ones back
+# below it (page_kept) instead of replacing them, and the outcome is recorded
+# in $TRIAL_RESULT for the page, also when the trial is not made or a power cut
+# ended it. Anything but "page" is setup's, which is tried as before.
+trial_from=setup
+TRIAL_WHAT="the network setup saved"
+page_why=interrupted
+_mark=$(sed -n '1p' "$TRIAL" 2>/dev/null)
+trial_act=$(sed -n 's/^action=\([a-z]*\)$/\1/p' "$TRIAL" 2>/dev/null)
+case "$_mark" in
+page)
+	trial_from=page
+	TRIAL_WHAT="the network the settings page saved"
+	case "$trial_act" in
+	join|select|forget) ;;
+	*) trial_act=join ;;
+	esac ;;
+esac
+# The record, rewritten whole: page_result RESULT REASON.
+page_result() {
+	_pa=$(sed -n 's/^action=\([a-z]*\)$/\1/p' "$TRIAL_RESULT" 2>/dev/null)
+	( umask 077
+	  printf 'origin=page\naction=%s\nresult=%s\nreason=%s\n' "${_pa:-$trial_act}" "$1" "$2" \
+		> "$TRIAL_RESULT.tmp" ) 2>/dev/null &&
+		mv -f "$TRIAL_RESULT.tmp" "$TRIAL_RESULT"
+	sync
+}
+
+# A setup join a power cut interrupted leaves the new, unproven network in
+# $CONF and the one that worked in $CONF.prev (biscuit-setup.sh join()).
+#
+# With $TRIAL too, setup restarted the Echo to try the new network here, on a
+# fresh driver, because the station was still linked (see sta_held there). The
+# marker is used up before the try, so a power cut during it leaves the case
+# above and the next start puts the network that worked back. The new one is
+# tried alone, in attempt 1 only: an address keeps it (trial_kept), anything
+# else puts $CONF.prev back and restarts once (trial_failed). Not when this
+# start asks for setup, nor when the marker cannot be removed: then as without
+# it. $GUARD, written first, keeps setup out until $CONF.prev is dealt with.
+# A setup session already holding its lock counts as setup asked for: setup
+# takes its lock before it reads the guard, and this writes the guard before
+# it looks for the lock, so one of the two always sees the other.
+trial=no
+KEPT=$CONF.prev
+restored=no
+if [ -f "$CONF.prev" ]; then
+	_owner=$(cat /opt/persist/provisioned 2>/dev/null)
+	if [ -e "$TRIAL" ] && [ -n "$_owner" ] && id "$_owner" >/dev/null 2>&1 &&
+		grep -q '^network=' "$CONF" 2>/dev/null &&
+		echo $$ > "$GUARD.tmp" && mv -f "$GUARD.tmp" "$GUARD" &&
+		[ ! -d "$SETUP_LOCK" ] &&
+		rm -f "$TRIAL" && sync && [ ! -e "$TRIAL" ]; then
+		trial=yes
+		trap 'rm -f "$GUARD"' EXIT
+		trap 'exit 143' INT TERM
+		if [ "$trial_from" = page ]; then
+			page_result trying ""
+			log "trying the network the settings page saved, alone and once ($(grep -c '^network=' "$CONF") network block in the file); the ones that worked are kept"
+		else
+			log "trying the network setup saved, alone and once; the one that worked is kept"
+		fi
+	else
+		rm -f "$GUARD" "$GUARD.tmp" 2>/dev/null
+		if [ -e "$TRIAL" ]; then
+			rm -f "$TRIAL" && sync
+			page_why=not_tried
+			log "not trying $TRIAL_WHAT: setup is asked for at this start, or its marker could not be removed"
+		fi
+		if mv -f "$CONF.prev" "$CONF"; then
+			chmod 600 "$CONF"
+			restored=yes
+			log "restored the saved network an interrupted setup join left behind"
+		else
+			# A store that cannot be written (read-only): this start runs on
+			# the kept file where it is, rather than on the file beside it,
+			# which holds a network that was never proven.
+			CONF=$KEPT
+			log "could not put back the saved network an interrupted join left behind; this start uses it where it is"
+		fi
+	fi
+elif [ -e "$TRIAL" ]; then
+	rm -f "$TRIAL"
+	page_why=not_tried
+	log "removed a trial marker with no kept network beside it"
+fi
+# The page's record, for a start that makes no page trial. A page change this
+# start does not try (or a power cut ended): the kept networks are what the
+# file holds now, and the page says so. A setup trial at this start counts as
+# not tried: setup put the page's kept file back and saved its own.
+if [ "$trial" = no ] || [ "$trial_from" = setup ]; then
+	[ "$trial" = yes ] && page_why=not_tried
+	case "$(sed -n 's/^result=//p' "$TRIAL_RESULT" 2>/dev/null)" in
+	pending|trying)
+		page_result failed "$page_why"
+		log "the Wi-Fi change made on the settings page was not completed ($page_why); the saved networks are the ones it kept" ;;
+	saved)
+		# The merge had saved when a power cut came: kept unless the kept
+		# file was still there, and has just been put back over it (or a
+		# setup session did that before its own trial).
+		if [ "$restored" = yes ] || [ "$trial" = yes ]; then
+			page_result failed interrupted
+			log "the Wi-Fi change made on the settings page was cut off after it was saved; the saved networks are the ones it kept"
+		else
+			page_result joined ""
+			log "the Wi-Fi change made on the settings page was saved before a power cut; it stays"
+		fi ;;
+	unsaved)
+		# The kept networks could not be put back below the new one, so
+		# the kept file went back over it (here, or by a setup session):
+		# the change did not stay.
+		if [ ! -e "$KEPT" ]; then
+			page_result failed merge
+			log "the Wi-Fi change made on the settings page did not stay: the networks that were kept are back, without the new one"
+		fi ;;
+	esac
+fi
+
+# After a page trial that got an address: biscuit-netcfg.py puts the kept
+# networks back in the running supplicant below the one tried, saves, sets
+# the file back to 0600 and removes $CONF.prev only once SAVE_CONFIG answered
+# OK; it prints "merge-done 0" last when all of that was done. Anything else
+# leaves $CONF.prev, which the next start puts back: the Echo stays on the
+# new network until then, and the record says it was not saved. Through the
+# control socket, not wpa_cli, because the kept networks' keys would be on
+# wpa_cli's command line.
+page_kept() {
+	_mo=$(python3 -I "$NETCFG" wifi-trial-merge "$trial_act" </dev/null 2>/dev/null)
+	_mr=$?
+	_ok=no
+	case "$_mo" in
+	*"merge-done 0") [ $_mr -eq 0 ] && _ok=yes ;;
+	esac
+	chmod 600 "$CONF" 2>/dev/null
+	if [ "$_ok" = yes ]; then
+		page_result joined ""
+		log "$TRIAL_WHAT works; the networks that were kept are back below it, and saved"
+	else
+		_mw=$(printf '%s\n' "$_mo" | sed -n 's/^merge-done [0-9]* \([a-z_]*\).*/\1/p' | tail -n 1)
+		page_result unsaved "merge"
+		log "$TRIAL_WHAT works, but the networks that were kept could not be put back (${_mw:-status $_mr}); the next start puts them back"
+	fi
+	rm -f "$GUARD"
+}
+
+trial_kept() {
+	if [ "$trial_from" = page ]; then
+		page_kept
+		return 0
+	fi
+	rm -f "$CONF.prev" && sync ||
+		log "could not remove $CONF.prev; the next start puts it back"
+	rm -f "$GUARD"
+	log "the network setup saved works; it replaces the one that was kept"
+	# What setup's page promised for a network that connects; that session
+	# ended at the restart, before it could play it.
+	ring "play $SETUP_OK_ANIM 4"
+	earcon setup_success
+}
+
+# The try can leave the driver holding its link, which only a restart clears,
+# so the network that worked is joined after one, on a fresh driver. The
+# marker is gone, so this is the only one. Made by a detached waiter: it waits
+# for a running package job (up to 10 min) and makes the settings page's
+# restart checks, and this runs inside the "local" service's start. Until then,
+# or if a restart is not allowed, the supplicant and the DHCP client run on the
+# restored file, so that nothing saves the tried network over it.
+trial_failed() { # WHY [REASON for the page's record]
+	log "attempt 1: $TRIAL_WHAT did not connect ($1)"
+	pkill wpa_supplicant
+	# The client and the listener of the trial, if any (where udhcpc was
+	# ended before).
+	wlan_dhcp stop
+	sleep 2
+	# Until the old one has exited and let go of its control socket, a new
+	# supplicant does not start.
+	_i=0
+	while pgrep wpa_supplicant >/dev/null 2>&1 && [ $_i -lt 10 ]; do
+		sleep 1
+		_i=$((_i + 1))
+	done
+	if mv -f "$CONF.prev" "$CONF"; then
+		chmod 600 "$CONF"
+		log "the one that worked is back"
+	else
+		# The supplicant started below runs on the kept file where it is,
+		# not on the network that just failed.
+		CONF=$KEPT
+		log "could not put back the one that worked; it is used where it is, and the next start puts it back"
+	fi
+	sync
+	if [ "$trial_from" = page ]; then
+		page_result failed "${2:-no_join}"
+		# Until the restart: the settings page refuses a new change.
+		{ : > "$TRIAL_RESTART"; } 2>/dev/null
+	fi
+	rm -f "$GUARD"
+	ring "stop $WIFI_ANIM"
+	ring "play $WIFI_ERR_ANIM 4"
+	if [ -x /usr/bin/biscuit-setup.sh ]; then
+		setsid /usr/bin/biscuit-setup.sh reboot-checked "$TRIAL_WHAT did not connect" \
+			</dev/null >/dev/null 2>&1 &
+		log "restarting once the settings page's restart checks allow it (biscuit-setup.log)"
+	else
+		log "biscuit-setup.sh is not installed; a restart is needed"
+	fi
+	wpa_supplicant -B -i $IFACE -c "$CONF" -D nl80211 >/dev/null 2>&1
+	wlan_dhcp start-bg
+	exit 0
+}
+
 # Association needs a configured network; loading the driver does not, and is
 # deliberately done first. wifi.start used to return here before touching the
 # module, so a freshly flashed device did not load the driver until the user
@@ -318,13 +589,18 @@ while [ $attempt -le $ATTEMPTS ]; do
 	if [ "$state" = "COMPLETED" ]; then
 		bssid=$(wpa_cli -i $IFACE status 2>/dev/null | sed -n 's/^bssid=//p')
 		freq=$(wpa_cli -i $IFACE status 2>/dev/null | sed -n 's/^freq=//p')
-		udhcpc -i $IFACE -b -q -t 4 -T 3 >/dev/null 2>&1
+		# Up to four discovers three seconds apart, as before. A server that
+		# needs longer fails the attempt: no client is left asking in the
+		# background (see wlan_dhcp).
+		wlan_dhcp start
 
 		if have_ip; then
 			log "up: $(ip -o -4 addr show $IFACE | awk '{print $4}') bssid=$bssid freq=$freq attempt=$attempt"
 			ring "stop $WIFI_ANIM"
+			[ "$trial" = yes ] && trial_kept
 			exit 0
 		fi
+		[ "$trial" = yes ] && trial_failed "associated, but no address" no_address
 
 		# Associated but no address: this BSS is not usable. Blacklist it so
 		# the next attempt picks a different one, rather than looping onto
@@ -351,6 +627,7 @@ while [ $attempt -le $ATTEMPTS ]; do
 		# A wedged supplicant nearly always clears by restarting the supplicant
 		# alone, which keeps the interface up, so that is tried first and the
 		# driver reload is held back for the last attempt.
+		[ "$trial" = yes ] && trial_failed "not connected (state=$state)" no_join
 		pkill wpa_supplicant
 		sleep 2
 		if [ $attempt -lt $ATTEMPTS ]; then
@@ -394,6 +671,13 @@ if [ -d /sys/class/net/$IFACE ]; then
 	ip link set $IFACE up 2>/dev/null
 	pgrep wpa_supplicant >/dev/null 2>&1 || \
 		wpa_supplicant -B -i $IFACE -c "$CONF" -D nl80211 >/dev/null 2>&1
+	# And a DHCP client with its listener, so that a network this supplicant
+	# joins beside setup mode (a router that comes back, a slow DHCP server)
+	# gives an address. Detached: setup is not held up while it asks. Without
+	# the helper, nothing, as before.
+	if [ -x "$DHCP" ]; then
+		setsid "$DHCP" start-bg </dev/null >/dev/null 2>&1 &
+	fi
 fi
 
 enter_setup "saved credentials failed after $ATTEMPTS attempts"

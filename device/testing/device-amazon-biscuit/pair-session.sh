@@ -86,7 +86,7 @@ earcon() { /usr/bin/biscuit-earcon "$1" >/dev/null 2>&1 || true; }
 # The sound that goes with the animation, resolved from the same
 # activity->sound table. Silent no-op and always true, so audio can
 # never be the thing that fails a boot, a Wi-Fi bring-up or a setup.
-trap 'ring "stop $PAIR_ANIM"; rm -f /run/biscuit-pairing; bluetoothctl discoverable off >/dev/null 2>&1; bluetoothctl pairable off >/dev/null 2>&1' INT TERM
+trap 'ring "stop $PAIR_ANIM"; rm -f /run/biscuit-pairing /run/biscuit-pairing.before; bluetoothctl discoverable off >/dev/null 2>&1; bluetoothctl pairable off >/dev/null 2>&1' INT TERM
 
 pkill -f pair-window.sh 2>/dev/null || true
 pkill bluetoothctl 2>/dev/null || true
@@ -96,8 +96,34 @@ rm -f "$PIPE"
 mkfifo "$PIPE"
 nohup sh -c "sleep 3600 > $PIPE" >/dev/null 2>&1 &
 
+# Readable by root and the wheel group only. (A > redirection keeps an existing
+# file's mode.)
+{ touch "$LOG"; chmod 640 "$LOG"; chgrp wheel "$LOG"; } 2>/dev/null || true
 nohup bluetoothctl --agent "$CAP" < "$PIPE" > "$LOG" 2>&1 &
 sleep 2
+
+# Bonds that exist before the window opens. Only bonds made in it are
+# trusted, here and in biscuit-btaudio; a device being re-paired ($PEER) is
+# removed below, so it is left out. If they cannot be listed no window is
+# opened: an empty list would make every bond a new one. (|| true: this
+# script runs under set -e, and the last grep finds nothing to print when
+# there are no bonds.)
+if ! timeout 10 bluetoothctl devices Paired > /run/biscuit-pairing.paired 2>/dev/null; then
+	rm -f /run/biscuit-pairing.paired
+	pkill bluetoothctl 2>/dev/null || true
+	timeout 10 bluetoothctl pairable off >/dev/null 2>&1 || true
+	echo "could not list the paired devices; no pairing window opened" >&2
+	exit 1
+fi
+awk '$1 == "Device" { print $2 }' /run/biscuit-pairing.paired |
+	grep -E '^([0-9A-F]{2}:){5}[0-9A-F]{2}$' | grep -vixF "${PEER:-none}" > /run/biscuit-pairing.before || true
+rm -f /run/biscuit-pairing.paired
+
+# A marker other services can see. biscuit-btaudio only trusts new bonds while
+# this exists, so the window is what authorises a new device rather than mere
+# proximity. It comes before pairing opens: biscuit-btaudio closes pairing
+# whenever it finds the adapter pairable with no marker.
+: > /run/biscuit-pairing
 
 {
 	printf 'power on\n'
@@ -112,11 +138,6 @@ sleep 2
 	printf 'discoverable on\n'
 } > "$PIPE"
 
-# A marker other services can see. biscuit-btaudio only auto-trusts while this
-# exists, so the window is what authorises a new device rather than mere
-# proximity.
-: > /run/biscuit-pairing
-
 sleep 2
 # Was 666. Root is the only writer - see the PIPE comment above - and this FIFO
 # is bluetoothctl's stdin, so anything writable by others is a command channel
@@ -126,7 +147,8 @@ chmod 600 "$PIPE"
 ring "play $PAIR_ANIM"
 earcon bt_pairing
 
-# Trust whatever pairs, for three minutes.
+# Trust what pairs in the window, for three minutes: a bond that was not in the
+# list taken when it opened.
 #
 # Pairing itself always worked - btmon confirms Simple Pairing Complete, a Link
 # Key Notification and Encryption Change, all successful. What failed was the
@@ -144,15 +166,18 @@ earcon bt_pairing
 setsid sh -c '
 	i=0
 	while [ "$i" -lt "$WINDOW_S" ]; do
-		bluetoothctl devices Paired 2>/dev/null | while read -r _ addr _; do
-			[ -n "$addr" ] || continue
-			if ! bluetoothctl info "$addr" 2>/dev/null | grep -q "Trusted: yes"; then
-				bluetoothctl trust "$addr" >/dev/null 2>&1
-				# Paired: the window has done its job, retire the animation
-				# and let btconnect take over.
-				[ -p /run/biscuit-ring/control ] &&
-					echo "stop $PAIR_ANIM" > /run/biscuit-ring/control 2>/dev/null
-			fi
+		# The window was closed early (the marker went), or the list of the
+		# bonds made before it is gone: nothing more is trusted.
+		[ -e /run/biscuit-pairing ] && before=$(cat /run/biscuit-pairing.before 2>/dev/null) || break
+		for addr in $(bluetoothctl devices Paired 2>/dev/null | awk "\$1 == \"Device\" { print \$2 }" |
+				grep -E "^([0-9A-F]{2}:){5}[0-9A-F]{2}\$"); do
+			printf "%s\n" "$before" | grep -qxF "$addr" && continue
+			grep -qsx "Trusted=true" /var/lib/bluetooth/*/"$addr"/info && continue
+			bluetoothctl trust "$addr" >/dev/null 2>&1
+			# Paired: the window has done its job, retire the animation
+			# and let btconnect take over.
+			[ -p /run/biscuit-ring/control ] &&
+				echo "stop $PAIR_ANIM" > /run/biscuit-ring/control 2>/dev/null
 		done
 		i=$((i + 1))
 		sleep 1
@@ -164,7 +189,7 @@ setsid sh -c '
 	# open with nothing to notice.
 	# Marker first: biscuit-btaudio only re-asserts discoverability
 	# while it exists, so clearing the adapter first would race it.
-	rm -f /run/biscuit-pairing
+	rm -f /run/biscuit-pairing /run/biscuit-pairing.before
 	bluetoothctl discoverable off >/dev/null 2>&1
 	bluetoothctl pairable off >/dev/null 2>&1
 ' </dev/null >/dev/null 2>&1 &

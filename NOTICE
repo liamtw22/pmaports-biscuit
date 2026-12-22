@@ -13,15 +13,17 @@ The full licence texts are in `LICENSES/`.
 
 | Part | Licence | Origin |
 |---|---|---|
-| Everything not listed below: `device/testing/device-amazon-biscuit/` scripts, services, DSP, web UI, `tools/`, the APKBUILDs, `installer/` except its two binaries | MIT (`LICENSE`) | this project |
+| Everything not listed below: `device/testing/device-amazon-biscuit/` scripts, services, DSP, web UI, `tools/`, the APKBUILDs, `installer/` except its binaries | MIT (`LICENSE`) | this project |
 | `base-pmaports/*.patch` | pmaports' own licence, GPL-3.0 (`LICENSES/GPL-3.0.txt`), for the aport files; see below for the software they touch | patches against postmarketOS pmaports at `1ab5c4ed7`, by this project |
 | `device/testing/device-amazon-biscuit/pulse-daemon-biscuit.conf`, `pulse-default-biscuit.pa` | MIT | copied unchanged from pmaports' `device/archived/device-amazon-biscuit` (postmarketOS contributors) |
 | `device/testing/device-amazon-biscuit/deviceinfo`, `ucm2/HiFi.conf`, `ucm2/mt8163_biscuit.conf`, and the APKBUILD's skeleton | MIT | started from the same archived pmaports package (postmarketOS contributors) and extended by this project |
 | `installer/zip/bin/busybox` | GPL-2.0-only | Alpine Linux's `busybox-static` 1.38.0-r7, unmodified; `installer/NOTICE` gives its source |
 | `installer/zip/bin/biscuit-tool` | MIT, with zlib, musl and libgcc linked in | built from `installer/zip/biscuit-tool.c`; `installer/NOTICE` lists the linked code |
+| `installer/zip/boot-repair/rfs/` (the boot repair zip's root filesystem reader: `bin/debugfs` and nine libraries) | each file its own: debugfs GPL-2.0, libext2fs and libe2p LGPL-2.0, libblkid LGPL-2.1-or-later, libuuid BSD-3-Clause, libss, libcom_err and libeconf MIT-style, musl MIT, libgcc_s GPL-3.0-or-later with the GCC Runtime Library Exception | Alpine Linux's e2fsprogs 1.47.4, util-linux 2.42.4, libeconf 0.8.4, gcc 15.2.0 and musl 1.2.6 armv7 packages, unmodified; `installer/zip/boot-repair/NOTICE.rootfs-reader` gives each package, its source and the licence texts |
 | `device/testing/linux-amazon-biscuit/*.patch` (the 109 patches the kernel APKBUILD applies) | GPL-2.0-only | this project's patches against the kernel below |
 | The kernel they apply to | GPL-2.0-only | `bengris32/linux-mtk`, branch `mt8163/7.0`, commit `20951722df6ae1f6fecbfcea0a7d585118a06f3f` (a 7.0-rc6 kernel), downloaded at build time |
 | `device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL kernel source release for the MT8163 (3.18 kernel), **modified** - see below |
+| `device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff` | GPL-2.0 | this project's change to two files of that driver, applied by the kernel APKBUILD - see below |
 | `device/testing/device-amazon-biscuit/lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt` | Apache-2.0 | OHF-Voice/linux-voice-assistant at `b0c53c41c11e`, **modified**; two files are new - see below |
 | `device/testing/device-amazon-biscuit/sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli (`22b9ff308afe`) and aiosendspin 6.0.5 |
 | `device/testing/device-amazon-biscuit/btproxy/api_pb2.py`, `api_options_pb2.py` | MIT, Copyright (c) 2018 Otto Winter | copied unmodified from aioesphomeapi 45.3.1; full notice in `btproxy/__init__.py` |
@@ -33,26 +35,33 @@ Makefile. Compared with the driver in Amazon's release
 (`kernel/mediatek/mt8163/3.18_hl/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan`),
 133 files are unchanged, 24 were changed by this project to build and run on a
 Linux 7.0 kernel, and two are new (`mtk_compat.h`, `os/linux/consys_glue.c`).
-The Kconfig and Makefile were written for this port. It is distributed under
-the GPL like the original, and the patches, the tarball and the kernel source
-together are the corresponding source of the published kernel package. In the
-published kernel tree, branch `biscuit-r243` of `liamtw22/linux-mtk`, the
-driver arrives in two commits: first MediaTek's driver exactly as Amazon's
-release has it, then this port's changes to it as a separate commit, so the
-changes can be read as one diff. The release also carries the kernel's
-complete source as `linux-amazon-biscuit-r243-source.tar.gz`.
+The Kconfig and Makefile were written for this port. Since kernel r247 the
+APKBUILD also applies `mt6625l-report-local-disconnect.diff` to the copied
+driver: it changes one of the 24 changed files (`os/linux/gl_cfg80211.c`) and
+one of the new ones (`mtk_compat.h`) so that the driver reports a disconnect
+that user space asked for, and the counts above stay as they are. It is
+distributed under the GPL like the original, and the patches, the tarball,
+that `.diff` and the kernel source together are the corresponding source of
+the published kernel package. In the published kernel tree, branch
+`biscuit-r247` of `liamtw22/linux-mtk`, the driver arrives in three commits:
+first MediaTek's driver exactly as Amazon's release has it, then this port's
+changes to it, then the change in `mt6625l-report-local-disconnect.diff`, so
+the changes can be read as one diff. Branch `biscuit-r243` is the same tree
+without the last commit, the kernel of v1.0. The release also
+carries the kernel's complete source as
+`linux-amazon-biscuit-r247-source.tar.gz`.
 
 **The modified linux-voice-assistant files.** The voice package's
 `linux_voice_assistant` is a modified copy of OHF-Voice/linux-voice-assistant
 at `b0c53c41c11e`, under its Apache-2.0 licence, which ships with it. Every
 changed or new file carries a notice at the top saying so and what changed:
 
-- **Modified:** `__main__.py`, `entity.py`, `satellite.py`, `peripheral_api.py`,
-  `mpv_player.py` and `player/libmpv.py`, installed from `lva-src/` as
-  whole-file copies (upstream moves, and a fuzzy patch is worse than an
-  explicit fork of one file); and `models.py`, which is already changed in
-  the voice bundle's copy, is changed further by two `biscuit-lva-*.patch.txt`
-  patches, and gets its notice at build time.
+- **Modified:** `__main__.py`, `api_server.py`, `entity.py`, `satellite.py`,
+  `peripheral_api.py`, `mpv_player.py` and `player/libmpv.py`, installed from
+  `lva-src/` as whole-file copies (upstream moves, and a fuzzy patch is worse
+  than an explicit fork of one file); and `models.py`, which is already
+  changed in the voice bundle's copy, is changed further by two
+  `biscuit-lva-*.patch.txt` patches, and gets its notice at build time.
 - **New:** `peripheral_transport.py` and `qualification_v1.py`.
 - **Unchanged:** every other file, byte-identical to upstream at that commit.
 
@@ -157,7 +166,7 @@ and authors:
 - `0002` changes `boot-deploy`, which is GPL-2.0-or-later. Its
   `fix-append-dtb-mtk-header.patch` is a change to boot-deploy under that
   licence, and `0002` is the corresponding source of the `boot-deploy`
-  0.24.0-r1 in the image.
+  0.25.0-r10 in the image (since v1.0.1; 0.24.0-r1 in v1.0).
 - `0003` changes `postmarketos-zram`, which is GPL-3.0-or-later.
 
 ## Source of the image's other packages
@@ -170,7 +179,9 @@ the one for that version in postmarketOS's pmaports, and the sources it names
 are each package's source. This repository at the release's tag is the source
 of this project's packages, and of the patched `boot-deploy` through
 `base-pmaports/`. The release carries the complete source of the kernel and of
-the BusyBox inside the zips. `installer/NOTICE` says the same for the zips.
+the BusyBox inside the zips, and of the root filesystem reader inside the boot
+repair zip. `installer/NOTICE` says the same for the zips, and
+`installer/zip/boot-repair/NOTICE.rootfs-reader` for that reader.
 
 ## Git history
 

@@ -81,11 +81,23 @@ set -u
 : "${BISCUIT_PKGJOB_LOG:=/var/log/biscuit-pkgjob.log}"
 : "${BISCUIT_APK_WORLD:=/etc/apk/world}"
 : "${APK_REPOSITORIES:=/etc/apk/repositories}"
+: "${BISCUIT_BOOT_UPDATE:=/usr/bin/biscuit-boot-update}"
+: "${BISCUIT_STATE_DIR:=/var/lib/biscuit}"
+: "${BISCUIT_BOOT_SYNC_LOG:=/var/log/biscuit-boot-sync.log}"
+: "${BISCUIT_APK_INSTALLED:=/lib/apk/db/installed}"
 RUNDIR=$BISCUIT_PKGJOB_RUNDIR
 STATUS=$RUNDIR/status
 APPS_STATUS=$RUNDIR/apps-status
 LOG=$BISCUIT_PKGJOB_LOG
 WORLD=$BISCUIT_APK_WORLD
+BOOT_UPDATE=$BISCUIT_BOOT_UPDATE
+# Left by biscuit-boot-update and its boot-deploy and apk hooks: boot-unsafe
+# while restarting could start a boot partition that does not match /boot,
+# boot-held when the update's new start-up files were refused and the previous
+# ones kept.
+BOOT_UNSAFE=$BISCUIT_STATE_DIR/boot-unsafe
+BOOT_HELD=$BISCUIT_STATE_DIR/boot-held
+SYNC_LOG=$BISCUIT_BOOT_SYNC_LOG
 
 # This Echo's own package feed, as biscuit-persist writes its line into the
 # repositories file (FEED_URL there). The apps and the device's own updates come
@@ -154,6 +166,15 @@ esac
 
 # Ours: the device package, its subpackages, and the kernel.
 OURS_RE='^(device-amazon-biscuit|linux-amazon-biscuit)'
+
+# World entries that hold our packages or the boot tools at one version. The
+# update's own `apk add name=ver` writes such pins and removes them again, but a
+# job that stopped half-way left them behind and they held every later update
+# back; a hand-written boot-deploy pin makes the fixed release uninstallable.
+# Removed at the start of every job and after every apk run.
+unpin_world() {
+	sed -i -E 's/^((device|linux)-amazon-biscuit[a-z-]*|boot-deploy|postmarketos-mkinitfs)(=|~|<|>|><)[^ ]*$/\1/' "$WORLD"
+}
 
 # The services the packages named provide, one per line. Empty for a package
 # with none, and empty for a package that is not installed - which is why
@@ -433,11 +454,13 @@ apk_failure() {   # OUTPUT installation|removal
 # apk.static, with --simulate and without):
 #
 #     (1/2) Downgrading device-amazon-biscuit (6-r10 -> 6-r9)
+#     ( 2/46) Downgrading device-amazon-biscuit (6-r287 -> 6-r286)
 #
-# and if so VER_MSG says which way for the owner, with the releases as the
-# pages name them, and VER_UP=1 when it is forwards.
+# (apk pads the first number with spaces to the width of the second), and if
+# so VER_MSG says which way for the owner, with the releases as the pages name
+# them, and VER_UP=1 when it is forwards.
 moves_ours() {   # OUTPUT
-	_mv=$(grep -E '^\([0-9]+/[0-9]+\) (Upgrading|Downgrading) (device|linux)-amazon-biscuit' "$1")
+	_mv=$(grep -E '^\( *[0-9]+/[0-9]+\) (Upgrading|Downgrading) (device|linux)-amazon-biscuit' "$1")
 	[ -n "$_mv" ] || return 1
 	_core=$(printf '%s\n' "$_mv" | grep -E ' device-amazon-biscuit \(' | head -n1)
 	_from="" _to=""
@@ -475,11 +498,18 @@ install_set() {   # PACKAGES
 		cat "$RUNDIR/add.out" >> "$LOG"
 		return 3
 	fi
+	broken_pkgs > "$RUNDIR/broken.before"
 	# shellcheck disable=SC2086
 	apk --wait "$APK_WAIT" add --no-progress $1 > "$RUNDIR/add.out" 2>&1
 	_arc=$?
 	cat "$RUNDIR/add.out" >> "$LOG"
-	[ $_arc -eq 0 ] || return 1
+	# A non-zero exit owed only to an earlier run's marks (only_old_errors)
+	# is an install that worked, once every package asked for is there.
+	if [ $_arc -ne 0 ]; then
+		# shellcheck disable=SC2086
+		only_old_errors "$RUNDIR/add.out" $_arc "$RUNDIR/broken.before" &&
+			all_installed $1 && boot_not_unsafe || return 1
+	fi
 	# Asked first, so this should not happen. If apk moved our packages all
 	# the same, it is finished as an update is: see the add branch.
 	moves_ours "$RUNDIR/add.out" && OURS_MOVED=1
@@ -533,11 +563,17 @@ record_check() {   # OK NEWER [WHY]
 # file (or the checksum pin a hand-installed .apk leaves) blocks the next update.
 update_ours() {   # NEWER
 	_want=$(printf '%s\n' "$1" | awk 'NF == 3 { print $1 "=" $3 }')
+	_to=$(printf '%s\n' "$1" | awk '$1 == "device-amazon-biscuit" { print $3 }')
+	broken_pkgs > "$RUNDIR/broken.before"
 	# shellcheck disable=SC2086
 	apk --wait "$APK_WAIT" add --no-progress $_want > "$RUNDIR/ours.out" 2>&1
 	_rc=$?
 	cat "$RUNDIR/ours.out" >> "$LOG"
-	if [ $_rc -ne 0 ]; then
+	unpin_world
+	# shellcheck disable=SC2086
+	if [ $_rc -ne 0 ] && ! only_boot_refused "$RUNDIR/ours.out" &&
+			! { only_old_errors "$RUNDIR/ours.out" $_rc "$RUNDIR/broken.before" &&
+				all_installed $_want && boot_in_step; }; then
 		# apk's own reason, as for an app, rather than a pointer to a log
 		# nothing on the settings page can open.
 		if apk_busy "$RUNDIR/ours.out"; then
@@ -549,17 +585,10 @@ update_ours() {   # NEWER
 		log "apk add failed: $_want"
 		return 1
 	fi
-	sed -i -E 's/^((device|linux)-amazon-biscuit[a-z-]*)(=|><)[^ ]*$/\1/' "$WORLD"
 	# Services keep running the old code, and the boot-time parts of the core
 	# only run at boot, so the update is finished by a restart.
 	touch "$RUNDIR/reboot-required"
-	_to=$(printf '%s\n' "$1" | awk '$1 == "device-amazon-biscuit" { print $3 }')
-	record_boot
-	if boot_differs; then
-		status ok "Updated to ${_to:-the latest version}. Install the new boot image, then restart." 1
-	else
-		status ok "Updated to ${_to:-the latest version}. Restart to finish." 1
-	fi
+	finish_update "Updated to ${_to:-the latest version}"
 	log "updated: $_want"
 }
 
@@ -569,41 +598,299 @@ update_ours() {   # NEWER
 # installs the boot image. Recorded for the settings page to show; building the
 # image to compare takes seconds, so it is done here and not per page load.
 record_boot() {
-	[ -x /usr/bin/biscuit-boot-update ] || return 0
+	[ -x "$BOOT_UPDATE" ] || return 0
 	mkdir -p "$RUNDIR"
-	if /usr/bin/biscuit-boot-update status > "$RUNDIR/boot-status.json.tmp" 2>>"$LOG"; then
+	if "$BOOT_UPDATE" status > "$RUNDIR/boot-status.json.tmp" 2>>"$LOG"; then
 		mv "$RUNDIR/boot-status.json.tmp" "$RUNDIR/boot-status.json"
 	else
-		rm -f "$RUNDIR/boot-status.json.tmp"
+		# The previous status may describe the slots before this update:
+		# kept, it could read as safe (boot_unsafe below counts no status
+		# as unsafe).
+		rm -f "$RUNDIR/boot-status.json.tmp" "$RUNDIR/boot-status.json"
 		log "boot image status could not be read"
 	fi
 }
 
-boot_differs() {
-	grep -q '"differs": true' "$RUNDIR/boot-status.json" 2>/dev/null
+# Whether restarting now could start a boot partition that does not match /boot,
+# or a damaged one. Fails closed: no status, a status that could not build the
+# image (boot_differs read that as "nothing to install" - issue #1), a
+# difference, or a marker from the commit hook all count as unsafe. A Put back
+# stands as the owner's choice; the older hand-flashed layout was never checked.
+boot_unsafe() {
+	_bs=$RUNDIR/boot-status.json
+	[ -e "$BOOT_UNSAFE" ] || [ -e "$RUNDIR/boot-unsafe" ] ||
+		[ -e "$RUNDIR/boot-damaged" ] && return 0
+	grep -q '"unsupported": true' "$_bs" 2>/dev/null && return 1
+	grep -q '"ok": true' "$_bs" 2>/dev/null || return 0
+	# The tool's own verdict, which also counts a damage record.
+	grep -q '"safe": false' "$_bs" && return 0
+	grep -q '"rolled_back": true' "$_bs" && return 1
+	grep -q '"differs": false' "$_bs" && return 1
+	return 0
 }
 
-# Hold Python at the minor version the apps' environments were built for.
+# Why it is not safe, in one line, for the owner.
+unsafe_why() {
+	_w=$(cat "$BOOT_UNSAFE" "$RUNDIR/boot-unsafe" 2>/dev/null | head -n1)
+	[ -n "$_w" ] || _w=$(sed -n 's/.*"error": "\([^"]*\)".*/\1/p' "$RUNDIR/boot-status.json" 2>/dev/null)
+	printf '%s' "${_w:-the boot partitions do not hold what /boot builds}" | cut -c1-200
+}
+
+# The settings page and its server refuse Restart on the marker files alone.
+# When boot_unsafe() said so from the status only (the apk commit hook did not
+# run, or did not mark), write them as biscuit-boot-update's sync does, so the
+# refusal holds and the next Check runs the sync again; the sync clears them
+# once the boot partitions hold what /boot builds.
+hold_restart() {
+	[ -x "$BOOT_UPDATE" ] || return 0
+	[ -e "$BOOT_UNSAFE" ] || [ -e "$RUNDIR/boot-unsafe" ] && return 0
+	_uw=$(unsafe_why)
+	mkdir -p "$BISCUIT_STATE_DIR" "$RUNDIR"
+	printf '%s\n' "$_uw" > "$BOOT_UNSAFE"
+	printf '%s\n' "$_uw" > "$RUNDIR/boot-unsafe"
+	touch "$RUNDIR/boot-damaged"
+	rm -f "$RUNDIR/boot-verified"
+	log "restart held: $_uw"
+}
+
+# Whether every error apk reported is the mkinitfs trigger failing - which is
+# what the boot-deploy guard causes when it refuses new start-up files - and the
+# guard left its note. Everything else was installed; /boot and the boot
+# partitions still hold the previous, matching set.
+only_boot_refused() {   # OUTPUT
+	[ -e "$BOOT_HELD" ] || return 1
+	_all=$(grep -c '^ERROR:' "$1")
+	_trig=$(grep -cE '^ERROR: .*postmarketos-mkinitfs-[^ ]*\.trigger: exited with error' "$1")
+	[ "$_all" -gt 0 ] && [ "$_all" = "$_trig" ]
+}
+
+# ERRORS LEFT BY AN EARLIER RUN
 #
-# The voice assistant and music speaker carry their own Python environments,
-# built against one minor version, and each compiled module in them is tied to
-# it. A system upgrade that moved python3 from 3.14 to 3.15 would leave both
-# unable to start. `python3~3.14` in the world file lets patch releases through
-# and nothing else; when edge moves on, apk refuses the upgrade and says so,
-# which is the right outcome until the apps are rebuilt.
-pin_python() {
-	_mm=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)
-	[ -n "$_mm" ] || return 0
-	grep -qx "python3~$_mm" "$WORLD" && return 0
-	sed -i '/^python3\([~=<>].*\)\{0,1\}$/d' "$WORLD"
-	echo "python3~$_mm" >> "$WORLD"
-	log "holding python3 at $_mm"
+# When a package's script or trigger fails, or its files cannot all be written,
+# apk marks the package broken in its installed database ("f:" with s or f), and
+# the mark stays until that package is installed again. At the end of every
+# later commit apk adds one to its error count for each marked package the
+# commit did not install (apk-tools 3, commit.c), prints nothing else about it,
+# and exits with that count. The guard's refusal is such a failure: the mkinitfs
+# trigger fails on purpose (00-biscuit-guard.hook), and postmarketos-mkinitfs
+# stays marked until a newer mkinitfs is installed - by Update all, or by a
+# later release. So every update and app job until then ends "1 error" with
+# exit 1, even one that installed everything and left the boot partitions in
+# step. Read as a failure, that would tell the owner a good update did not
+# complete, and withhold "Restart to finish".
+#
+# The exit status alone cannot tell such a count from a failure of this run, so
+# a non-zero exit counts as success only when ALL of the following hold; when
+# any one of them cannot be shown, the run is a failure as before:
+#
+#   1. apk printed no "ERROR:" line. Everything this run itself can fail at -
+#      fetching, installing a package, a package script or trigger, writing
+#      the database, selecting the packages, the lock - apk reports on an ERROR
+#      line; the count for an earlier run's mark comes with none.
+#   2. apk's closing tally "N error(s);" is there and N equals its exit status.
+#      apk prints the tally only once its commit has run to the end, and exits
+#      with that commit's count (at most 99, so a larger count never passes).
+#      An apk that stopped before committing, or for any other reason, has no
+#      tally or exits otherwise.
+#   3. N equals the number of packages that were marked broken before this run
+#      started and are still marked after it (broken_pkgs, before and after).
+#      Those are exactly what apk counts without printing; a mark this run
+#      cleared by installing the package again is no longer counted. A failure
+#      of this run that apk counts with only a WARNING (a directory whose
+#      permissions could not be set) makes N larger than that number. And no
+#      package in that count may be one this run installed: apk resets the
+#      marks of a package it installs, so one that is marked again failed in
+#      this run, perhaps with only a WARNING (a file whose owner, mode or time
+#      could not be set), and its count is this run's, not an old one.
+#   4. What was asked for is installed: each package at the version the job
+#      asked for (all_installed), or for Update all no boot-critical package
+#      with a newer version left (nothing_behind); a removed package is gone
+#      (none_installed). apk's own view after the run, so that nothing in 1-3
+#      is taken on trust for the result itself.
+#   5. The boot side, asked now. For an update: the boot tool reports ok, safe
+#      and no difference (boot partitions hold what /boot builds), and no
+#      marker stands: boot-unsafe, boot-damaged, or boot-held (the previous
+#      start-up files were kept, so this update's were not installed). An exit
+#      0 is what otherwise says the guard and the commit hook ran cleanly;
+#      without it, only the boot tool's own reading shows that the boot
+#      partitions match /boot and a restart is safe (boot_in_step). For an app
+#      install or removal, which is not about the start-up files: restarting
+#      is safe by the job's usual test (boot_not_unsafe). A boot-held note, a
+#      Put back or the older layout then stands as it would after an exit 0;
+#      the refusal that leaves boot-held is what leaves the mark, so requiring
+#      no boot-held there would fail every app job until the next update.
+#
+# The owner is told what they would be told after an exit 0; the old count is
+# only logged. It goes once Update all installs a newer mkinitfs.
+
+# The installed packages apk has marked broken, one name per line: an "f:"
+# field holding f (files) or s (a script) in its installed database. x and S in
+# the same field are not failures, and apk does not count them. Nothing (so
+# none to account for) when the database cannot be read.
+broken_pkgs() {
+	awk '/^P:/ { n = substr($0, 3) } /^$/ { n = "" }
+		/^f:/ && n != "" && substr($0, 3) ~ /[fs]/ { print n; n = "" }' \
+		"$BISCUIT_APK_INSTALLED" 2>/dev/null
+}
+
+# Points 1 to 3 above, for apk's output in $1, its exit status $2 and the list
+# broken_pkgs gave before the run in $3.
+only_old_errors() {   # OUTPUT EXIT-STATUS BROKEN-BEFORE
+	grep -q '^ERROR:' "$1" && return 1
+	_oe_n=$(sed -n 's/^\([0-9][0-9]*\) errors\{0,1\};.*$/\1/p' "$1" | tail -n1)
+	[ -n "$_oe_n" ] && [ "$_oe_n" -gt 0 ] && [ "$_oe_n" = "$2" ] || return 1
+	broken_pkgs > "$RUNDIR/broken.after"
+	rm -f "$RUNDIR/broken.both"
+	_oe_old=$(awk -v both="$RUNDIR/broken.both" '
+		FILENAME == ARGV[1] { b[$0] = 1; next }
+		($0 in b) { c++; print > both }
+		END { print c + 0 }' "$3" "$RUNDIR/broken.after")
+	[ "$_oe_n" = "$_oe_old" ] || return 1
+	# None of them is the subject of one of this run's change lines, as
+	# apk-tools 3 prints them: "(2/3) Upgrading NAME (OLD -> NEW)", the first
+	# number padded with spaces to the width of the second. A missing list
+	# fails too (awk cannot read it).
+	awk 'FILENAME == ARGV[1] { b[$0] = 1; next }
+		/^\( *[0-9]+\/[0-9]+\) / {
+			for (i = 2; i < NF; i++)
+				if ($i ~ /^(Installing|Upgrading|Downgrading|Reinstalling|Replacing)$/) {
+					if ($(i + 1) in b) bad = 1
+					break
+				}
+		}
+		END { exit bad + 0 }' "$RUNDIR/broken.both" "$1" || return 1
+	log "apk counted $_oe_n error(s) and printed none: marks left by an earlier run on $(tr '\n' ' ' < "$RUNDIR/broken.both")"
+	return 0
+}
+
+# Point 4: each package named is installed, at the version given as name=ver.
+# One at a time, and by what apk prints as well as its exit status: apk info -e
+# skips an argument it cannot read and still exits 0, printing nothing.
+all_installed() {   # NAME[=VERSION]...
+	[ $# -gt 0 ] || return 1
+	for _oe_p in "$@"; do
+		[ "$(apk info -e "$_oe_p" 2>/dev/null)" = "${_oe_p%%=*}" ] || return 1
+	done
+}
+
+# Point 4 for a removal: no package named is in apk's installed database.
+none_installed() {   # NAME...
+	[ -r "$BISCUIT_APK_INSTALLED" ] || return 1
+	for _oe_p in "$@"; do
+		grep -qxF "P:$_oe_p" "$BISCUIT_APK_INSTALLED" && return 1
+	done
+	return 0
+}
+
+# What the start-up files are built and installed from: this device's own
+# packages (deviceinfo, the firmware in the initramfs, the guard and the commit
+# hook, the kernel), boot-deploy, mkinitfs and the initramfs scripts.
+BOOT_PKGS_RE='^((device|linux)-amazon-biscuit[a-z-]*|boot-deploy|postmarketos-mkinitfs|postmarketos-initramfs)$'
+
+# Point 4 for a system update: none of the packages named has a newer version
+# on a repository, or with none named, none of the boot-critical ones. apk
+# version prints its "Installed:" header whenever it has read the database, so
+# output without one says nothing and counts as a failure.
+nothing_behind() {   # [NAME...]
+	_nb_v=$(apk version -l '<' "$@" 2>/dev/null) || return 1
+	case $_nb_v in
+	Installed:*) ;;
+	*) return 1 ;;
+	esac
+	_nb_left=$(printf '%s\n' "$_nb_v" | awk 'NR > 1 && $2 == "<" {
+		n = $1; sub(/-[^-]+-r[0-9]+$/, "", n); print n }')
+	[ $# -gt 0 ] || _nb_left=$(printf '%s\n' "$_nb_left" | grep -E "$BOOT_PKGS_RE")
+	[ -z "$_nb_left" ]
+}
+
+# Point 5: the boot tool's status, asked now, says the boot partitions hold
+# what /boot builds and restarting is safe, and no marker stands. Stricter than
+# boot_unsafe(): a Put back or the older layout is not taken as in step here.
+boot_in_step() {
+	[ -e "$BOOT_UNSAFE" ] || [ -e "$RUNDIR/boot-unsafe" ] ||
+		[ -e "$RUNDIR/boot-damaged" ] || [ -e "$BOOT_HELD" ] && return 1
+	[ -x "$BOOT_UPDATE" ] || return 1
+	record_boot
+	_bi_bs=$RUNDIR/boot-status.json
+	grep -q '"ok": true' "$_bi_bs" 2>/dev/null && grep -q '"safe": true' "$_bi_bs" &&
+		grep -q '"differs": false' "$_bi_bs"
+}
+
+# Point 5 for an app install or removal: the boot tool, asked now, does not say
+# restarting is unsafe (boot_unsafe: no marker, a status it could read, safe,
+# and no difference unless a Put back stands or the layout is the older one).
+# Without the tool, a fresh status cannot be had, so the answer is no.
+boot_not_unsafe() {
+	[ -x "$BOOT_UPDATE" ] || return 1
+	record_boot
+	! boot_unsafe
+}
+
+# After an update, say "Restart to finish" only when that is true.
+#
+# The apk commit hook biscuit-boot-sync normally installed the boot image inside
+# the update's own commit. If it did not (apk run with --no-commit-hooks, or the
+# hook failed), this is the second chance: jonasradke's finish_update (0d2a7db),
+# gated on boot_unsafe() instead of boot_differs().
+finish_update() {   # WHAT-WAS-DONE
+	record_boot
+	if boot_unsafe && grep -q '"ok": true' "$RUNDIR/boot-status.json" 2>/dev/null &&
+			grep -q '"differs": true' "$RUNDIR/boot-status.json"; then
+		"$BOOT_UPDATE" apply > "$RUNDIR/boot.out" 2>&1
+		_brc=$?
+		cat "$RUNDIR/boot.out" >> "$LOG"
+		case $_brc in
+		4) touch "$RUNDIR/boot-damaged"; rm -f "$RUNDIR/boot-verified" ;;
+		0|5) rm -f "$RUNDIR/boot-damaged"; touch "$RUNDIR/boot-verified" ;;
+		esac
+		record_boot
+		log "boot image after the update: apply exit $_brc"
+	fi
+	if boot_unsafe; then
+		hold_restart
+		status failed "$1, but restarting is not safe yet: $(unsafe_why). Do not restart. Check for updates again later; the Updates page says when restarting is safe." 1
+		log "after the update: restart not safe"
+		return 0
+	fi
+	_held=$(head -n1 "$BOOT_HELD" 2>/dev/null)
+	status ok "$1.${_held:+ $_held} Restart to finish." 1
+}
+
+# Take out the python3~X.Y hold this job used to write into the world file, once
+# every installed app declares the Python it was built for in its own depends
+# (since r320). The hold is then redundant, and it would refuse an app rebuilt
+# for the next Python. Based on jonasradke's unpin_python (db0a2b9), made
+# conditional. With no app seen (none installed, or apk could not list them)
+# the hold stays: it keeps Python where the apps on the feed need it.
+unpin_python() {
+	grep -q '^python3[~=<>]' "$WORLD" || return 0
+	_apps=$(apk info 2>/dev/null | grep -E '^device-amazon-biscuit-(voice|sendspin)$')
+	[ -n "$_apps" ] || return 0
+	for _app in $_apps; do
+		apk info -R "$_app" 2>/dev/null | grep -q '^python3~' || return 0
+	done
+	sed -i '/^python3[~=<>]/d' "$WORLD"
+	grep -qx python3 "$WORLD" || echo python3 >> "$WORLD"
+	log "python3 hold taken out of the world file: the apps' own packages hold what they need"
+}
+
+# Point 4 of only_old_errors for a system update: the packages named are
+# installed and none has a newer version left; with none named (Update all),
+# no boot-critical package has one.
+sys_updated() {
+	# shellcheck disable=SC2086
+	if [ -n "$PACKAGES" ]; then
+		all_installed $PACKAGES && nothing_behind $PACKAGES
+	else
+		nothing_behind
+	fi
 }
 
 # Update postmarketOS's own packages: those named, or all of them. The kernel
 # is not on any feed, so it stays as installed; so does anything pinned.
 update_system() {
-	pin_python
+	unpin_python
+	broken_pkgs > "$RUNDIR/broken.before"
 	if [ -n "$PACKAGES" ]; then
 		# shellcheck disable=SC2086
 		apk --wait "$APK_WAIT" add --no-progress -u $PACKAGES > "$RUNDIR/sysupdate.out" 2>&1
@@ -612,8 +899,11 @@ update_system() {
 	fi
 	_rc=$?
 	cat "$RUNDIR/sysupdate.out" >> "$LOG"
-	_n=$(grep -c '^([0-9]*/[0-9]*) Upgrading' "$RUNDIR/sysupdate.out")
-	if [ $_rc -ne 0 ]; then
+	unpin_world
+	_n=$(grep -cE '^\( *[0-9]+/[0-9]+\) (Upgrading|Installing|Downgrading)' "$RUNDIR/sysupdate.out")
+	if [ $_rc -ne 0 ] && ! only_boot_refused "$RUNDIR/sysupdate.out" &&
+			! { only_old_errors "$RUNDIR/sysupdate.out" $_rc "$RUNDIR/broken.before" &&
+				sys_updated && boot_in_step; }; then
 		if apk_busy "$RUNDIR/sysupdate.out"; then
 			status failed "$BUSY_MSG" 1 busy
 		else
@@ -626,20 +916,16 @@ update_system() {
 	fi
 	if [ "$_n" -gt 0 ]; then
 		touch "$RUNDIR/reboot-required"
-		record_boot
-		if boot_differs; then
-			status ok "Updated $_n system package(s). Install the new boot image, then restart." 1
-		else
-			status ok "Updated $_n system package(s). Restart to finish." 1
-		fi
+		finish_update "Updated $_n system package(s)"
 	else
 		status ok "Nothing to update." 1
 	fi
-	log "sysupdate: $_n upgraded"
+	log "sysupdate: $_n changed"
 }
 
 status running "" 0
 log "$ACTION $PACKAGES${ORIGIN:+ (started by $ORIGIN)}"
+unpin_world
 
 if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 	# The tool checks the image before writing anything, reads every slot
@@ -650,7 +936,7 @@ if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 	status running "$( [ "$ACTION" = boot ] && echo "Installing the boot image" || echo "Putting back the previous boot image")" 0
 	_verb=apply
 	[ "$ACTION" = bootrollback ] && _verb=rollback
-	/usr/bin/biscuit-boot-update "$_verb" > "$RUNDIR/boot.out" 2>&1
+	"$BOOT_UPDATE" "$_verb" > "$RUNDIR/boot.out" 2>&1
 	_rc=$?
 	cat "$RUNDIR/boot.out" >> "$LOG"
 	# A marker in /run as well as the tool's own record: when a failing eMMC
@@ -665,14 +951,29 @@ if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 	esac
 	record_boot
 	if [ $_rc -eq 0 ]; then
+		# A Put back after an install that left restarting marked unsafe:
+		# once the status confirms the slots hold the put-back image, the sync
+		# clears the mark (as the next Check would), so Restart is allowed.
+		if [ "$ACTION" = bootrollback ] && [ -e "$BOOT_UNSAFE" ] &&
+				grep -q '"rolled_back": true' "$RUNDIR/boot-status.json" 2>/dev/null; then
+			"$BOOT_UPDATE" sync >> "$SYNC_LOG" 2>&1
+			record_boot
+		fi
 		if grep -q "already holds" "$RUNDIR/boot.out"; then
 			status ok "The boot image is already the installed one." 1
 		else
 			touch "$RUNDIR/reboot-required"
 			if [ "$ACTION" = bootrollback ]; then
-				status ok "The previous boot image is back. Restart to use it." 1
+				_done="The previous boot image is back."
 			else
-				status ok "Boot image written. Restart to use it." 1
+				_done="Boot image written."
+			fi
+			# Not "Restart" while a marker stands: the settings server
+			# refuses the restart then.
+			if [ -e "$BOOT_UNSAFE" ] || [ -e "$RUNDIR/boot-unsafe" ]; then
+				status ok "$_done Restarting is not safe yet: $(unsafe_why). Do not restart." 1
+			else
+				status ok "$_done Restart to use it." 1
 			fi
 		fi
 		log "$ACTION complete"
@@ -688,7 +989,7 @@ if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 		log "$ACTION written, not recorded"
 		exit 0
 	elif [ $_rc -eq 4 ]; then
-		status failed "A boot partition may be damaged: ${_why}. Do not restart: install the boot image again, or put back the previous one. If that fails too, reinstall from TWRP." 1
+		status failed "A boot partition may be damaged: ${_why}. Do not restart: install the boot image again, or put back the previous one. If that fails too, the boot repair zip can put back the previous one from TWRP (see the install guide); reinstalling would erase the settings." 1
 	else
 		status failed "The boot image was not written${_why:+: $_why}." 1
 	fi
@@ -777,7 +1078,12 @@ if [ "$ACTION" = "add" ]; then
 		touch "$RUNDIR/reboot-required"
 		record_boot
 		record_check 1 "$(newer_ours)"
-		_msg="${_msg%.}. This Echo's own software changed with it: restart to finish."
+		if boot_unsafe; then
+			hold_restart
+			_msg="${_msg%.}. This Echo's own software changed with it, and restarting is not safe yet: $(unsafe_why). Do not restart."
+		else
+			_msg="${_msg%.}. This Echo's own software changed with it: restart to finish."
+		fi
 		log "our own packages moved with the install"
 	fi
 	if [ -n "$_left" ]; then
@@ -836,7 +1142,12 @@ elif [ "$ACTION" = "check" ] || [ "$ACTION" = "update" ]; then
 		# next pass.
 		[ "$INDEX_WHY" = busy ] || record_check 0 "" "$INDEX_WHY"
 		# The boot image needs no network to compare, and Put back must not
-		# wait for the feed to be reachable.
+		# wait for the feed to be reachable. While restarting is marked unsafe,
+		# the sync the apk commit hook runs is tried again first (the Updates
+		# page asks the owner to check again): it clears the mark once the boot
+		# partitions hold what /boot builds, or installs or puts back as after
+		# an update.
+		[ -e "$BOOT_UNSAFE" ] && "$BOOT_UPDATE" sync >> "$SYNC_LOG" 2>&1
 		record_boot
 		status failed "$(index_message)" 1 "$INDEX_WHY"
 		exit 1
@@ -849,6 +1160,7 @@ elif [ "$ACTION" = "check" ] || [ "$ACTION" = "update" ]; then
 	_new=$(newer_ours)
 	if [ "$ACTION" = "check" ] || [ -z "$_new" ]; then
 		record_check 1 "$_new" "$_part"
+		[ -e "$BOOT_UNSAFE" ] && "$BOOT_UPDATE" sync >> "$SYNC_LOG" 2>&1
 		record_boot
 		if [ -n "$_new" ]; then
 			status ok "An update is available." 1
@@ -868,10 +1180,14 @@ else
 	for _svc in $_svcs; do
 		rc-service "$_svc" stop >> "$LOG" 2>&1 && log "stopped $_svc"
 	done
+	broken_pkgs > "$RUNDIR/broken.before"
 	apk --wait "$APK_WAIT" del $PACKAGES > "$RUNDIR/del.out" 2>&1
 	_rc=$?
 	cat "$RUNDIR/del.out" >> "$LOG"
-	if [ $_rc -ne 0 ]; then
+	# shellcheck disable=SC2086
+	if [ $_rc -ne 0 ] &&
+			! { only_old_errors "$RUNDIR/del.out" $_rc "$RUNDIR/broken.before" &&
+				none_installed $PACKAGES && boot_not_unsafe; }; then
 		apk_failure "$RUNDIR/del.out" removal
 		status failed "$APK_MSG" 1 "$APK_WHY"
 		log "apk del failed"

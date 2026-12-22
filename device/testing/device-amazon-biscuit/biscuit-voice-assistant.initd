@@ -46,6 +46,13 @@ description="Home Assistant voice satellite over the ESPHome native API"
 : ${VA_PORT:=6053}
 # Explicit, so the assistant never has to guess its interface or address.
 : ${VA_IFACE:=wlan0}
+# The interface the API answers on (default: the one it listens on); "any"
+# answers on every interface, as before v1.0.1.
+: ${VA_BIND_IFACE:=${VA_IFACE}}
+case "$VA_BIND_IFACE" in any) _va_bind="" ;; *) _va_bind="--bind-interface ${VA_BIND_IFACE}" ;; esac
+# Extra options for the assistant, for example --debug while diagnosing. Set
+# it in /etc/conf.d/biscuit-voice-assistant; empty by default.
+: ${VA_EXTRA_ARGS:=}
 : ${VA_HOME:=/usr/lib/linux-voice-assistant}
 
 # Invoked through env(1): OpenRC does not reliably pass an exported environment
@@ -108,7 +115,7 @@ command="/usr/bin/biscuit-voice-assistant-wait.sh"
 # /etc/ld-musl-aarch64.path so nothing else on the system sees these.
 _LVA_TFLITE=/usr/lib/biscuit-tflite:/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/pymicro_wakeword/lib
 
-command_args="${VA_IFACE} /usr/bin/env LD_LIBRARY_PATH=${_LVA_TFLITE} XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse ${VA_HOME}/bin/python -m linux_voice_assistant --name '${VA_NAME}' --audio-input-command /usr/bin/biscuit-mic-direct.sh --audio-output-device pulse/biscuit_speaker --music-output-device pulse/biscuit_speaker --wake-model ${WAKE_MODEL} --port ${VA_PORT} --network-interface ${VA_IFACE} --preferences-file /opt/persist/voice-assistant-prefs.json --processed-mic-profile biscuit-stock-afe-r106-direct --wake-input-agc --listen-during-wake-sound ${VA_SOUNDS}"
+command_args="${VA_IFACE} /usr/bin/env LD_LIBRARY_PATH=${_LVA_TFLITE} XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse ${VA_HOME}/bin/python -m linux_voice_assistant --name '${VA_NAME}' --audio-input-command /usr/bin/biscuit-mic-direct.sh --audio-output-device pulse/biscuit_speaker --music-output-device pulse/biscuit_speaker --wake-model ${WAKE_MODEL} --port ${VA_PORT} --network-interface ${VA_IFACE} --preferences-file /opt/persist/voice-assistant-prefs.json --processed-mic-profile biscuit-stock-afe-r106-direct --wake-input-agc --listen-during-wake-sound ${_va_bind} ${VA_EXTRA_ARGS} ${VA_SOUNDS}"
 supervisor="supervise-daemon"
 # Respawn forever. The command is a low-cost network wait wrapper until wlan0
 # has an IPv4 address, then it execs LVA. If connectivity is later lost and
@@ -141,7 +148,8 @@ depend() {
 }
 
 start_pre() {
-	checkpath -f -m 0644 -o root:root /var/log/biscuit-voice-assistant.log
+	# Readable by root and the wheel group (the owner's account) only.
+	checkpath -f -m 0640 -o root:wheel /var/log/biscuit-voice-assistant.log
 	checkpath -d -m 0755 -o root:root /opt/persist 2>/dev/null || true
 
 	# biscuit-pipewire returns once pipewire is up, but pipewire-pulse takes a

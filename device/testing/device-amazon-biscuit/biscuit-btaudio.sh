@@ -24,16 +24,18 @@
 #
 #   4. Something must move the decoded stream to the speaker. bluealsa exposes
 #      the A2DP stream as a PCM; it does not play it. bluealsa-aplay does.
-#      --mixer-name=PCM because this card has no 'Master' control.
+#      --volume=software: the phone's volume scales the stream in software, which can only attenuate. A mixer
+#      control would let a phone drive the codec past this Echo's volume ceiling; bluez-alsa 5 has no --mixer-name.
 #
 # Bluetooth is brought up late on this device (wifi.start writes bt_now once
 # wlan0 exists, because the WMT BT function-on during CONSYS bring-up breaks
 # Wi-Fi firmware start), so hci0 does not exist at boot. This waits for it
 # rather than assuming.
 #
-# Auto-trusting whatever pairs is a deliberate trade: the device has no display
-# or keypad to confirm on. Pairing still requires the adapter to be pairable and
-# a person physically initiating it from the phone.
+# Trust is given only to a bond made inside a pairing window (biscuit-pair-session
+# opens one; its loop and the one below trust what is new in it): the device has
+# no display or keypad to confirm on, so the window is the confirmation. With no
+# window open the adapter is not pairable, and an untrusted bond is removed.
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LOG=/var/log/biscuit-btaudio.log
@@ -116,7 +118,7 @@ log "adapter configured, pairing closed until a window is opened"
 if ! pidof bluealsa-aplay >/dev/null 2>&1; then
 	start-stop-daemon --start --background --make-pidfile \
 		--pidfile /run/bluealsa-aplay.pid \
-		--exec /usr/bin/bluealsa-aplay -- --pcm=default --mixer-name=PCM
+		--exec /usr/bin/bluealsa-aplay -- --pcm=default --volume=software
 	sleep 2
 	if pidof bluealsa-aplay >/dev/null 2>&1; then
 		log "bluealsa-aplay started"
@@ -126,7 +128,7 @@ if ! pidof bluealsa-aplay >/dev/null 2>&1; then
 fi
 
 # 4. A registered agent, held for as long as this service runs, plus trust for
-#    anything that pairs. bluetoothctl only holds the agent while it lives, so
+#    what pairs in a window. bluetoothctl only holds the agent while it lives, so
 #    the session is kept open deliberately rather than exiting after issuing the
 #    commands.
 {
@@ -137,27 +139,74 @@ fi
 } | bluetoothctl >> "$LOG" 2>&1 &
 log "pairing agent registered (NoInputNoOutput, Just Works)"
 
-# Trust any paired device that is not yet trusted, and keep the adapter
-# advertising. Cheap enough to run every 15 s and it needs no events.
+# Registering the agent makes BlueZ pairable again, so pairing is closed again
+# here, and on every pass while no window is open.
+sleep 2
+btctl pairable off
+
+# Paired devices, one address per line. Only well-formed addresses: the name
+# bluetoothctl prints beside each is chosen by the remote device.
+paired() {
+	timeout 10 bluetoothctl devices Paired 2>/dev/null |
+		awk '$1 == "Device" { print $2 }' | grep -E '^([0-9A-F]{2}:){5}[0-9A-F]{2}$'
+}
+# Trust as BlueZ stored it. `bluetoothctl info` also prints the device's name,
+# which can contain "Trusted: yes"; the store's values are escaped one per line.
+is_trusted() { grep -qsx 'Trusted=true' /var/lib/bluetooth/*/"$1"/info; }
+
+BEFORE=/run/biscuit-pairing.before     # bonds when the window opened (biscuit-pair-session)
+SEEN=/run/biscuit-btaudio.untrusted    # untrusted bonds seen on the last pass
+: > "$SEEN"
+_open_logged=no
+
 while true; do
-	for addr in $(timeout 10 bluetoothctl devices Paired 2>/dev/null | awk '{print $2}'); do
-		if ! timeout 10 bluetoothctl info "$addr" 2>/dev/null | grep -q "Trusted: yes"; then
-			btctl trust "$addr"
-			log "trusted $addr"
-		fi
-	done
-	# Some phones turn discoverability off as a side effect of connecting, so
-	# it is re-asserted - but ONLY while a pairing window is actually open.
-	#
-	# This used to run unconditionally, which quietly defeated the whole bounded
-	# window: biscuit-pair-session (or Home Assistant, or :8080) would set
-	# `discoverable off` to close pairing, and this loop turned it straight back
-	# on within fifteen seconds. That is the "turns off for a second then opens
-	# back up" behaviour, and between windows it left the device advertising to
-	# the world permanently, which is exactly what the bounded window exists to
-	# prevent.
 	if [ -e /run/biscuit-pairing ]; then
+		# A window is open. Trust what paired in it - biscuit-pair-session does
+		# too, once a second; this is the safety net - never a bond that was
+		# already there when the window opened. Without the list of those,
+		# nothing is trusted here.
+		if [ -f "$BEFORE" ] && before=$(cat "$BEFORE" 2>/dev/null); then
+			for addr in $(paired); do
+				is_trusted "$addr" && continue
+				printf '%s\n' "$before" | grep -qxF "$addr" && continue
+				btctl trust "$addr"
+				log "trusted $addr (paired in a window)"
+			done
+		fi
+		: > "$SEEN"
+		# Some phones turn discoverability off as a side effect of connecting, so
+		# it is re-asserted - but ONLY while a pairing window is actually open.
+		#
+		# This used to run unconditionally, which quietly defeated the whole bounded
+		# window: biscuit-pair-session (or Home Assistant, or :8080) would set
+		# `discoverable off` to close pairing, and this loop turned it straight back
+		# on within fifteen seconds. That is the "turns off for a second then opens
+		# back up" behaviour, and between windows it left the device advertising to
+		# the world permanently, which is exactly what the bounded window exists to
+		# prevent.
 		timeout 10 bluetoothctl show 2>/dev/null | grep -q "Discoverable: yes" || btctl discoverable on
+	else
+		if timeout 10 bluetoothctl show 2>/dev/null | grep -q '^[[:space:]]*Pairable: yes'; then
+			btctl pairable off
+			[ "$_open_logged" = yes ] || log "pairing was open with no window; closed it"
+			_open_logged=yes
+		else
+			_open_logged=no
+		fi
+		# Untrusted and no window open: it did not pair in a window. Removed
+		# when seen on two passes in a row, so the settings page's own
+		# pair-then-trust of a speaker is never caught between its two steps.
+		: > "$SEEN.new"
+		for addr in $(paired); do
+			is_trusted "$addr" && continue
+			if grep -qxF "$addr" "$SEEN"; then
+				btctl remove "$addr"
+				log "removed $addr: it paired while no pairing window was open"
+			else
+				echo "$addr" >> "$SEEN.new"
+			fi
+		done
+		mv -f "$SEEN.new" "$SEEN"
 	fi
 	sleep 15
 done

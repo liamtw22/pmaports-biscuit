@@ -1,0 +1,474 @@
+#!/bin/sh
+# The only owner of wlan0's DHCP client (busybox udhcpc), installed as
+# /usr/libexec/biscuit-wlan-dhcp. wifi.start and biscuit-setup.sh call it; so
+# does wpa_cli in action mode, which this starts beside the client.
+#
+#   start      Ask for a lease and wait for it (udhcpc -n). With a lease the
+#              client stays, renews at half the lease and deconfigures if the
+#              lease is lost; exit 0, with an address on wlan0. With none,
+#              exit 1 and nothing is left running: the caller's verdict is
+#              this exit status and the address test, as before.
+#   start-bg   The same with -b: the client keeps asking in the background
+#              until a server answers. For callers that do not wait.
+#   stop       Stop the listener and the client (the client first releases
+#              its lease and deconfigures: SIGUSR2), then flush wlan0's IPv4
+#              addresses.
+#   renew      Ask the running client to renew now (SIGUSR1); with none
+#              running, start-bg. For a person or a test: if no server
+#              answers, busybox gives the lease up about 12 s later.
+#   restart    stop, then start-bg. For a change of network.
+#   wlan0 CONNECTED|DISCONNECTED
+#              The listener's events (wpa_cli -a calls its action file with
+#              the interface and the event). CONNECTED to another network than
+#              the one the lease was obtained on: the client is started over;
+#              with no client, or a client without an address: one is started.
+#              CONNECTED to the same network (or to one wpa_supplicant does not
+#              name) leaves the client alone: it renews at half the lease
+#              anyway, and a renew asked for by SIGUSR1 cuts what is left of
+#              the lease to 30 s in busybox's udhcpc, so a DHCP server that
+#              does not answer for a while would cost the address about 12 s
+#              later. DISCONNECTED does nothing: the link drops for seconds on
+#              this radio and the address should survive that.
+#
+# Exit status: 0 done; 1 start found no lease (nothing left running); 2 usage;
+# 3 another call held the lock for LOCK_WAIT seconds; 4 udhcpc could not be
+# run. A verb that ran to its end prints "dhcp-done STATUS" as its last line
+# on stdout. The callers accept 0 and 1 only with that line, and treat
+# anything else (another status, or no such line: an empty or cut-short file
+# exits 0 having done nothing) as "the helper is broken" and run udhcpc as
+# they did before it existed.
+#
+# Why the old call was replaced: "udhcpc -b -q" exits once it has a lease, so
+# the lease was never renewed, and after a change of network the old
+# network's address, route and DNS stayed on wlan0. With -b a failed boot
+# attempt also left a background client nobody watched.
+#
+# The listener runs with the supplicant it was started for: wpa_cli in action
+# mode exits when that supplicant goes away (its PING fails). Every script
+# that stops wpa_supplicant calls stop first, and start or start-bg after it
+# has started a new one, which starts a new listener.
+#
+# Every call takes one lock, so two calls never act at once. An event is
+# acted on only for the listener this helper started last, checked when
+# wpa_cli calls (its parent) and again under the lock, so an event that was
+# waiting for the lock while stop ran does nothing.
+#
+# The name of the network the lease was obtained on is kept in /run only
+# (tmpfs, root only), to tell "the same network" from another; it is never
+# logged.
+
+IFACE=wlan0
+RUN=/run/biscuit-wlan
+PIDFILE=$RUN/udhcpc.pid
+LPID=$RUN/listener.pid
+SSIDF=$RUN/ssid
+LOCK=$RUN/lock
+SELF=/usr/libexec/biscuit-wlan-dhcp
+LOG=/var/log/wifi-start.log
+# Seconds: the wait for the lock (longer than a foreground udhcpc, -t 4 -T 3
+# and its script), for a client to exit after TERM, and for a daemonising
+# client to rewrite its pidfile.
+LOCK_WAIT=30
+STOP_WAIT=5
+SETTLE=2
+# An event waits longer: it can queue behind a start and a restart, and an
+# event given up is a change of network not acted on.
+EVENT_LOCK_WAIT=90
+# The log is written for the whole uptime now, not only at boot: above this
+# many bytes it is moved to LOG.1 (by a call holding the lock).
+LOG_MAX=1048576
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') dhcp: $*" >> "$LOG" 2>/dev/null; return 0; }
+
+cap_log() {
+	_s=$(wc -c < "$LOG" 2>/dev/null) || return 0
+	[ "${_s:-0}" -gt "$LOG_MAX" ] 2>/dev/null || return 0
+	mv -f "$LOG" "$LOG.1" 2>/dev/null || return 0
+	# As wifi.start makes it: root and the wheel group only.
+	( umask 027; : >> "$LOG" ) 2>/dev/null
+	chgrp wheel "$LOG" 2>/dev/null
+	log "the log passed $LOG_MAX bytes; the earlier lines are in $LOG.1"
+}
+
+# One tick of a wait: a tenth of a second where sleep takes fractions, else a
+# second. TPS is the number of ticks in a second.
+TPS=""
+nap() {
+	if [ "$TPS" = 1 ]; then
+		sleep 1
+	elif sleep 0.1 2>/dev/null; then
+		TPS=10
+	else
+		TPS=1
+		sleep 1
+	fi
+}
+ticks() { echo $(($1 * ${TPS:-10})); }
+
+# True when process PID is PROG with WORDS on its command line (the pidfile
+# or action file that makes it ours). A pid reused by another program fails.
+# The command line is split at its NULs first (Alpine's busybox grep would end
+# a line at the first one; case does not see past it either).
+is_ours() { # PID PROG WORDS
+	_c=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)
+	case "$_c" in
+	*"$2"*" $3 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# The running client's pid, or false. A pidfile that names a dead process, or
+# that exists but reads empty, is waited on for SETTLE seconds: busybox writes
+# the pidfile at start and the daemonised child rewrites it (truncate, then
+# write) just after the parent has exited.
+client_pid() {
+	_t=0
+	while :; do
+		_p=$(cat "$PIDFILE" 2>/dev/null)
+		case "$_p" in
+		"") [ -e "$PIDFILE" ] || return 1 ;;
+		*[!0-9]*) return 1 ;;
+		*)
+			if kill -0 "$_p" 2>/dev/null; then
+				is_ours "$_p" udhcpc "-p $PIDFILE" || return 1
+				echo "$_p"
+				return 0
+			fi ;;
+		esac
+		[ $_t -ge "$(ticks $SETTLE)" ] && return 1
+		nap
+		_t=$((_t + 1))
+	done
+}
+
+# The listener's pid, or false. Its pidfile is written by this script with the
+# pid of the process it started, so it needs no wait.
+listener_pid() {
+	_p=$(cat "$LPID" 2>/dev/null)
+	case "$_p" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$_p" 2>/dev/null && is_ours "$_p" wpa_cli "-a $SELF" || return 1
+	echo "$_p"
+}
+
+# TERM, then KILL if it has not gone in STOP_WAIT seconds.
+end_process() { # PID WHAT
+	kill -TERM "$1" 2>/dev/null
+	_t=0
+	while kill -0 "$1" 2>/dev/null; do
+		if [ $_t -ge "$(ticks $STOP_WAIT)" ]; then
+			kill -KILL "$1" 2>/dev/null
+			log "$2 did not exit on TERM; killed"
+			break
+		fi
+		nap
+		_t=$((_t + 1))
+	done
+}
+
+has_ip() { ip -o -4 addr show "$IFACE" 2>/dev/null | grep -q 'inet '; }
+
+cur_ssid() { wpa_cli -i "$IFACE" status 2>/dev/null | sed -n 's/^ssid=//p' | head -n 1; }
+
+write_ssid() { ( umask 077; printf '%s\n' "$1" > "$SSIDF" ) 2>/dev/null; }
+
+# The network the lease was obtained on, given the one reported before udhcpc
+# was run. When the station moved between two named networks while udhcpc
+# asked, which one answered is not known: both names are kept (two lines,
+# which no reported name equals), so the next CONNECTED starts the client
+# over. A name reported only afterwards (not yet associated before) is the
+# lease's.
+record_lease_ssid() { # NAME-BEFORE
+	_after=$(cur_ssid)
+	if [ -n "$1" ] && [ "$1" != "$_after" ]; then
+		( umask 077; printf '%s\n%s\n' "$1" "$_after" > "$SSIDF" ) 2>/dev/null
+		log "the network changed while the lease was asked for; the next CONNECTED asks again"
+		return 0
+	fi
+	if [ -n "$_after" ]; then
+		write_ssid "$_after"
+	else
+		rm -f "$SSIDF"
+	fi
+}
+
+# The lease is released (USR2: release, deconfigure, wait) before the client
+# is ended. Not with -R: TERM, which is also what every process gets at
+# shutdown, then ends it without a release, so a restart of the Echo keeps its
+# lease as before and the router is not invited to give its address away.
+stop_client() {
+	if _cp=$(client_pid); then
+		kill -USR2 "$_cp" 2>/dev/null
+		_t=0
+		while has_ip && [ $_t -lt "$(ticks 1)" ]; do
+			nap
+			_t=$((_t + 1))
+		done
+		end_process "$_cp" "the DHCP client"
+	fi
+	rm -f "$PIDFILE"
+}
+
+stop_listener() {
+	if _lp=$(listener_pid); then
+		end_process "$_lp" "the event listener"
+	fi
+	rm -f "$LPID"
+}
+
+# The listener, unless one runs. Not -B: wpa_cli writes -B's pidfile from its
+# daemonised child, after the parent has returned, so a call made just after
+# could start a second one. This writes the pidfile before it returns.
+ensure_listener() {
+	listener_pid >/dev/null && return 0
+	rm -f "$LPID"
+	setsid wpa_cli -i "$IFACE" -a "$SELF" </dev/null >/dev/null 2>&1 &
+	echo $! > "$LPID"
+}
+
+# udhcpc, in the foreground until it has a lease (-n: exits 1 without one;
+# -b: forks to the background without one and keeps asking). It deconfigures
+# wlan0 when it starts.
+run_client() { # -n|-b
+	rm -f "$PIDFILE"
+	udhcpc -i "$IFACE" "$1" -t 4 -T 3 -p "$PIDFILE" </dev/null >/dev/null 2>&1
+}
+
+# A running client with an address satisfies start at once: a caller that has
+# just moved the station to another network calls stop (or restart) first.
+do_start() { # -n|-b
+	if client_pid >/dev/null; then
+		if [ "$1" = -b ] || has_ip; then
+			ensure_listener
+			return 0
+		fi
+		# Running, but no lease yet (a start-bg still asking): the caller
+		# wants a verdict, so a client is asked for one in the foreground.
+		log "a client runs without an address; it is started over"
+		stop_client
+	fi
+	# The listener first: a CONNECTED that comes while udhcpc asks (up to
+	# about 12 s) then waits for the lock and is acted on as soon as this
+	# call ends, instead of being missed. (wpa_cli passes no CONNECTED for an
+	# association that existed before it started.)
+	ensure_listener
+	_before=$(cur_ssid)
+	run_client "$1"
+	_rc=$?
+	if [ "$1" = -n ]; then
+		if [ $_rc -eq 0 ] && has_ip; then
+			record_lease_ssid "$_before"
+			log "lease obtained; the client stays and renews"
+			return 0
+		fi
+		# Nothing left behind.
+		stop_client
+		stop_listener
+		rm -f "$SSIDF"
+		case $_rc in
+		0|1)
+			log "no lease"
+			return 1 ;;
+		esac
+		log "udhcpc could not be run (status $_rc)"
+		return 4
+	fi
+	case $_rc in
+	0) ;;
+	*)
+		stop_client
+		stop_listener
+		rm -f "$SSIDF"
+		log "udhcpc could not be run (status $_rc)"
+		return 4 ;;
+	esac
+	record_lease_ssid "$_before"
+	return 0
+}
+
+do_stop() {
+	stop_listener
+	stop_client
+	rm -f "$SSIDF"
+	ip -4 addr flush dev "$IFACE" 2>/dev/null
+}
+
+do_renew() {
+	if _cp=$(client_pid); then
+		kill -USR1 "$_cp" 2>/dev/null
+		return 0
+	fi
+	do_start -b
+}
+
+# The client only, for the event entry: the listener that called it stays.
+restart_client() {
+	stop_client
+	ip -4 addr flush dev "$IFACE" 2>/dev/null
+	rm -f "$SSIDF"
+	do_start -b
+}
+
+# The entry wpa_cli -a calls. wpa_cli waits for its action file, so this only
+# checks the event and hands it to a detached "event" call, which takes the
+# lock: a listener blocked here could not exit when stop ends it, and stop
+# would wait for it while holding the lock that this call waits for.
+# Only for the current listener: wpa_cli runs its action file as its own child
+# (or, should it go through a shell, as a grandchild).
+take_event() { # IFACE EVENT
+	[ "$1" = "$IFACE" ] || return 0
+	case "$2" in
+	CONNECTED|DISCONNECTED) ;;
+	*) return 0 ;;
+	esac
+	_l=$(listener_pid) || _l=none
+	_pp=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$PPID/status" 2>/dev/null)
+	if [ "$_l" != "$PPID" ] && [ "$_l" != "${_pp:-x}" ]; then
+		log "$2 from a listener that is no longer current: ignored"
+		return 0
+	fi
+	setsid "$SELF" event "$2" "$_l" </dev/null >/dev/null 2>&1 &
+	return 0
+}
+
+# The event, with the lock held, for listener LPID: ignored when that is no
+# longer the current listener (stop ran in between).
+do_event() { # EVENT LISTENER-PID
+	_l=$(listener_pid) || _l=none
+	if [ "$_l" != "$2" ]; then
+		log "$1 from a listener that is no longer current: ignored"
+		return 0
+	fi
+	set -- "$IFACE" "$1"
+	if [ "$2" = DISCONNECTED ]; then
+		log "disconnected; the client and the address are kept"
+		return 0
+	fi
+	_now=$(cur_ssid)
+	if ! client_pid >/dev/null; then
+		log "connected, no client running: one is started"
+		do_start -b
+	elif ! has_ip; then
+		log "connected, no address: the client is started over"
+		restart_client
+	elif [ -z "$_now" ]; then
+		# wpa_supplicant did not say which network: the cheaper guess. Not
+		# signalled (see the top of this file: a renew asked for by SIGUSR1
+		# can cost the address when the server is slow to answer); the client
+		# renews at half the lease, and handles a refusal or the lease's end.
+		log "connected (network not reported); the client keeps its lease"
+	elif [ ! -s "$SSIDF" ]; then
+		# The client was started before the station was associated.
+		write_ssid "$_now"
+		log "connected; the client keeps its lease"
+	elif [ "$(cat "$SSIDF" 2>/dev/null)" = "$_now" ]; then
+		log "connected to the same network; the client keeps its lease"
+	else
+		log "connected to another network: a new lease is asked for"
+		restart_client
+	fi
+	return 0
+}
+
+# --- the lock ----------------------------------------------------------------
+# mkdir, not flock (busybox may lack flock). The holder's pid is in it; a lock
+# whose holder has gone is taken over. A waiter ended by a signal while it
+# holds lock.break removes it on the way out (_breaking), so a later dead
+# holder can still be taken over.
+take_lock() {
+	_t=0
+	_empty=0
+	_breaking=no
+	trap 'if [ "$_breaking" = yes ]; then rmdir "$LOCK.break" 2>/dev/null; fi' EXIT
+	trap 'exit 143' INT TERM HUP
+	while ! mkdir "$LOCK" 2>/dev/null; do
+		_h=$(cat "$LOCK/pid" 2>/dev/null)
+		case "$_h" in
+		""|*[!0-9]*)
+			# Between the holder's mkdir and its pid; or a holder that died
+			# there. Taken over after two seconds.
+			_empty=$((_empty + 1))
+			_gone=no
+			[ $_empty -ge "$(ticks 2)" ] && _gone=yes ;;
+		*)
+			_gone=no
+			kill -0 "$_h" 2>/dev/null || _gone=yes ;;
+		esac
+		# Taken over by one waiter at a time, which looks again: another may
+		# have taken it over, and holds it now, since this one looked.
+		if [ $_gone = yes ] && mkdir "$LOCK.break" 2>/dev/null; then
+			_breaking=yes
+			_h2=$(cat "$LOCK/pid" 2>/dev/null)
+			if [ "$_h2" = "$_h" ] && { [ -z "$_h" ] || ! kill -0 "$_h" 2>/dev/null; }; then
+				rm -rf "$LOCK"
+				log "took over a lock its holder left"
+			fi
+			rmdir "$LOCK.break" 2>/dev/null
+			_breaking=no
+			_empty=0
+			continue
+		fi
+		[ $_t -ge "$(ticks $LOCK_WAIT)" ] && return 1
+		nap
+		_t=$((_t + 1))
+	done
+	echo $$ > "$LOCK/pid"
+	trap 'rm -rf "$LOCK"' EXIT
+	trap 'exit 143' INT TERM HUP
+	return 0
+}
+
+# ------------------------------------------------------------------------------
+
+case "${1:-}" in
+start|start-bg|stop|renew|restart) ;;
+event)
+	case "${2:-}" in
+	CONNECTED|DISCONNECTED) ;;
+	*) exit 2 ;;
+	esac ;;
+"$IFACE")
+	take_event "$1" "${2:-}"
+	exit 0 ;;
+*)
+	# An event for another interface: not this helper's.
+	[ $# -eq 2 ] && exit 0
+	echo "usage: $0 {start|start-bg|stop|renew|restart} | $0 $IFACE {CONNECTED|DISCONNECTED}" >&2
+	exit 2 ;;
+esac
+
+if [ ! -d "$RUN" ]; then
+	mkdir -p "$RUN" 2>/dev/null
+	chmod 700 "$RUN" 2>/dev/null
+fi
+if [ ! -d "$RUN" ]; then
+	# Not a directory (or not creatable): the lock cannot be taken; no wait.
+	log "${1} ${2:-}: $RUN is not a directory; nothing done"
+	exit 3
+fi
+[ "$1" = event ] && LOCK_WAIT=$EVENT_LOCK_WAIT
+if ! take_lock; then
+	log "${1} ${2:-}: another call held the lock for ${LOCK_WAIT}s; nothing done"
+	exit 3
+fi
+cap_log
+
+case "$1" in
+start) do_start -n ;;
+start-bg) do_start -b ;;
+stop)
+	do_stop
+	log "stopped; address flushed" ;;
+renew) do_renew ;;
+restart)
+	do_stop
+	log "restart: a new lease is asked for"
+	do_start -b ;;
+event) do_event "$2" "${3:-}" ;;
+esac
+_rc=$?
+# The verdict line the callers look for (see the top of this file): printed
+# only by a run that got here.
+echo "dhcp-done $_rc"
+exit $_rc

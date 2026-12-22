@@ -103,6 +103,7 @@ and check them against its `SHA256SUMS`. Then follow the installation guide,
 | `pmos-amazon-biscuit-vX.Y.zip` | Install this project, replacing Fire OS |
 | `amazon-biscuit-restore.zip` | Put this Echo's own files back into an installed system |
 | `amazon-biscuit-stock-restore.zip` | Take the Echo back to the stock layout, ready for Fire OS 6 |
+| `amazon-biscuit-boot-repair.zip` | Make an installed Echo start again after an update stopped it, keeping its settings |
 
 **Updating:** the Echo checks this project's package feed
 (`https://liamtw22.github.io/biscuit-apk/edge`), which is on by default and
@@ -138,9 +139,9 @@ the ambient ring effects. [PROVENANCE.md](PROVENANCE.md) lists them.
 | `docs/HARDWARE.md` | What is inside the Echo and how each part is supported |
 
 The kernel is also published as a git tree:
-[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r243),
-branch `biscuit-r243`, where the device tree is readable as one file and the
-Wi-Fi driver's changes are a separate commit on top of Amazon's original
+[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r247),
+branch `biscuit-r247`, where the device tree is readable as one file and the
+Wi-Fi driver's changes are separate commits on top of Amazon's original
 files.
 
 ## Building
@@ -188,5 +189,8 @@ This builds on the work of many people:
 - **Audio and Bluetooth:** BlueZ, bluez-alsa, PipeWire and WirePlumber,
   SpeexDSP, and chrony for time.
 - **Settings page:** TweetNaCl-js.
+
+Contributors: jonasradke (diagnosis and fixes for the update path in v1.0.1,
+issue #1).
 
 Maintained by liamtw22 and contributors.

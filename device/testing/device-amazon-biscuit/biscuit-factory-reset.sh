@@ -84,7 +84,12 @@ rc-service biscuit-settings stop >/dev/null 2>&1 || true
 # Empty the directories rather than removing them: they are bind-mount targets,
 # and removing a mount point out from under a live bind mount leaves the rootfs
 # path dangling until the next boot.
-rm -rf "$STORE"/wpa_supplicant/wpa_supplicant.conf
+rm -rf "$STORE"/wpa_supplicant/wpa_supplicant.conf "$STORE"/wpa_supplicant/wpa_supplicant.conf.prev \
+	"$STORE"/wpa_supplicant/wpa_supplicant.conf.prev.tmp
+# And the marker of a network setup saved for the next start to try: there is
+# nothing left to try. (wifi.start would remove it at that start too.) With it
+# the settings page's record of how its last change of network ended.
+rm -f "$STORE"/wifi-trial "$STORE"/wifi-trial.result "$STORE"/wifi-trial.result.tmp
 rm -rf "$STORE"/bluetooth/* "$STORE"/bluetooth/.[!.]* 2>/dev/null || true
 rm -f "$STORE"/etc/hostname
 
@@ -116,6 +121,11 @@ rm -f "$STORE"/provisioned
 # owner's choice for the next one, who was never asked. (The settings page's
 # "erase everything" takes it too; see /usr/share/biscuit/reset.conf.)
 rm -f "$STORE"/apps-pending
+
+# The address of the Home Assistant that last ran the voice assistant, which
+# it waits for for a few minutes after a restart. A new owner's Home
+# Assistant is somewhere else.
+rm -f "$STORE"/voice-assistant-satellite "$STORE"/voice-assistant-satellite.tmp
 
 echo "erased; rebooting into setup"
 sync

@@ -33,6 +33,7 @@ function does.
 """
 
 import contextlib
+import fcntl
 import glob
 import json
 import os
@@ -184,7 +185,10 @@ class WpaCtrl:
         request and its answer, so they are skipped rather than returned as the
         reply to whatever was asked.
         """
-        self.sock.send(command.encode())
+        # surrogateescape: a value read from the saved file as it is on disk
+        # (a name or passphrase set-up wrote in another encoding) goes back
+        # byte for byte.
+        self.sock.send(command.encode("utf-8", "surrogateescape"))
         deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.001, deadline - time.monotonic()))
@@ -364,26 +368,49 @@ def wifi_scan(wait=True, with_status=False):
     wpa_supplicant answers FAIL-BUSY when it is already scanning, which is the
     normal case on a device that is disconnected and retrying, and the cached
     results from that in-flight scan are exactly what the caller wanted.
+
+    A scan-only request (SCAN TYPE=ONLY) unless nothing is associated. After a
+    plain SCAN wpa_supplicant runs its network selection on the results, and
+    an enabled saved network of higher priority in range makes it leave the
+    one it is on (wpa_supplicant 2.11: wpas_ctrl_scan accepts SCAN while
+    COMPLETED, and the result handler ends in
+    wpas_select_network_from_last_scan). On a Wi-Fi driver without the
+    disconnect fix (wifi_change_path) leaving a link like that takes the Echo
+    off Wi-Fi until a restart. TYPE=ONLY sets a result handler, and with one
+    set the selection is skipped. In DISCONNECTED, INACTIVE and SCANNING
+    nothing is associated, a selection can only start a join, and the plain
+    SCAN is kept there: whether a scan-only request would delay
+    wpa_supplicant's own next try is not known. The wait below still ends:
+    the scan-only handler also sends CTRL-EVENT-SCAN-RESULTS, and wait_scan
+    gives up after ten seconds anyway.
+
+    Nothing is asked of the radio while a network change runs or a change
+    is tried at this start: the cached results are returned (state "busy").
     """
-    scan = {"state": "unavailable", "cached": True}
+    scan = {"state": "unavailable", "cached": True, "request": ""}
     def result(networks):
         return {"networks": networks, "scan": scan} if with_status else networks
     if not wpa_available():
         return result([])
     try:
         with WpaCtrl() as c:
+            state = _kv_block(c.cmd("STATUS")).get("wpa_state", "")
+            request = scan_request(state)
+            scan["request"] = request
+            if _change_running() or _trial_running():
+                scan["state"] = "busy"
             # Association can stay COMPLETED during a background scan. Attach
             # before requesting it so even an immediate completion is retained.
-            if wait:
+            elif wait:
                 with WpaCtrl() as monitor:
                     attached = monitor.cmd("ATTACH").strip() == "OK"
-                    reply = c.cmd("SCAN").strip()
+                    reply = c.cmd(request).strip()
                     if attached and reply in ("OK", "FAIL-BUSY"):
                         scan["state"] = monitor.wait_scan()
                     else:
                         scan["state"] = "failed"
             else:
-                scan["state"] = "pending" if c.cmd("SCAN").strip() == "OK" else "failed"
+                scan["state"] = "pending" if c.cmd(request).strip() == "OK" else "failed"
             scan["cached"] = scan["state"] != "complete"
             text = c.cmd("SCAN_RESULTS")
     except (OSError, TimeoutError) as err:
@@ -428,70 +455,45 @@ def wifi_scan(wait=True, with_status=False):
     return result(sorted(seen.values(), key=lambda n: -n["rssi"]))
 
 
+def scan_request(wpa_state):
+    """The scan to ask for in this wpa_state (see wifi_scan)."""
+    if wpa_state in ("DISCONNECTED", "INACTIVE", "SCANNING"):
+        return "SCAN"
+    return "SCAN TYPE=ONLY"
+
+
 def _wpa_quote(value):
-    """A wpa_supplicant string literal.
+    """A wpa_supplicant string literal: the value between double quotes, as it is.
 
-    SET_NETWORK takes a quoted string whose only escapes are backslash and
-    double quote. Anything else is passed through, so a PSK with spaces or a $
-    in it arrives intact.
+    wpa_supplicant 2.11 reads a quoted value (wpa_config_parse_string, and
+    wpa_config_parse_psk for a passphrase) as every byte after the first
+    quote up to the LAST one, with no escapes, both in the file and in
+    SET_NETWORK; it writes a passphrase back the same way. So a passphrase
+    with double quotes, a backslash, spaces or a $ arrives intact only when
+    nothing is added. (This used to put a backslash before each backslash and
+    double quote, and wpa_supplicant then kept those backslashes as part of
+    the passphrase.) The callers refuse control characters, which would end a
+    line of the saved file.
     """
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return '"' + value + '"'
 
 
-def wifi_connect(ssid, psk=None, hidden=False):
-    """Join a network, replacing any saved entry for the same name.
+def _ssid_value(ssid):
+    """A network name for SET_NETWORK and the file: quoted when it is plain
+    ASCII, else as hex, which is how wpa_supplicant writes such a name."""
+    if all(32 <= ord(ch) < 127 for ch in ssid):
+        return _wpa_quote(ssid)
+    return ssid.encode("utf-8").hex()
 
-    Returns (ok, message). The caller polls wifi_status() for the outcome
-    rather than blocking here: association plus DHCP can take fifteen seconds
-    on this radio, which is far longer than a settings page should hold a
-    request open.
+
+def wifi_connect(ssid, psk=None, hidden=False, confirm=False):
+    """Join a network. (ok, message); see wifi_change_join, which this calls.
+
+    Kept for the page as it was: the change itself now runs as described at
+    "Changing the Wi-Fi network" below.
     """
-    if not wpa_available():
-        return False, "Wi-Fi is not running on this device."
-    if not ssid:
-        return False, "A network name is required."
-    if psk is not None and psk != "" and not 8 <= len(psk) <= 63:
-        return False, "A Wi-Fi password must be 8 to 63 characters."
-
-    try:
-        with WpaCtrl(timeout=10.0) as c:
-            # Replace rather than accumulate: rejoining a network with a
-            # corrected password otherwise leaves the old entry in the file,
-            # and wpa_supplicant will happily keep retrying the wrong one.
-            for net in wifi_saved():
-                if net["ssid"] == ssid:
-                    c.cmd("REMOVE_NETWORK %d" % net["id"])
-
-            nid = c.cmd("ADD_NETWORK").strip()
-            if not nid.isdigit():
-                return False, "Could not add the network."
-
-            def setnet(key, value):
-                return c.cmd("SET_NETWORK %s %s %s" % (nid, key, value)).startswith("OK")
-
-            if not setnet("ssid", _wpa_quote(ssid)):
-                c.cmd("REMOVE_NETWORK %s" % nid)
-                return False, "Could not set the network name."
-            if hidden:
-                setnet("scan_ssid", "1")
-            if psk:
-                if not setnet("psk", _wpa_quote(psk)):
-                    c.cmd("REMOVE_NETWORK %s" % nid)
-                    return False, "That password was not accepted by the Wi-Fi driver."
-            else:
-                setnet("key_mgmt", "NONE")
-
-            c.cmd("ENABLE_NETWORK %s" % nid)
-            c.cmd("SELECT_NETWORK %s" % nid)      # also disables the others
-            # update_config=1 is set in the shipped wpa_supplicant.conf, so this
-            # writes through the persist bind mount.
-            if not c.cmd("SAVE_CONFIG").startswith("OK"):
-                _log("SAVE_CONFIG refused; the join is live but will not survive a reboot")
-            _protect_wpa_conf()
-            c.cmd("RECONNECT")
-    except (OSError, TimeoutError) as err:
-        return False, "Wi-Fi did not respond: %s" % err
-    return True, "Connecting to %s." % ssid
+    r = wifi_change_join(ssid, psk, hidden, confirm)
+    return r["ok"], r["message"]
 
 
 def _protect_wpa_conf():
@@ -515,31 +517,17 @@ def _protect_wpa_conf():
         _log("could not restrict %s: %s", WPA_CONF, err)
 
 
-def wifi_forget(nid):
-    if not wpa_available():
-        return False, "Wi-Fi is not running on this device."
-    try:
-        with WpaCtrl() as c:
-            if not c.cmd("REMOVE_NETWORK %d" % int(nid)).startswith("OK"):
-                return False, "No such saved network."
-            c.cmd("SAVE_CONFIG")
-            _protect_wpa_conf()
-    except (OSError, TimeoutError, ValueError) as err:
-        return False, "Wi-Fi did not respond: %s" % err
-    return True, "Network forgotten."
+def wifi_forget(nid, confirm=False):
+    """(ok, message); see wifi_change_forget."""
+    r = wifi_change_forget(nid, confirm)
+    return r["ok"], r["message"]
 
 
-def wifi_select(nid):
-    """Switch to an already-saved network."""
-    if not wpa_available():
-        return False, "Wi-Fi is not running on this device."
-    try:
-        with WpaCtrl() as c:
-            if not c.cmd("SELECT_NETWORK %d" % int(nid)).startswith("OK"):
-                return False, "No such saved network."
-    except (OSError, TimeoutError, ValueError) as err:
-        return False, "Wi-Fi did not respond: %s" % err
-    return True, "Switching network."
+def wifi_select(nid, confirm=False):
+    """Switch to an already-saved network. (ok, message); see
+    wifi_change_select."""
+    r = wifi_change_select(nid, confirm)
+    return r["ok"], r["message"]
 
 
 def wifi_reconnect():
@@ -618,7 +606,7 @@ def bt_audio_transports():
     Returns {mac: set(of directions)} where a direction is "sink" (we play to
     it) or "source" (it plays to us).
     """
-    rc, out, _ = _run(["bluealsa-cli", "list-pcms"], timeout=8)
+    rc, out, _ = _run(["bluealsactl", "list-pcms"], timeout=8)
     if rc != 0:
         return {}
     found = {}
@@ -734,7 +722,7 @@ def bt_devices():
     """Paired peers, each with its role and connection state.
 
     bluealsa is asked ONCE and the answer passed down, rather than per device:
-    each `bluealsa-cli list-pcms` is a round trip, and this already pays for one
+    each `bluealsactl list-pcms` is a round trip, and this already pays for one
     `bluetoothctl info` per peer.
     """
     transports = bt_audio_transports()
@@ -1675,6 +1663,1467 @@ def start_package_job(action, pkg_id):
 
 
 # ---------------------------------------------------------------------------
+# Changing the Wi-Fi network
+# ---------------------------------------------------------------------------
+#
+# WHY A CHANGE IS NOT A SELECT_NETWORK AND A SAVE_CONFIG ANY MORE. The page
+# used to send SELECT_NETWORK, which disables every other network, then
+# SAVE_CONFIG at once, and asked for no address. On a Wi-Fi driver that never
+# reports a disconnect user space asked for, the kernel then refuses every
+# join until the module is reloaded or the Echo restarts: the Echo was left
+# with no Wi-Fi and its old network disabled on disk. Every way wpa_supplicant
+# has of leaving a connected link (a switch, a stop, its own time limit on a
+# failed key handshake, a switch after a scan) does that on such a driver.
+#
+# So a change - a join from the network list, "Connect" on a saved network,
+# Forget of the network the Echo is on - takes one of two paths, chosen by the
+# RUNNING driver (wifi_change_path), never by a package version: an update
+# can install a fixed kernel that is not running yet.
+#
+#   live     The driver reports the disconnect (its parameter reads Y) and
+#            WIFI_LIVE_SWITCH is on. A detached job (wifi-change-job below)
+#            selects the network in memory only, waits for the join, asks
+#            biscuit-wlan-dhcp for a new lease and saves only once it has an
+#            address; otherwise it goes back to the network it had, with a new
+#            lease, and records "restart needed" if that fails too.
+#   restart  Any other driver. Nothing is sent to wpa_supplicant before the
+#            owner confirms. Then a detached job keeps the working file as
+#            wpa_supplicant.conf.prev, writes the network to try alone as the
+#            file, writes the one-shot marker /opt/persist/wifi-trial ("page")
+#            and restarts through biscuit-setup.sh reboot-checked (the checks
+#            of the page's own Restart). wifi.start tries it alone, once: an
+#            address keeps it and puts the kept networks back below it
+#            (wifi-trial-merge below); anything else puts the kept file back
+#            and restarts once more. wifi.start records which of the two
+#            happened in WIFI_TRIAL_RESULT.
+#
+# Either way the other networks stay saved and enabled below the new one, an
+# entry of the same name is replaced only once the new one has worked, and a
+# change is refused (wifi_change_refusal) while one of the things that the
+# page's Restart refuses for is true, or set-up, a trial or a pending restart
+# is open.
+
+# The live path at all. On in v1.0.1; the release's unit session decides. With
+# it off every driver takes the restart path.
+WIFI_LIVE_SWITCH = True
+# Present, and Y, only on a Wi-Fi driver that reports a disconnect user space
+# asked for (kernel 7.0.0_rc6-r247 on).
+DISCONNECT_FIX = "/sys/module/wlan_mt6625l/parameters/reports_local_disconnect"
+WPA_CONF_PREV = "/etc/wpa_supplicant/wpa_supplicant.conf.prev"
+# wifi.start's trial (shared with biscuit-setup.sh): the one-shot marker, the
+# guard wifi.start holds while it tries, and the outcome it records for the
+# page (on the persist partition: a failed trial restarts once more).
+WIFI_TRIAL = "/opt/persist/wifi-trial"
+WIFI_TRIAL_GUARD = "/run/wifi-trial.active"
+WIFI_TRIAL_RESULT = "/opt/persist/wifi-trial.result"
+# Written by wifi.start when a page trial failed and its restart is asked for
+# (under /run, so the restart itself removes it).
+WIFI_TRIAL_RESTART = "/run/wifi-trial.restart"
+# Why a restart is needed and was not made, on one line (biscuit-setup.sh
+# restart_needed writes it too).
+WIFI_RESTART_NEEDED = "/run/wifi-restart-needed"
+SETUP_LOCK = "/run/biscuit-setup.lock"
+SETUP_SCRIPT = "/usr/bin/biscuit-setup.sh"
+WLAN_DHCP = "/usr/libexec/biscuit-wlan-dhcp"
+WIFI_LOG = "/var/log/wifi-start.log"
+# The change job's record (this boot only) and its lock.
+WIFI_RUNDIR = "/run/biscuit-wifi"
+# The update's "Restart to finish" (biscuit_system REBOOT_FLAG).
+REBOOT_FLAG = "/run/biscuit-packages/reboot-required"
+# Seconds. The live job: the join, then an address once biscuit-wlan-dhcp has
+# been asked, and the way back (join and address together). The longest run
+# is about JOIN_WAIT + DHCP_CALL_WAIT + ADDR_WAIT + BACK_WAIT + DHCP_CALL_WAIT.
+JOIN_WAIT = 45
+ADDR_WAIT = 20
+# Into the address wait with none yet: the helper's renew, once. udhcpc -b
+# sends its four discovers in the first 12 s and then waits 20 s before the
+# next; the renew starts it discovering again within ADDR_WAIT.
+ADDR_RENEW = 12
+# Flushes of the old address before it counts as one that cannot be removed.
+FLUSH_TRIES = 3
+BACK_WAIT = 60
+DHCP_CALL_WAIT = 45
+CTRL_TIMEOUT = 6.0
+# The restart job's wait for biscuit-setup.sh reboot-checked, which itself
+# waits for a set-up session (up to 90 min) and a package job (up to 10 min).
+REBOOT_CALL_WAIT = 7200
+# A record still "running" with no job behind it, after this long, was cut off.
+JOB_START_GRACE = 15
+# A restart-path job at its restart for longer than this is waiting for
+# something (the page says so).
+RESTART_SLOW = 10
+
+CHANGE_WHY = "a Wi-Fi network change from the settings page"
+
+# Why a change is refused now, as the page should word it.
+REFUSALS = {
+    "no_wifi": "Wi-Fi is not running on this Echo.",
+    "no_answer": "Wi-Fi did not respond. Try again in a moment.",
+    "busy": "Another Wi-Fi change is still running. Wait for it to finish.",
+    "trial": "The Echo is still trying the network from the last change. Look again in a minute.",
+    "setup": "Set-up is running on this Echo. Finish or close it first.",
+    "change_pending": "Restart the Echo first: the last Wi-Fi change is not finished.",
+    "package_job": "Wait for the running update to finish.",
+    "boot_unsafe": "Do not restart yet: %s",
+    "boot_damaged": ("A boot partition may be damaged. Install the boot image again "
+                     "before changing the Wi-Fi network."),
+    "checks": "The restart checks could not be made, so nothing was changed.",
+    "restart_pending": "Restart to finish the update first.",
+    "restart_needed": "Restart the Echo first: %s",
+    "trial_restart": ("The last change did not work and the Echo is about to restart once more. "
+                      "Look again once it is back."),
+    "no_owner": "Finish set-up first: this Echo has no owner account yet.",
+    "no_restart": "This Echo cannot restart for a Wi-Fi change: biscuit-setup.sh is missing.",
+}
+
+# Why a change did not work, for "Could not join ... (REASON)".
+REASONS = {
+    "wrong_key": "the password was not accepted",
+    "not_found": "the network was not found",
+    "no_join": "it did not connect in time",
+    "no_address": "the network gave no address",
+    "lost": "the connection dropped straight after joining",
+    "flush": "the old address could not be removed",
+    "rejected": "Wi-Fi did not accept the network's settings",
+    "no_answer": "Wi-Fi stopped answering",
+    "save": "the change could not be saved",
+    "store": "the change could not be written to the settings store",
+    "no_network": "that network is not saved any more",
+    "only_network": "no other network is saved",
+    "error": "the change stopped with an error",
+    "interrupted": "the change was interrupted",
+    "not_tried": "the restart did not try it",
+    "merge": "the networks that were kept could not be put back",
+}
+
+
+def _wlog(fmt, *args):
+    """A line in wifi-start.log, beside wifi.start's and the DHCP helper's.
+    Never with a network name: the log is readable by the wheel group."""
+    try:
+        with open(WIFI_LOG, "a") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S") + " settings: "
+                    + (fmt % args if args else fmt) + "\n")
+    except OSError:
+        pass
+
+
+def _first_line(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip():
+                    return line.strip()[:300]
+    except OSError:
+        pass
+    return None
+
+
+def _durable_write(path, data, mode=0o600):
+    """Written beside, synced, renamed into place, the rename synced.
+    Created with MODE, never wider for a moment."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "surrogateescape")
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    _durable_replace(tmp, path)
+
+
+def _sync_dir(path):
+    try:
+        fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _remove(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return
+    _sync_dir(path)
+
+
+def _has_ctrl(text):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def _int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _ssid_bytes(value):
+    """A name as wpa_supplicant gives it (GET_NETWORK, the file): "quoted",
+    P"escaped" or hex, as bytes, so that names compare whatever the form."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1].encode("utf-8", "surrogateescape")
+    if value.startswith('P"') and value.endswith('"'):
+        try:
+            return value[2:-1].encode("latin-1", "backslashreplace").decode(
+                "unicode_escape").encode("latin-1")
+        except (UnicodeError, ValueError):
+            return value.encode("utf-8", "surrogateescape")
+    try:
+        return bytes.fromhex(value)
+    except ValueError:
+        return value.encode("utf-8", "surrogateescape")
+
+
+def _ssid_text(name):
+    return name.decode("utf-8", "replace") if name is not None else ""
+
+
+def _networks(c):
+    """Every network in the running wpa_supplicant: id, name (bytes),
+    disabled, current, priority."""
+    rows = []
+    for line in c.cmd("LIST_NETWORKS").splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 4 or not parts[0].isdigit():
+            continue
+        nid = int(parts[0])
+        raw = c.cmd("GET_NETWORK %d ssid" % nid).strip()
+        prio = _int(c.cmd("GET_NETWORK %d priority" % nid).strip())
+        rows.append({
+            "id": nid,
+            "name": parts[1].encode("utf-8", "surrogateescape") if raw.startswith("FAIL") else _ssid_bytes(raw),
+            "disabled": "[DISABLED]" in parts[3],
+            "current": "[CURRENT]" in parts[3],
+            "priority": prio or 0,
+        })
+    return rows
+
+
+def _current_id(status):
+    """The network wpa_supplicant is connected on, or None."""
+    if status.get("wpa_state") != "COMPLETED":
+        return None
+    return _int(status.get("id"))
+
+
+# From the start of an association to COMPLETED: the network STATUS names is
+# the one the station is on, or is joining.
+LINK_STATES = ("AUTHENTICATING", "ASSOCIATING", "ASSOCIATED", "4WAY_HANDSHAKE",
+               "GROUP_HANDSHAKE", "COMPLETED")
+
+
+def _in_use_ids(status, nets):
+    """The networks a Forget must treat as the one the Echo is on: STATUS's
+    id from AUTHENTICATING to COMPLETED, and LIST_NETWORKS' [CURRENT] (which
+    the page shows as current)."""
+    ids = {n["id"] for n in nets if n["current"]}
+    if status.get("wpa_state") in LINK_STATES and _int(status.get("id")) is not None:
+        ids.add(_int(status.get("id")))
+    return ids
+
+
+# --- which path, and whether now ---------------------------------------------
+
+def wifi_change_path():
+    """{"path": "live"|"restart", "why": "driver"|"switched_off"}.
+
+    By the running driver's parameter only: a kernel that is installed but not
+    yet started, a build without the fix and a parameter that cannot be read
+    all take the restart path.
+    """
+    try:
+        with open(DISCONNECT_FIX) as f:
+            fixed = f.read().strip() == "Y"
+    except OSError:
+        fixed = False
+    if not fixed:
+        return {"path": "restart", "why": "driver"}
+    if not WIFI_LIVE_SWITCH:
+        return {"path": "restart", "why": "switched_off"}
+    return {"path": "live", "why": "driver"}
+
+
+def _lock_fd():
+    os.makedirs(WIFI_RUNDIR, exist_ok=True)
+    os.chmod(WIFI_RUNDIR, 0o700)
+    return os.open(os.path.join(WIFI_RUNDIR, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+
+
+def _try_lock():
+    """The change lock, or None when a change holds it. flock, so that it goes
+    with the job however the job ends."""
+    fd = _lock_fd()
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def _change_running():
+    try:
+        fd = _try_lock()
+    except OSError:
+        return False
+    if fd is None:
+        return True
+    os.close(fd)
+    return False
+
+
+def _trial_running():
+    """wifi.start is trying a network at this start (its guard names it)."""
+    pid = _int(_first_line(WIFI_TRIAL_GUARD))
+    if not pid:
+        return False
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            return b"wifi.start" in f.read()
+    except OSError:
+        return False
+
+
+def _owner_ok():
+    """As wifi.start's trial asks: the marker names an account that exists."""
+    name = _first_line(PROVISIONED)
+    if not name:
+        return False
+    try:
+        pwd.getpwnam(name)
+    except KeyError:
+        return False
+    return True
+
+
+def _system():
+    mod = sys.modules.get("biscuit_system")
+    if mod is not None:
+        return mod
+    try:
+        import biscuit_system as mod
+    except Exception as err:          # noqa: BLE001 - any failure: no checks
+        _log("biscuit_system could not be loaded: %s", err)
+        return None
+    return mod
+
+
+def _refusal(code, detail=None):
+    text = REFUSALS[code]
+    if "%s" in text:
+        text = text % (detail or "")
+    return {"code": code, "message": text}
+
+
+def wifi_change_refusal(path=None, holding=False, plain=False):
+    """Why a change may not be made now, as {"code", "message"}, or None.
+
+    PATH is "live" or "restart" (wifi_change_path's). HOLDING: the caller
+    holds the change lock. PLAIN: a change that neither leaves the link nor
+    restarts (Forget of a network the Echo is not on): only what would make
+    its save wrong is checked.
+    """
+    if not wpa_available():
+        return _refusal("no_wifi")
+    if not holding and _change_running():
+        return _refusal("busy")
+    if _trial_running():
+        return _refusal("trial")
+    if os.path.isdir(SETUP_LOCK):
+        return _refusal("setup")
+    # A kept file outside a trial: the next start puts it back, over anything
+    # saved now.
+    if os.path.exists(WPA_CONF_PREV):
+        return _refusal("change_pending")
+    # Before the plain case too: after a job that ended without coming back,
+    # or was cut off, wpa_supplicant's memory may hold the others disabled
+    # (SELECT_NETWORK disables them there), and a plain Forget's SAVE_CONFIG
+    # would write that.
+    needed = _first_line(WIFI_RESTART_NEEDED)
+    if needed:
+        return _refusal("restart_needed", needed)
+    cut = _job_cut_off()
+    if cut:
+        return _refusal("restart_needed", _cut_off_why(cut))
+    # A failed page trial's restart is on its way.
+    if os.path.exists(WIFI_TRIAL_RESTART):
+        return {"code": "trial", "message": REFUSALS["trial_restart"]}
+    if plain:
+        return None
+    # The checks of the page's own Restart (biscuit-settings.py /api/updates),
+    # for both paths: the live one can end in "restart needed".
+    job = package_job()
+    if job and job.get("state") == "running":
+        return _refusal("package_job")
+    system = _system()
+    if system is None:
+        return _refusal("checks")
+    try:
+        unsafe = system.boot_unsafe()
+        damaged = system.boot_damaged()
+    except Exception as err:          # noqa: BLE001
+        _log("restart checks failed: %s", err)
+        return _refusal("checks")
+    if unsafe:
+        return _refusal("boot_unsafe", unsafe)
+    if damaged:
+        return _refusal("boot_damaged")
+    if os.path.exists(getattr(system, "REBOOT_FLAG", REBOOT_FLAG)):
+        return _refusal("restart_pending")
+    if path == "restart":
+        if not _owner_ok():
+            return _refusal("no_owner")
+        if not os.access(SETUP_SCRIPT, os.X_OK):
+            return _refusal("no_restart")
+    return None
+
+
+# --- what the page calls ------------------------------------------------------
+
+def _answer(ok, state, path="", code="", message="", **extra):
+    out = {"ok": ok, "state": state, "path": path, "code": code, "message": message}
+    out.update(extra)
+    return out
+
+
+def _check_new(ssid, psk):
+    """Why a typed network cannot be used, or None."""
+    if not ssid:
+        return "A network name is required."
+    if _has_ctrl(ssid):
+        return "A network name cannot contain control characters."
+    try:
+        if len(ssid.encode("utf-8")) > 32:
+            return "A network name is at most 32 bytes."
+    except UnicodeError:
+        # A lone surrogate from the request's JSON.
+        return "A network name must be valid text."
+    if psk is not None:
+        if _has_ctrl(psk):
+            return "A Wi-Fi password cannot contain control characters."
+        try:
+            size = len(psk.encode("utf-8"))
+        except UnicodeError:
+            return "A Wi-Fi password must be valid text."
+        if not 8 <= size <= 63:
+            return "A Wi-Fi password must be 8 to 63 characters."
+    return None
+
+
+def wifi_change_join(ssid, psk=None, hidden=False, confirm=False):
+    """Join a network typed or picked from the list. See _change for the
+    answer; psk None or "" is an open network."""
+    ssid = "" if ssid is None else str(ssid)
+    psk = None if psk in (None, "") else str(psk)
+    bad = _check_new(ssid, psk)
+    if bad:
+        return _answer(False, "invalid", "", "invalid", bad)
+    return _change({"action": "join", "ssid": ssid, "psk": psk,
+                    "hidden": bool(hidden)}, confirm)
+
+
+def wifi_change_select(nid, confirm=False):
+    """"Connect" on a saved network, by its id in wifi_saved()."""
+    nid = _int(nid)
+    if nid is None or nid < 0:
+        return _answer(False, "invalid", "", "invalid", "No such saved network.")
+    return _change({"action": "select", "id": nid}, confirm)
+
+
+def wifi_change_forget(nid, confirm=False):
+    """Forget a saved network, by its id in wifi_saved(). A network the Echo
+    is not on is removed and saved at once (state "done"); the one it is on
+    is a change of network to the others."""
+    nid = _int(nid)
+    if nid is None or nid < 0:
+        return _answer(False, "invalid", "", "invalid", "No such saved network.")
+    return _change({"action": "forget", "id": nid}, confirm)
+
+
+def _restart_question(req):
+    new = req.get("ssid") or "the new network"
+    old = req.get("previous_ssid")
+    if req["action"] == "forget":
+        return ("Forgetting the network the Echo is on needs a restart on this Echo. It "
+                "restarts and joins one of the other saved networks; if it joins none, or "
+                "the one it joins gives it no address, it restarts once more and %s is kept."
+                % new)
+    back = (" and is back on %s" % old) if old else ""
+    return ("Changing the Wi-Fi network needs a restart on this Echo. It restarts and "
+            "tries %s on its own; if that does not work, it restarts once more%s."
+            % (new, back))
+
+
+def _plain_forget(c, net):
+    refusal = wifi_change_refusal(plain=True)
+    if refusal:
+        return _answer(False, "refused", "none", refusal["code"], refusal["message"])
+    fd = _try_lock()
+    if fd is None:
+        return _answer(False, "refused", "none", "busy", REFUSALS["busy"])
+    try:
+        if not c.cmd("REMOVE_NETWORK %d" % net["id"]).startswith("OK"):
+            return _answer(False, "invalid", "none", "no_network", "No such saved network.")
+        saved = c.cmd("SAVE_CONFIG").startswith("OK")
+        _protect_wpa_conf()
+    finally:
+        os.close(fd)
+    if not saved:
+        return _answer(False, "done", "none", "save",
+                       "Forgotten until the next restart: the change could not be saved.")
+    return _answer(True, "done", "none", "", "Network forgotten.")
+
+
+def _change(req, confirm):
+    """The one decision for every change, then the detached job.
+
+    The answer: {"ok", "state", "path", "code", "message"}, plus "target" and
+    "current" (names) where known. state:
+      "started"  a job runs; poll wifi_change_status() (ok true)
+      "confirm"  the restart path, not confirmed: ask, then call again with
+                 confirm=True (ok false, code "confirm"; nothing was sent)
+      "refused"  not now (code: a key of REFUSALS)
+      "invalid"  the request itself (code "invalid", "no_network",
+                 "only_network")
+      "done"     finished without a job: "already" (already on it), a plain
+                 Forget ("" or "save")
+    """
+    action = req["action"]
+    if not wpa_available():
+        return _answer(False, "refused", "", "no_wifi", REFUSALS["no_wifi"])
+    try:
+        with WpaCtrl() as c:
+            st = _kv_block(c.cmd("STATUS"))
+            nets = _networks(c)
+            cur = _current_id(st)
+            cur_net = next((n for n in nets if n["id"] == cur), None)
+            req["previous_ssid"] = _ssid_text(cur_net["name"]) if cur_net else ""
+            req["previous_id"] = cur
+            if action in ("select", "forget"):
+                net = next((n for n in nets if n["id"] == req["id"]), None)
+                if net is None:
+                    return _answer(False, "invalid", "", "no_network", "No such saved network.")
+                req["ssid"] = _ssid_text(net["name"])
+                req["ssid_hex"] = net["name"].hex()
+                if action == "select" and net["id"] == cur:
+                    return _answer(True, "done", "none", "already",
+                                   "Already connected to %s." % req["ssid"])
+                # A network being joined (or shown as current) is in use too:
+                # removing it would leave the link, so it is a change.
+                if action == "forget" and net["id"] != cur and \
+                        net["id"] not in _in_use_ids(st, nets):
+                    return _plain_forget(c, net)
+                if action == "forget" and not any(n["name"] != net["name"] for n in nets):
+                    return _answer(False, "invalid", "", "only_network",
+                                   "%s is the only saved network: forgetting it would take the "
+                                   "Echo off Wi-Fi. Join another network first." % req["ssid"])
+            else:
+                req["ssid_hex"] = req["ssid"].encode("utf-8").hex()
+    except (OSError, TimeoutError) as err:
+        _log("Wi-Fi change: no answer: %s", err)
+        return _answer(False, "refused", "", "no_answer", REFUSALS["no_answer"])
+
+    path = wifi_change_path()["path"]
+    names = {"target": req["ssid"], "current": req["previous_ssid"]}
+    refusal = wifi_change_refusal(path)
+    if refusal:
+        return _answer(False, "refused", path, refusal["code"], refusal["message"], **names)
+    if path == "restart" and not confirm:
+        return _answer(False, "confirm", path, "confirm", _restart_question(req), **names)
+    fd = _try_lock()
+    if fd is None:
+        return _answer(False, "refused", path, "busy", REFUSALS["busy"], **names)
+    try:
+        refusal = wifi_change_refusal(path, holding=True)
+        if refusal:
+            return _answer(False, "refused", path, refusal["code"], refusal["message"], **names)
+        # A trial's outcome the page has not dismissed is about an earlier
+        # change: it goes, so that it is never shown for this one.
+        if (_trial_fields() or {}).get("result") in ("joined", "unsaved", "failed"):
+            try:
+                _remove(WIFI_TRIAL_RESULT)
+            except OSError as err:
+                _log("Wi-Fi change: could not remove the last trial's outcome: %s", err)
+        rec = {
+            "id": uuid.uuid4().hex, "action": action, "path": path,
+            "state": "running", "step": "start", "outcome": "", "reason": "",
+            "restart_needed": False, "restart_why": "", "message": "",
+            "ssid": req["ssid"], "previous_ssid": req["previous_ssid"],
+            "now_ssid": "", "address": "", "pid": None,
+            "started": time.monotonic(), "updated": time.monotonic(),
+        }
+        _write_job(rec)
+        req.update(path=path, lock_fd=fd, job=rec["id"])
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", os.path.abspath(__file__), "wifi-change-job"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd,))
+            proc.stdin.write(json.dumps(req).encode("utf-8"))
+            proc.stdin.close()
+        except (OSError, ValueError) as err:
+            _finish(rec, "failed", "error")
+            return _answer(False, "refused", path, "error",
+                           "Could not start the change: %s" % err, **names)
+    finally:
+        os.close(fd)
+    req.pop("psk", None)
+    if path == "restart":
+        msg = "Restarting to try %s." % req["ssid"] if action != "forget" else \
+            "Restarting without %s." % req["ssid"]
+    elif action == "forget":
+        msg = "Leaving %s for another saved network." % req["ssid"]
+    else:
+        msg = "Joining %s." % req["ssid"]
+    return _answer(True, "started", path, "", msg, job=rec["id"], **names)
+
+
+# --- the record the page polls -----------------------------------------------
+
+def _job_path():
+    return os.path.join(WIFI_RUNDIR, "change")
+
+
+def _write_job(rec):
+    os.makedirs(WIFI_RUNDIR, exist_ok=True)
+    os.chmod(WIFI_RUNDIR, 0o700)
+    tmp = _job_path() + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, _job_path())
+
+
+def _read_job():
+    try:
+        with open(_job_path()) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def _job_update(rec, **fields):
+    rec.update(fields)
+    rec["updated"] = time.monotonic()
+    _write_job(rec)
+
+
+def _outcome_message(rec):
+    new = rec.get("ssid") or "the new network"
+    old = rec.get("previous_ssid") or ""
+    now = rec.get("now_ssid") or ""
+    why = REASONS.get(rec.get("reason", ""), rec.get("reason", ""))
+    out = rec.get("outcome")
+    forget = rec.get("action") == "forget"
+    if out == "joined":
+        return ("Forgot %s; now on %s." % (new, now or "another saved network")) if forget \
+            else "Now on %s." % new
+    if out == "unsaved":
+        return ("Now on %s, but %s: after a restart the Echo is back on its saved networks."
+                % (now or new, REASONS["save"]))
+    if out == "failed":
+        if rec.get("reason") == "store":
+            # The restart path, before anything was tried or restarted.
+            return "The change could not be saved, so nothing was changed."
+        if forget:
+            return ("Could not join another saved network (%s), so %s was kept%s."
+                    % (why, new, ", and the Echo is back on it" if old else ""))
+        if old:
+            return "Could not join %s (%s). Back on %s." % (new, why, old)
+        return "Could not join %s (%s)." % (new, why)
+    if out == "restart_needed":
+        if rec.get("reason") == "no_answer":
+            # The job stopped where Wi-Fi stopped answering: no way back was
+            # tried, so nothing is said about one.
+            return ("Wi-Fi stopped answering while the Echo was %s. Restart the Echo: it "
+                    "starts on its saved networks."
+                    % (("leaving %s for another saved network" % new) if forget
+                       else ("changing to %s" % new)))
+        # A Forget's record names the network that was to be forgotten: the
+        # one the Echo was on, and the one it then tried to go back to.
+        return (("Could not leave %s for another saved network (%s), and %s did not come "
+                 "back. Restart the Echo: it starts on its saved networks."
+                 % (new, why, old or new)) if forget else
+                ("Could not join %s (%s), and %s did not come back. Restart the Echo: it "
+                 "starts on its saved networks." % (new, why, old or "the network it had")))
+    if out == "refused":
+        return ("The Echo cannot restart now (%s), so nothing was changed."
+                % (rec.get("restart_why") or why))
+    if out == "restarting":
+        return "Restarting to try %s." % new if not forget else "Restarting without %s." % new
+    if out == "interrupted":
+        if _trial_marked(rec):
+            return ("The change stopped before the restart. When the Echo restarts it tries %s; "
+                    "if that does not work, it restarts once more and is back on its saved "
+                    "networks." % new if not forget else
+                    "The change stopped before the restart. When the Echo restarts it leaves "
+                    "%s for another saved network; if that does not work, it restarts once "
+                    "more and %s is kept." % (new, new))
+        return ("The change stopped before it finished. Restart the Echo: it starts on its "
+                "saved networks.")
+    return ""
+
+
+def _trial_marked(rec):
+    """A restart-path job that got as far as the marker: the next start
+    tries the change."""
+    return rec.get("path") == "restart" and os.path.exists(WIFI_TRIAL)
+
+
+def _job_cut_off():
+    """This boot's job record, when it says running and no job is behind it
+    (killed, or the settings server's stop took it): or None."""
+    job = _read_job()
+    if job and job.get("state") == "running" and not _job_alive(job):
+        return job
+    return None
+
+
+def _cut_off_why(rec):
+    """The reason, on one line, for /run/wifi-restart-needed and the refusal."""
+    if _trial_marked(rec):
+        return ("a Wi-Fi network change from the settings page stopped before the restart; "
+                "the next restart tries it and goes back if it does not work")
+    return ("a Wi-Fi network change from the settings page stopped before it finished; a "
+            "restart starts on the saved networks")
+
+
+def _finish(rec, outcome, reason="", **fields):
+    rec.update(fields)
+    rec.update(state="done", outcome=outcome, reason=reason, step="done")
+    rec["message"] = _outcome_message(rec)
+    rec["updated"] = time.monotonic()
+    _write_job(rec)
+    _wlog("Wi-Fi change (%s, %s path): %s%s", rec.get("action"), rec.get("path"),
+          outcome, (" (%s)" % reason) if reason else "")
+
+
+def _job_alive(rec):
+    pid = rec.get("pid")
+    if not pid:
+        return time.monotonic() - rec.get("started", 0) < JOB_START_GRACE
+    try:
+        with open("/proc/%d/cmdline" % int(pid), "rb") as f:
+            return b"wifi-change-job" in f.read()
+    except (OSError, ValueError):
+        return False
+
+
+def wifi_trial_result():
+    """What wifi.start recorded for the last change the page made through a
+    restart, or None: {"action", "result", "reason", "message"}. result:
+    pending (the restart has not tried it yet), trying, joined, unsaved,
+    failed. Names are not kept there (it is on the persist partition); the
+    message names the network the Echo is on now, when it is on one.
+    "restarting": the trial failed and its restart is on its way.
+
+    wifi.start's "saved" (the merge was saved, the kept file not yet
+    removed: only for a moment within a start) reads as "trying"."""
+    fields = _trial_fields()
+    if not fields or fields.get("origin") != "page" or not fields.get("result"):
+        return None
+    result, reason = fields["result"], fields.get("reason", "")
+    if result == "saved":
+        result = "trying"
+    action = fields.get("action", "join")
+    now = ""
+    if result in ("joined", "unsaved", "failed"):
+        st = wifi_status()
+        now = st.get("ssid", "") if st.get("associated") else ""
+    why = REASONS.get(reason, reason)
+    # Not once biscuit-setup.sh reboot-checked has refused that restart: it
+    # then writes why to WIFI_RESTART_NEEDED, and nothing removes the marker
+    # before the next restart.
+    restarting = (result == "failed" and os.path.exists(WIFI_TRIAL_RESTART)
+                  and not _first_line(WIFI_RESTART_NEEDED))
+    if result == "joined":
+        msg = ("The network was forgotten; now on %s." % (now or "another saved network")) \
+            if action == "forget" else "Now on %s." % (now or "the new network")
+    elif result == "unsaved":
+        msg = ("Now on %s, but the networks that were kept could not be put back: after a "
+               "restart the Echo is back on them." % (now or "the new network"))
+    elif result == "failed":
+        msg = ("The change did not work (%s)%s." % (why, "; back on %s" % now if now else ""))
+        if restarting:
+            msg += " The Echo is about to restart once more."
+    else:
+        msg = "The change is being tried."
+    return {"action": action, "result": result, "reason": reason, "message": msg,
+            "restarting": restarting}
+
+
+def _trial_fields():
+    """The trial record's KEY=VALUE lines, or None."""
+    fields = {}
+    try:
+        with open(WIFI_TRIAL_RESULT, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep:
+                    fields[key] = value
+    except OSError:
+        return None
+    return fields
+
+
+def wifi_change_status():
+    """Everything the page shows about a change:
+
+    {"path": wifi_change_path(), "refusal": wifi_change_refusal() or None,
+     "job": the record of this boot's job or None,
+     "trial": wifi_trial_result(),
+     "restart_needed": the reason on one line, or None}
+
+    job: {"id", "action" (join|select|forget), "path" (live|restart),
+    "state" (running|done), "step", "outcome", "reason", "restart_needed",
+    "restart_why", "message", "ssid", "previous_ssid", "now_ssid", "address"}.
+    A record still "running" whose job has gone reads as outcome
+    "interrupted". "waiting": a restart-path job has been at its restart for
+    more than RESTART_SLOW seconds (biscuit-setup.sh reboot-checked waits for
+    a package job or a set-up session first).
+    """
+    path = wifi_change_path()
+    job = _read_job()
+    if job and job.get("state") == "running" and not _job_alive(job):
+        job = dict(job, state="done", outcome="interrupted", reason="interrupted",
+                   restart_needed=True)
+        job["message"] = _outcome_message(job)
+    if job:
+        job["waiting"] = (job.get("state") == "running" and job.get("step") == "restart"
+                          and time.monotonic() - (job.get("updated") or 0) > RESTART_SLOW)
+        job = {k: v for k, v in job.items() if k not in ("pid", "started", "updated")}
+    return {
+        "path": path,
+        "refusal": wifi_change_refusal(path["path"]),
+        "job": job,
+        "trial": wifi_trial_result(),
+        "restart_needed": _first_line(WIFI_RESTART_NEEDED),
+    }
+
+
+def wifi_change_dismiss():
+    """The page has shown an outcome: forget a finished job's record and a
+    finished trial's. Anything still running or pending is kept. A job that
+    was cut off leaves its "restart needed" behind (the refusals read it
+    there once the record is gone)."""
+    cut = _job_cut_off()
+    if cut:
+        _restart_needed(_cut_off_why(cut))
+    job = _read_job()
+    if job and (job.get("state") == "done" or not _job_alive(job)):
+        try:
+            os.unlink(_job_path())
+        except OSError:
+            pass
+    t = wifi_trial_result()
+    if t and t["result"] in ("joined", "unsaved", "failed"):
+        _remove(WIFI_TRIAL_RESULT)
+    return True
+
+
+# --- the job --------------------------------------------------------------------
+
+class _NoAnswer(Exception):
+    pass
+
+
+def _events(mon, wait):
+    """Events from an attached monitor for up to WAIT seconds."""
+    if mon is None:
+        time.sleep(wait)
+        return []
+    out = list(mon.events)
+    del mon.events[:]
+    end = time.monotonic() + wait
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            mon.sock.settimeout(left)
+            out.append(mon.sock.recv(8192).decode("utf-8", "replace"))
+        except socket.timeout:
+            break
+        except OSError:
+            time.sleep(max(0.0, end - time.monotonic()))
+            break
+    return out
+
+
+def _event_id(event):
+    m = re.search(r"\bid=(\d+)", event)
+    return int(m.group(1)) if m else None
+
+
+def _wait_join(c, mon, target, avoid, timeout):
+    """Wait for COMPLETED on TARGET (or, with TARGET None, on any network but
+    AVOID). (id, "") or (None, reason)."""
+    deadline = time.monotonic() + timeout
+    seen_not_found = False
+    associating = False
+    while True:
+        st = _kv_block(c.cmd("STATUS"))
+        cid = _int(st.get("id"))
+        state = st.get("wpa_state", "")
+        if state == "COMPLETED" and cid is not None and (
+                cid == target if target is not None else cid != avoid):
+            return cid, ""
+        if state in ("AUTHENTICATING", "ASSOCIATING", "ASSOCIATED",
+                     "4WAY_HANDSHAKE", "GROUP_HANDSHAKE"):
+            associating = True
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        for ev in _events(mon, min(0.5, left)):
+            if (target is not None and "CTRL-EVENT-SSID-TEMP-DISABLED" in ev
+                    and "reason=WRONG_KEY" in ev and _event_id(ev) == target):
+                return None, "wrong_key"
+            if "CTRL-EVENT-NETWORK-NOT-FOUND" in ev:
+                seen_not_found = True
+    return None, ("not_found" if seen_not_found and not associating else "no_join")
+
+
+def _wlan_ip():
+    rc, out, _err = _run(["ip", "-o", "-4", "addr", "show", WPA_IFACE], timeout=5)
+    m = re.search(r"\binet\s+([0-9.]+)", out) if rc == 0 else None
+    return m.group(1) if m else ""
+
+
+def _dhcp(verb):
+    """biscuit-wlan-dhcp VERB, as wifi.start's wlan_dhcp calls it: its status
+    counts only with its verdict line; without the helper, or when it fails,
+    the udhcpc call made before it existed."""
+    if os.access(WLAN_DHCP, os.X_OK):
+        rc, out, _err = _run([WLAN_DHCP, verb], timeout=DHCP_CALL_WAIT)
+        lines = out.strip().splitlines()
+        if rc in (0, 1) and lines and lines[-1].strip() == "dhcp-done %d" % rc:
+            return rc
+        _wlog("biscuit-wlan-dhcp %s ended without its verdict (status %d); running udhcpc as before",
+              verb, rc)
+        _run(["pkill", "-f", "wpa_cli -i %s -a %s" % (WPA_IFACE, WLAN_DHCP)])
+    _run(["pkill", "-f", "udhcpc -i %s" % WPA_IFACE])
+    if verb != "stop":
+        _run(["udhcpc", "-i", WPA_IFACE, "-b", "-q", "-t", "4", "-T", "3"], timeout=30)
+    return 0
+
+
+def _new_address(c, joined, wait):
+    """An address obtained after the change: the address wlan0 had is
+    flushed once the station is on JOINED, and only an address that appears
+    after that counts, with the station still on JOINED. (ip, "") or
+    ("", reason).
+
+    biscuit-wlan-dhcp's listener restarts its client on the same CONNECTED,
+    and that client may add an address just after a flush (the same one, if
+    the new network's server hands it out again). So the flush is repeated a
+    few times, and only the address wlan0 had before that is still there
+    after all of them counts as one that cannot be removed. The helper's
+    restart flushes once more under its lock, so any address seen after it
+    is one obtained after the change."""
+    had = _wlan_ip()
+    left = had
+    for _i in range(FLUSH_TRIES):
+        _run(["ip", "-4", "addr", "flush", "dev", WPA_IFACE], timeout=5)
+        left = _wlan_ip()
+        if not left:
+            break
+        time.sleep(0.3)
+    if left and left == had:
+        return "", "flush"
+    _dhcp("restart")
+    start = time.monotonic()
+    deadline = start + wait
+    renewed = False
+    while True:
+        ip = _wlan_ip()
+        if ip:
+            st = _kv_block(c.cmd("STATUS"))
+            if st.get("wpa_state") == "COMPLETED" and _int(st.get("id")) == joined:
+                return ip, ""
+            return "", "lost"
+        now = time.monotonic()
+        if now >= deadline:
+            return "", "no_address"
+        if not renewed and now - start >= ADDR_RENEW:
+            renewed = True
+            _dhcp("renew")
+        time.sleep(0.5)
+
+
+def _ok(reply):
+    return reply.strip().startswith("OK")
+
+
+def _add_network(c, req):
+    """The typed network, added (disabled, as ADD_NETWORK adds it). Its id,
+    or None when wpa_supplicant refused a value."""
+    nid = _int(c.cmd("ADD_NETWORK").strip())
+    if nid is None:
+        return None
+    fields = [("ssid", _ssid_value(req["ssid"]))]
+    if req.get("hidden"):
+        fields.append(("scan_ssid", "1"))
+    if req.get("psk"):
+        fields.append(("psk", _wpa_quote(req["psk"])))
+    else:
+        fields.append(("key_mgmt", "NONE"))
+    for key, value in fields:
+        if not _ok(c.cmd("SET_NETWORK %d %s %s" % (nid, key, value))):
+            c.cmd("REMOVE_NETWORK %d" % nid)
+            return None
+    return nid
+
+
+def _restart_needed(why):
+    try:
+        with open(WIFI_RESTART_NEEDED, "w") as f:
+            f.write(why + "\n")
+    except OSError:
+        pass
+    _wlog("a restart is needed: %s", why)
+
+
+def _live_job(req, rec):
+    """The live path. See the section comment; the decisions are in N-5's
+    report."""
+    action = req["action"]
+    changed = False
+    try:
+        with WpaCtrl(timeout=CTRL_TIMEOUT) as c, WpaCtrl(timeout=CTRL_TIMEOUT) as mon:
+            try:
+                attached = _ok(mon.cmd("ATTACH"))
+            except (OSError, TimeoutError):
+                attached = False
+            mon = mon if attached else None
+            st = _kv_block(c.cmd("STATUS"))
+            before = _networks(c)
+            old = _current_id(st)
+            target = forgotten = new_id = None
+            if action == "join":
+                new_id = target = _add_network(c, req)
+                if new_id is None:
+                    return _finish(rec, "failed", "rejected")
+            elif action == "select":
+                target = req["id"]
+                if not any(n["id"] == target for n in before):
+                    return _finish(rec, "failed", "no_network")
+            else:
+                forgotten = req["id"]
+                if not any(n["id"] == forgotten for n in before):
+                    return _finish(rec, "failed", "no_network")
+            _wlog("Wi-Fi change (%s, live path) started", action)
+            _job_update(rec, step="join")
+            changed = True
+            if target is not None:
+                sent = _ok(c.cmd("SELECT_NETWORK %d" % target))
+            else:
+                # The others, enabled first: enabling while connected starts
+                # no scan. Then the one to forget is left.
+                for n in before:
+                    if n["id"] != forgotten and n["disabled"]:
+                        c.cmd("ENABLE_NETWORK %d" % n["id"])
+                sent = _ok(c.cmd("DISABLE_NETWORK %d" % forgotten))
+            joined, reason = (None, "rejected")
+            if sent:
+                joined, reason = _wait_join(c, mon, target, forgotten, JOIN_WAIT)
+            if joined is not None:
+                _job_update(rec, step="address")
+                ip, reason = _new_address(c, joined, ADDR_WAIT)
+                if ip:
+                    _job_update(rec, step="save", address=ip)
+                    return _live_keep(c, rec, req, joined, forgotten)
+            _job_update(rec, step="back", reason=reason)
+            return _live_back(c, mon, rec, before, old, new_id, reason)
+    except (OSError, TimeoutError) as err:
+        _log("Wi-Fi change: no answer: %s", err)
+        if not changed:
+            return _finish(rec, "failed", "no_answer")
+        # Not "the saved networks were not changed": a set-up session started
+        # meanwhile (the button) stops wpa_supplicant and saves its own.
+        _restart_needed("Wi-Fi stopped answering during a network change from the settings "
+                        "page; a restart starts on the saved networks")
+        return _finish(rec, "restart_needed", "no_answer", restart_needed=True,
+                       restart_why=REASONS["no_answer"])
+
+
+def _live_keep(c, rec, req, joined, forgotten):
+    """Joined, with a new address: the others back below it, then saved."""
+    action = req["action"]
+    now = _networks(c)
+    me = next((n for n in now if n["id"] == joined), None)
+    if action == "join" and me is not None:
+        # The entry of the same name the new one replaces (never the current).
+        for n in now:
+            if n["id"] != joined and n["name"] == me["name"]:
+                c.cmd("REMOVE_NETWORK %d" % n["id"])
+    if action == "forget":
+        c.cmd("REMOVE_NETWORK %d" % forgotten)
+    now = _networks(c)
+    # The priority first: once the others are enabled, a plain SCAN from
+    # anything else would switch to one of higher priority.
+    if action in ("join", "select"):
+        others = [n["priority"] for n in now if n["id"] != joined]
+        top = max(others + [0]) + 1
+        if me is None or me["priority"] < top:
+            c.cmd("SET_NETWORK %d priority %d" % (joined, top))
+    for n in now:
+        if n["id"] != joined and n["disabled"]:
+            c.cmd("ENABLE_NETWORK %d" % n["id"])
+    now_name = me["name"] if me else b""
+    saved = _ok(c.cmd("SAVE_CONFIG"))
+    _protect_wpa_conf()
+    fields = {"now_ssid": _ssid_text(now_name)}
+    if not saved:
+        return _finish(rec, "unsaved", "save", **fields)
+    return _finish(rec, "joined", "", **fields)
+
+
+def _live_back(c, mon, rec, before, old, new_id, reason):
+    """Back to the network the Echo had, with a new lease, within BACK_WAIT.
+    Nothing is saved: the file still holds what it held before."""
+    deadline = time.monotonic() + BACK_WAIT
+    if new_id is not None:
+        c.cmd("REMOVE_NETWORK %d" % new_id)
+
+    def restore_enabled():
+        for n in before:
+            if not n["disabled"]:
+                c.cmd("ENABLE_NETWORK %d" % n["id"])
+
+    if old is None:
+        restore_enabled()
+        return _finish(rec, "failed", reason)
+    c.cmd("SELECT_NETWORK %d" % old)
+    back, _why = _wait_join(c, mon, old, None, max(1.0, deadline - time.monotonic()))
+    # SELECT_NETWORK disabled every other network in memory; they come back
+    # as they were (enabling while connected starts no scan).
+    restore_enabled()
+    ip = ""
+    if back is not None:
+        ip, _why = _new_address(c, old, max(1.0, deadline - time.monotonic()))
+    if ip:
+        return _finish(rec, "failed", reason, now_ssid=rec.get("previous_ssid", ""),
+                       address=ip)
+    _restart_needed("a Wi-Fi network change from the settings page did not work, and the "
+                    "network the Echo had did not come back; the saved networks were not "
+                    "changed")
+    return _finish(rec, "restart_needed", reason, restart_needed=True,
+                   restart_why="the network it had did not come back")
+
+
+# --- the restart path -------------------------------------------------------
+
+def _conf_value_line(line):
+    """KEY, VALUE of one line of wpa_supplicant.conf, read as wpa_supplicant
+    reads it (config_file.c): leading and trailing white space go, and a #
+    starts a comment unless it is inside the quotes (the text from the first
+    double quote to the last)."""
+    line = line.strip(" \t\r\n")
+    if not line or line.startswith("#"):
+        return None
+    first = line.find('"')
+    start = line.rfind('"') + 1 if first >= 0 and line.rfind('"') > first else 0
+    hash_at = line.find("#", start)
+    if hash_at >= 0:
+        line = line[:hash_at].rstrip(" \t")
+    key, sep, value = line.partition("=")
+    if not sep:
+        return None
+    return key.strip(), value
+
+
+def _parse_conf(text):
+    """(global lines, [network]) of a wpa_supplicant.conf. A network:
+    {"fields": [(key, value)], "name": bytes or None}."""
+    head, nets, cur = [], [], None
+    for raw in text.splitlines():
+        stripped = raw.strip(" \t\r")
+        if cur is None:
+            if stripped.startswith("network={"):
+                cur = {"fields": [], "name": None}
+            elif stripped and not stripped.startswith("#"):
+                head.append(stripped)
+            continue
+        if stripped == "}":
+            nets.append(cur)
+            cur = None
+            continue
+        kv = _conf_value_line(raw)
+        if kv:
+            cur["fields"].append(kv)
+            if kv[0] == "ssid":
+                cur["name"] = _ssid_bytes(kv[1])
+    return head, nets
+
+
+def _conf_text(head, nets):
+    lines = list(head)
+    if not any(l.startswith("ctrl_interface=") for l in lines):
+        lines.insert(0, "ctrl_interface=/var/run/wpa_supplicant")
+    if not any(l.startswith("update_config=") for l in lines):
+        lines.insert(1, "update_config=1")
+    out = "\n".join(lines) + "\n"
+    for n in nets:
+        out += "network={\n" + "".join("\t%s=%s\n" % kv for kv in n["fields"]) + "}\n"
+    return out
+
+
+def _enabled(net):
+    return dict(net, fields=[kv for kv in net["fields"] if kv[0] != "disabled"])
+
+
+def _restart_undo():
+    """The restart did not happen: everything as it was before the job. The
+    marker first: should the kept file then fail to go back, the next start
+    puts it back instead of trying the change."""
+    def remove(p):
+        # Each on its own: one that cannot be removed (a directory in the
+        # way) does not keep the others.
+        try:
+            _remove(p)
+        except OSError as err:
+            _log("Wi-Fi change: could not remove %s: %s", p, err)
+
+    remove(WIFI_TRIAL)
+    if os.path.exists(WPA_CONF_PREV):
+        os.replace(WPA_CONF_PREV, WPA_CONF)
+        try:
+            os.chmod(WPA_CONF, 0o600)
+        except OSError:
+            pass
+        _sync_dir(WPA_CONF)
+    for p in (WIFI_TRIAL + ".tmp", WIFI_TRIAL_RESULT, WIFI_TRIAL_RESULT + ".tmp",
+              WPA_CONF_PREV + ".tmp", WPA_CONF + ".tmp"):
+        remove(p)
+
+
+def _restart_job(req, rec):
+    """The restart path, confirmed: keep the file, write the network to try
+    alone, the marker, restart through biscuit-setup.sh reboot-checked."""
+    action = req["action"]
+    try:
+        with open(WPA_CONF, "rb") as f:
+            kept = f.read()
+    except FileNotFoundError:
+        kept = b"ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n"
+    except OSError:
+        return _finish(rec, "failed", "store")
+    head, nets = _parse_conf(kept.decode("utf-8", "surrogateescape"))
+    name = bytes.fromhex(req["ssid_hex"])
+    if action == "join":
+        fields = [("ssid", _ssid_value(req["ssid"]))]
+        if req.get("hidden"):
+            fields.append(("scan_ssid", "1"))
+        fields.append(("psk", _wpa_quote(req["psk"])) if req.get("psk") else ("key_mgmt", "NONE"))
+        trial = [{"fields": fields, "name": name}]
+    elif action == "select":
+        trial = [_enabled(n) for n in nets if n["name"] == name][:1]
+        if not trial:
+            return _finish(rec, "failed", "no_network")
+    else:
+        trial = [_enabled(n) for n in nets if n["name"] != name]
+        if not trial:
+            return _finish(rec, "failed", "only_network")
+    # wpa_supplicant writes no priority or disabled state the trial needs:
+    # the network is alone. Its priority comes back above the kept ones in
+    # the merge.
+    _job_update(rec, step="prepare")
+    if os.path.exists(WPA_CONF_PREV):
+        return _finish(rec, "refused", "change_pending",
+                       restart_why=REFUSALS["change_pending"])
+    try:
+        # In this order, so that a power cut at any point leaves either the
+        # old file, or the kept file beside one the next start replaces with
+        # it (no marker), or the whole trial. The record first: whatever a
+        # cut leaves, the next start says what became of this change.
+        _durable_write(WIFI_TRIAL_RESULT, "origin=page\naction=%s\nresult=pending\nreason=\n" % action)
+        _durable_write(WPA_CONF_PREV, kept, 0o600)
+        _durable_write(WPA_CONF, _conf_text(head, trial), 0o600)
+        _durable_write(WIFI_TRIAL, "page\naction=%s\n" % action)
+    except OSError as err:
+        _log("Wi-Fi change: could not write the trial: %s", err)
+        try:
+            _restart_undo()
+        except OSError:
+            pass
+        return _finish(rec, "failed", "store")
+    _wlog("Wi-Fi change (%s, restart path): the network to try is saved alone, the "
+          "networks that worked are kept; restarting through the restart checks", action)
+    _job_update(rec, step="restart")
+    rc, _out, _err = _run([SETUP_SCRIPT, "reboot-checked", CHANGE_WHY], timeout=REBOOT_CALL_WAIT)
+    if rc == 0:
+        return _finish(rec, "restarting")
+    # Not restarted (refused, or the restart failed): nothing is left of the
+    # change, so neither is the "restart needed" that reboot-checked wrote
+    # for it.
+    why = _first_line(WIFI_RESTART_NEEDED) or ""
+    if why.startswith(CHANGE_WHY):
+        why = why[len(CHANGE_WHY):].lstrip(": ")
+        _remove(WIFI_RESTART_NEEDED)
+    try:
+        _restart_undo()
+    except OSError as err:
+        _log("Wi-Fi change: could not undo the trial: %s", err)
+    return _finish(rec, "refused", "restart", restart_why=why or "the restart was not made")
+
+
+def _job_main():
+    req = json.loads(sys.stdin.read() or "{}")
+    rec = _read_job()
+    if not rec or rec.get("id") != req.get("job"):
+        return 2
+    _job_update(rec, pid=os.getpid())
+    try:
+        if req.get("path") == "live":
+            _live_job(req, rec)
+        else:
+            _restart_job(req, rec)
+    except Exception as err:          # noqa: BLE001 - the record must say so
+        _log("Wi-Fi change job failed: %s", err)
+        if _trial_marked(rec):
+            # The restart path got as far as the marker: the next start makes
+            # the trial the owner confirmed (and goes back if it fails).
+            _restart_needed("a Wi-Fi network change from the settings page stopped with an "
+                            "error before the restart; the next restart tries it and goes "
+                            "back if it does not work")
+        else:
+            _restart_needed("a Wi-Fi network change from the settings page stopped with an "
+                            "error; a restart starts on the saved networks")
+        # "interrupted": its words say only that the change stopped, and what
+        # the restart does.
+        _finish(rec, "interrupted", "error", restart_needed=True,
+                restart_why=REASONS["error"])
+        return 1
+    return 0
+
+
+# --- after a trial that worked: the kept networks back ------------------------
+
+def _trial_record_saved(action):
+    """The trial record's result=saved (wifi.start writes the rest of the
+    record). Best effort: without it a cut after this reads as interrupted."""
+    try:
+        _durable_write(WIFI_TRIAL_RESULT,
+                       "origin=page\naction=%s\nresult=saved\nreason=\n" % action)
+    except OSError as err:
+        _log("Wi-Fi trial: could not record the save: %s", err)
+
+
+def _trial_merge(action):
+    """For wifi.start, after a page trial got an address: the networks kept in
+    WPA_CONF_PREV are put back in the running wpa_supplicant below the one
+    tried, and saved. (status, reason): 0 only once SAVE_CONFIG answered OK
+    and the kept file is gone.
+
+    Each kept network is added (ADD_NETWORK adds it disabled), given every
+    value it has in the kept file, as wpa_supplicant wrote it there, except
+    "disabled", and then enabled (enabling while connected starts no scan):
+    one that was disabled on disk comes back enabled. One with a name
+    already in memory is not added: for a join that is the old entry the new
+    one replaces, for "Connect" the network itself. After a Forget the file
+    tried is already the kept one without the forgotten network, so nothing
+    is added. The network on top gets a priority above every other.
+    """
+    try:
+        with open(WPA_CONF_PREV, "rb") as f:
+            kept_text = f.read().decode("utf-8", "surrogateescape")
+    except OSError:
+        return 1, "kept"
+    _head, kept = _parse_conf(kept_text)
+    added = []
+    try:
+        with WpaCtrl(timeout=CTRL_TIMEOUT) as c:
+            cur = _current_id(_kv_block(c.cmd("STATUS")))
+            if cur is None:
+                return 1, "not_connected"
+            mem = _networks(c)
+            names = {n["name"] for n in mem}
+            adds = [] if action == "forget" else [k for k in kept if k["name"] not in names]
+            if action != "forget":
+                prios = [_int(v) or 0 for k in adds for key, v in k["fields"] if key == "priority"]
+                prios += [n["priority"] for n in mem if n["id"] != cur]
+                top = max(prios + [0]) + 1
+                me = next((n for n in mem if n["id"] == cur), None)
+                if me is None or me["priority"] < top:
+                    if not _ok(c.cmd("SET_NETWORK %d priority %d" % (cur, top))):
+                        return 1, "set"
+            for k in adds:
+                nid = _int(c.cmd("ADD_NETWORK").strip())
+                if nid is None:
+                    raise _NoAnswer("add")
+                added.append(nid)
+                for key, value in k["fields"]:
+                    if key == "disabled":
+                        continue
+                    if not _ok(c.cmd("SET_NETWORK %d %s %s" % (nid, key, value))):
+                        raise _NoAnswer("set")
+            for nid in added:
+                if not _ok(c.cmd("ENABLE_NETWORK %d" % nid)):
+                    raise _NoAnswer("enable")
+            if not _ok(c.cmd("SAVE_CONFIG")):
+                _protect_wpa_conf()
+                return 1, "save"
+            _protect_wpa_conf()
+            # Saved: "saved" in the record before the kept file goes, so
+            # that a power cut from here on is told apart from one before
+            # the save (wifi.start: no kept file left, joined; the kept file
+            # still there and put back, interrupted).
+            _trial_record_saved(action)
+            try:
+                os.unlink(WPA_CONF_PREV)
+            except OSError:
+                return 1, "remove"
+            _sync_dir(WPA_CONF_PREV)
+            return 0, "added %d" % len(added)
+    except _NoAnswer as err:
+        try:
+            with WpaCtrl(timeout=CTRL_TIMEOUT) as c:
+                for nid in added:
+                    c.cmd("REMOVE_NETWORK %d" % nid)
+        except (OSError, TimeoutError):
+            pass
+        return 1, str(err)
+    except (OSError, TimeoutError):
+        return 1, "no_answer"
+
+
+def main(argv):
+    """The detached job and wifi.start's merge; nothing else runs this as a
+    program.
+
+        biscuit-netcfg.py wifi-change-job          (the request on stdin)
+        biscuit-netcfg.py wifi-trial-merge ACTION  (prints "merge-done STATUS"
+                                                    last, then a reason)
+    """
+    if argv[:1] == ["wifi-change-job"]:
+        return _job_main()
+    if argv[:1] == ["wifi-trial-merge"] and len(argv) == 2 and \
+            argv[1] in ("join", "select", "forget"):
+        rc, why = _trial_merge(argv[1])
+        if rc == 0:
+            print("merged: %s" % why)
+            print("merge-done 0")
+        else:
+            print("merge-done %d %s" % (rc, why))
+        return rc
+    sys.stderr.write("usage: biscuit-netcfg.py wifi-change-job | "
+                     "wifi-trial-merge join|select|forget\n")
+    return 2
+
+
+# ---------------------------------------------------------------------------
 # SSH
 # ---------------------------------------------------------------------------
 #
@@ -1970,3 +3419,7 @@ def set_sshd_enabled(on):
     _run(["rc-update", "del", "sshd", "default"], timeout=15)
     _run(["rc-service", "sshd", "stop"], timeout=25)
     return True, "SSH is off, and will stay off after a reboot."
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

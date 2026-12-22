@@ -4,6 +4,10 @@ This is a hobby port for a device on your home network. It has not had a
 security audit. This page says what it exposes, what the defaults are, and how
 to report a problem.
 
+## Supported versions
+
+v1.0.1 and later.
+
 ## Reporting a vulnerability
 
 Please report security problems privately, through this repository's
@@ -51,12 +55,12 @@ within range can join it while it is up.
 - **What stays reachable:** the setup network is not firewalled. On a device
   that is already set up, the Echo can stay joined to your Wi-Fi during setup
   (the hotspot runs on a second interface), and a client of the setup network
-  can reach the Echo's address on your network through it. The ESPHome APIs
-  listen there: the voice assistant on 6053 (if installed) and the Bluetooth
-  proxy on 6054 (if switched on; if the Echo has no address on your network,
-  the proxy listens on every address, including `192.168.4.1`). Both are
-  unauthenticated, as they are on your own network. Only SSH and the settings
-  page are closed to the setup network.
+  can reach the Echo's address on your network through it. SSH and the
+  settings page are closed to the setup network. The ESPHome APIs, the voice
+  assistant on 6053 (if installed) and the Bluetooth proxy on 6054 (if
+  switched on), answer only on the Wi-Fi interface by default, so not from
+  the setup network either; they are unauthenticated, as they are on your own
+  network.
 
 Finish setup soon after starting it, and set it up out of range of people you
 do not trust if you can.

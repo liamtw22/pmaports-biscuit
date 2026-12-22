@@ -5,6 +5,8 @@
     biscuit-boot-update build OUT     write the image boot_a should hold
     biscuit-boot-update apply         build, check, write boot_a then boot_b
     biscuit-boot-update rollback      put back what the last apply replaced
+    biscuit-boot-update sync          after an apk commit: slots := what /boot builds, or put the saved set back
+    biscuit-boot-update save-good     keep the /boot set the slots were built from (run by the boot-deploy guard)
 
 WHY THIS EXISTS
 
@@ -44,6 +46,8 @@ that inflates and holds an init and the firmware, and a size that fits the
 slot. boot_a is written and read back first; boot_b only if that matched. A
 read-back that does not match restores the previous image at once.
 """
+import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -51,6 +55,7 @@ import os
 import re
 import signal
 import struct
+import subprocess
 import sys
 import time
 import zlib
@@ -70,6 +75,16 @@ FIRMWARE = (
 STATE_DIR = "/var/lib/biscuit"
 PREVIOUS = os.path.join(STATE_DIR, "boot-previous.img")
 RECORD = os.path.join(STATE_DIR, "boot-installed.json")
+BOOT_DIR = os.path.dirname(BOOT_IMG)
+GOOD_DIR = os.path.join(STATE_DIR, "boot-good")
+GOOD_MANIFEST = os.path.join(GOOD_DIR, "manifest.json")
+# Restore order: the extra first, because it is the file stage 1 reads.
+GOOD_FILES = ("initramfs-extra", "initramfs", "boot.img")
+SYNC_STATE = os.path.join(STATE_DIR, "boot-sync.json")
+UNSAFE = os.path.join(STATE_DIR, "boot-unsafe")     # Restart is refused while it exists
+BOOT_HELD = os.path.join(STATE_DIR, "boot-held")    # a note: the previous start-up files were kept
+LOCK = os.path.join(STATE_DIR, "boot-update.lock")
+PKG_RUNDIR = "/run/biscuit-packages"
 
 
 class Refused(Exception):
@@ -448,6 +463,101 @@ def write_file(path, data):
         os.close(fd)
 
 
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def boot_mounted_ro():
+    """True or False for a mounted /boot, None when it is not mounted."""
+    with open("/proc/mounts") as f:
+        for line in f:
+            p = line.split()
+            if len(p) > 3 and p[1] == BOOT_DIR:
+                return "ro" in p[3].split(",")
+    return None
+
+
+def remount_boot(mode):
+    return subprocess.run(["mount", "-o", "remount," + mode, BOOT_DIR],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def check_boot_set(image):
+    """What the slot's stage 1 will meet in /boot. Stage 1 unpacks
+    /boot/initramfs-extra with `gzip -d | cpio` and runs its init_2nd.sh, and
+    the two halves must come from one mkinitfs run (issue #1): so the extra
+    must be gzip and hold init_2nd.sh, and the image's stage 1 must be this
+    /boot's own initramfs. Not used by rollback(): a put-back image is older
+    than /boot by design."""
+    with open(os.path.join(BOOT_DIR, "initramfs-extra"), "rb") as f:
+        extra = f.read()
+    if extra[:2] != b"\x1f\x8b":
+        raise Refused("/boot/initramfs-extra is not gzip; stage 1 could not unpack it")
+    names = {e["name"][2:] if e["name"].startswith("./") else e["name"]
+             for e in parse_newc(gunzip_first(extra, 96 << 20))}
+    if "init_2nd.sh" not in names:
+        raise Refused("/boot/initramfs-extra has no init_2nd.sh")
+    with open(os.path.join(BOOT_DIR, "initramfs"), "rb") as f:
+        initfs = f.read()
+    b = parse_boot(image)
+    if not initfs or not image[b["roff"]:b["roff"] + b["rsize"]].startswith(initfs):
+        raise Refused("boot.img was not built from /boot/initramfs")
+
+
+def clear_unsafe():
+    """The slots hold what /boot builds: nothing to refuse a restart for, and
+    a damage record in /run is over (as the job does for exit 0 and 5)."""
+    for p in (UNSAFE, os.path.join(PKG_RUNDIR, "boot-unsafe"),
+              os.path.join(PKG_RUNDIR, "boot-damaged")):
+        remove(p)
+    try:
+        os.makedirs(PKG_RUNDIR, exist_ok=True)
+        open(os.path.join(PKG_RUNDIR, "boot-verified"), "w").close()
+    except OSError:
+        pass
+
+
+def mark_unsafe(reason):
+    """Restarting now could start a boot partition that does not match /boot.
+    Kept on the root filesystem for the v1.0.1 page after a restart, and in
+    /run, where v1.0's settings server - still the one running during the
+    first update - refuses Restart while boot-damaged exists."""
+    text = (reason.strip() + "\n").encode()
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        write_file(UNSAFE, text)
+    except OSError as err:
+        print("could not record %s: %s" % (UNSAFE, err))
+    try:
+        os.makedirs(PKG_RUNDIR, exist_ok=True)
+        with open(os.path.join(PKG_RUNDIR, "boot-unsafe"), "wb") as f:
+            f.write(text)
+        open(os.path.join(PKG_RUNDIR, "boot-damaged"), "w").close()
+        remove(os.path.join(PKG_RUNDIR, "boot-verified"))
+    except OSError as err:
+        print("could not mark %s: %s" % (PKG_RUNDIR, err))
+
+
 def rollback_info(want_kernel=None):
     """Whether the image kept before the last install can be put back, and
     whether its kernel is not the installed kernel package's. An older
@@ -470,32 +580,39 @@ def rollback_info(want_kernel=None):
 
 def status():
     rec = read_record()
-    base = {"last_apply": rec or None}
+    base = {"last_apply": rec or None, "unsafe_reason": read_text(UNSAFE),
+            "held_reason": read_text(BOOT_HELD)}
     try:
         slots = boot_slots()
         want, appended = build()
+        check_boot_set(want)
         wk, wr = sections(want)
         olds = [current(s) for s in slots]
     except Unsupported as err:
         return dict(base, ok=False, unsupported=True, error=str(err))
     except Exception as err:                      # noqa: BLE001 - reported, never raised
-        return dict(base, ok=False, error=str(err) or type(err).__name__,
-                    damaged=bool(rec.get("damaged")), rollback=rollback_info())
+        # differs is null, never false: the job's old test read a missing key
+        # as "nothing to install" (issue #1). rollback stays a dict: v1.0's
+        # server indexes it (biscuit_system.boot_status).
+        return dict(base, ok=False, error=str(err) or type(err).__name__, differs=None,
+                    safe=False, damaged=bool(rec.get("damaged")), rollback=rollback_info())
     have = olds[0]
     if have is None:
-        return dict(base, ok=False, error="boot_a does not hold a boot image",
-                    damaged=bool(rec.get("damaged")), rollback=rollback_info())
+        return dict(base, ok=False, error="boot_a does not hold a boot image", differs=None,
+                    safe=False, damaged=bool(rec.get("damaged")), rollback=rollback_info())
     hk, hr = sections(have)
     rolled = rec.get("rolled_back") or {}
+    differs = any(o != want for o in olds)
+    # A Put back stands only while /boot still builds the image it put back
+    # from: a newer kernel since is a new image to install.
+    rolled_back = (bool(rolled) and rolled.get("sha256") == sha(have)
+                   and rec.get("sha256") == sha(want))
     return dict(base, ok=True, available=sha(want), installed=sha(have),
                 kernel_differs=wk != hk, initramfs_differs=wr != hr,
-                differs=any(o != want for o in olds),
-                slots_agree=all(o == have for o in olds),
-                damaged=bool(rec.get("damaged")),
-                # A Put back stands only while /boot still builds the image it
-                # put back from: a newer kernel since is a new image to install.
-                rolled_back=(bool(rolled) and rolled.get("sha256") == sha(have)
-                             and rec.get("sha256") == sha(want)),
+                differs=differs, slots_agree=all(o == have for o in olds),
+                damaged=bool(rec.get("damaged")), rolled_back=rolled_back,
+                safe=(not differs or rolled_back) and not rec.get("damaged")
+                     and not base["unsafe_reason"],
                 size=len(want),
                 built=time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(BOOT_IMG))),
                 rollback=rollback_info(wk))
@@ -581,6 +698,7 @@ def apply():
     slots = boot_slots()
     image, appended = build()
     cmd = check(image)
+    check_boot_set(image)
     olds = {s: current(s) for s in slots}
     rec = read_record()
     if all(o == image for o in olds.values()):
@@ -588,7 +706,9 @@ def apply():
         # Every slot reads back as this image, which is all finish() needs to
         # know: a damage record from an earlier attempt is over.
         if rec.get("damaged"):
+            clear_unsafe()
             return finish(image, rec, checked=True)
+        clear_unsafe()
         return 0
     have = olds[slots[0]]
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -603,20 +723,25 @@ def apply():
         print("kept the saved previous image: boot_a's current one does not check out")
     try:
         with open(PREVIOUS, "rb") as f:
-            previous_kernel = sections(f.read())[0]
+            prev = f.read()
+        previous_kernel, previous_sha = sections(prev)[0], sha(prev)
     except (OSError, Refused):
-        previous_kernel = None
+        previous_kernel = previous_sha = None
     held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
     try:
         attempt = {"sha256": sha(image), "when": int(time.time()), "boot_id": boot_id(),
                    "appended": appended, "cmdline": cmd,
-                   "kernel": sections(image)[0], "previous_kernel": previous_kernel}
+                   "kernel": sections(image)[0], "previous_kernel": previous_kernel,
+                   # Lets the TWRP repair zip check the image it would put back.
+                   "previous_sha256": previous_sha}
         try:
             write_all(slots, image, olds)
         except Damaged as err:
             record_damage(image, err, attempt)
             raise
-        return finish(image, attempt)
+        rc = finish(image, attempt)
+        clear_unsafe()
+        return rc
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
@@ -647,6 +772,211 @@ def rollback():
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
 
 
+def good_dirs():
+    """Where saved /boot sets are kept. GOOD_DIR holds the set of the image
+    that is, or will become, boot-previous.img: the TWRP repair zip puts the
+    two back together. The second holds only the set of an image written
+    since this boot (see save_good)."""
+    return GOOD_DIR, GOOD_DIR + "-unbooted"
+
+
+def drop_good(directory):
+    for name in GOOD_FILES + ("manifest.json",):
+        remove(os.path.join(directory, name))
+    try:
+        os.rmdir(directory)
+    except OSError:
+        pass
+
+
+def save_good():
+    """Keep the /boot set the boot partitions were built from, before
+    boot-deploy replaces it (run by the guard hook). Only a set that builds
+    exactly what boot_a holds is kept."""
+    st = status()
+    if not st.get("ok") or st.get("differs") or st.get("rolled_back"):
+        print("not saving /boot: it is not what the boot partitions hold (%s)"
+              % (st.get("error") or "it differs"))
+        return 0
+    have = current(boot_slots()[0])
+    rec = read_record()
+    # A second update before a restart: boot_a holds an image written since
+    # this boot, which has never started, so the next install keeps
+    # boot-previous.img as it is (see apply()). The set in GOOD_DIR is that
+    # image's, and the repair zip needs it; this set, which only
+    # restore_good() needs, goes beside it instead of over it.
+    unbooted = rec.get("sha256") == sha(have) and rec.get("boot_id") == boot_id()
+    kept = read_json(GOOD_MANIFEST).get("slot_sha256")
+    good, beside = good_dirs()
+    if unbooted and kept and kept != sha(have) and kept == rec.get("previous_sha256"):
+        target = beside
+    else:
+        target = good
+        drop_good(beside)
+    os.makedirs(target, exist_ok=True)
+    files = {}
+    for name in GOOD_FILES:
+        with open(os.path.join(BOOT_DIR, name), "rb") as f:
+            data = f.read()
+        write_file(os.path.join(target, name), data)
+        files[name] = sha(data)
+    write_file(os.path.join(target, "manifest.json"),
+               json.dumps({"slot_sha256": sha(have), "files": files,
+                           "when": int(time.time())}).encode())
+    print("saved the /boot set boot_a was built from (%s)%s"
+          % (sha(have)[:12], "" if target == good else ", beside the previous image's"))
+    return 0
+
+
+def saved_set(directory, have):
+    """The files of the set saved in `directory`, if it is whole and builds
+    exactly `have`; else None."""
+    man = read_json(os.path.join(directory, "manifest.json"))
+    try:
+        if not man or man.get("slot_sha256") != sha(have):
+            return None
+        data = {}
+        for name in GOOD_FILES:
+            with open(os.path.join(directory, name), "rb") as f:
+                data[name] = f.read()
+            if sha(data[name]) != man["files"].get(name):
+                return None
+        if build(os.path.join(directory, "boot.img"))[0] != have:
+            return None
+    except (OSError, Refused, KeyError, TypeError, AttributeError):
+        return None
+    return data
+
+
+def restore_good():
+    """Put a saved /boot set back, if one is exactly what boot_a was built
+    from. True when /boot then builds what the slots hold."""
+    try:
+        have = current(boot_slots()[0])
+    except (OSError, Refused):
+        return False
+    if have is None:
+        return False
+    for directory in good_dirs():
+        data = saved_set(directory, have)
+        if data:
+            break
+    else:
+        return False
+    if boot_mounted_ro():
+        remount_boot("rw")
+    try:
+        for name in GOOD_FILES:
+            write_file(os.path.join(BOOT_DIR, name), data[name])
+    except OSError as err:
+        print("could not put the saved /boot set back: %s" % err)
+        return False
+    st = status()
+    return bool(st.get("ok")) and not st.get("differs")
+
+
+def boot_fingerprint():
+    out = []
+    for name in ("boot.img", "initramfs", "initramfs-extra"):
+        try:
+            s = os.stat(os.path.join(BOOT_DIR, name))
+            out.append([name, s.st_size, s.st_mtime_ns])
+        except OSError:
+            out.append([name, None, None])
+    return out
+
+
+def record_sync(fp, result, stamp, detail=None):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        write_file(SYNC_STATE, json.dumps({"fingerprint": fp, "result": result,
+                                           "when": int(time.time()), "detail": detail}).encode())
+    except OSError as err:
+        print("could not record the sync: %s" % err)
+    print("%s sync: %s%s" % (stamp, result, (": %s" % detail) if detail else ""))
+    # 05-boot-rw leaves /boot writable until the next boot, because it cannot
+    # know when boot-deploy is done. By post-commit it is.
+    if boot_mounted_ro() is False:
+        remount_boot("ro")
+    return 0
+
+
+def sync():
+    """Run by the apk commit hook after every commit. Make the boot
+    partitions hold what /boot builds; if the new image cannot be installed,
+    put back the /boot set they were built from (saved by the guard); failing
+    both, mark restarting unsafe. apk ignores the result: the log and the
+    markers carry it."""
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    fp = boot_fingerprint()
+    last = read_json(SYNC_STATE)
+    if last.get("fingerprint") == fp and last.get("result") in (
+            "in-step", "rolled-back", "restored", "unsupported"):
+        print("%s sync: /boot unchanged since the last sync (%s)" % (stamp, last["result"]))
+        return 0
+    try:
+        st = status()
+        if st.get("unsupported"):
+            return record_sync(fp, "unsupported", stamp, st.get("error"))
+        if st.get("ok") and st.get("rolled_back"):
+            # Every slot holds the image the owner put back, whole: a restart
+            # starts it, as chosen. A mark from an install that failed before
+            # the Put back is over; without this, Restart stayed refused until
+            # an Install undid the Put back.
+            if not st.get("damaged"):
+                clear_unsafe()
+            return record_sync(fp, "rolled-back", stamp)
+        if st.get("ok") and not st.get("differs"):
+            if st.get("damaged"):
+                # Every slot reads back as what /boot builds (a read-back that
+                # failed although the data had landed): the damage record is
+                # over, as in apply()'s "already holds" case. Left, it would
+                # refuse Restart again once /run is emptied by a restart.
+                finish(None, read_record(), checked=True)
+            clear_unsafe()
+            return record_sync(fp, "in-step", stamp)
+        why = st.get("error") or "unknown"
+        if st.get("ok"):
+            try:
+                apply()
+            except Damaged as err:
+                mark_unsafe("A boot partition may be damaged: %s" % err)
+                return record_sync(fp, "damaged", stamp, str(err))
+            except Exception as err:              # noqa: BLE001 - Refused and the unexpected alike
+                why = str(err) or type(err).__name__
+            else:
+                remove(BOOT_HELD)
+                return record_sync(boot_fingerprint(), "in-step", stamp, "boot image installed")
+        if restore_good():
+            with open(BOOT_HELD + ".tmp", "w") as f:
+                f.write("The new boot image could not be installed (%s), so the previous start-up "
+                        "files were put back. This Echo starts as before.\n" % why)
+            os.replace(BOOT_HELD + ".tmp", BOOT_HELD)
+            clear_unsafe()
+            return record_sync(boot_fingerprint(), "restored", stamp, why)
+        mark_unsafe("The start-up files in /boot do not match the boot partitions, and the new "
+                    "boot image cannot be installed: %s" % why)
+        return record_sync(fp, "unsafe", stamp, why)
+    except BaseException as err:                  # noqa: BLE001 - fail closed
+        # BaseException: Ctrl-C (KeyboardInterrupt) during the sync must mark
+        # too, or /boot could stay newer than the slots with nothing refusing
+        # a restart.
+        mark_unsafe("The boot partitions could not be checked after the update: %s"
+                    % (str(err) or type(err).__name__))
+        raise
+
+
+@contextlib.contextmanager
+def locked():
+    """One writer at a time: the commit hook, the guard and the settings
+    page's Install could otherwise meet (an SSH apk upgrade while the page
+    installs)."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOCK, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     try:
@@ -661,9 +991,17 @@ def main(argv):
             print("wrote %s: %d bytes, %d file(s) appended to the initramfs" % (argv[2], len(image), n))
             return 0
         if cmd == "apply":
-            return apply()
+            with locked():
+                return apply()
         if cmd == "rollback":
-            return rollback()
+            with locked():
+                return rollback()
+        if cmd == "sync":
+            with locked():
+                return sync()
+        if cmd == "save-good":
+            with locked():
+                return save_good()
     except Damaged as err:
         print("biscuit-boot-update: DAMAGED: %s" % err, file=sys.stderr)
         return EXIT_DAMAGED

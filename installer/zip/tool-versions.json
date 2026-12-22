@@ -1,48 +1,76 @@
 {
  "backup": {
-  "content": "0bdc5db27ad54bfcce3f849bf897722852ce937401ff1ed1752a775a33299042",
+  "content": "23015340fcfc36c4744927da3a69bb0de7fbe1de19838aeb562d9d37196285f2",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "6e587a50c7541ddaff005ad0159a56de716fbe1edd47ee7036af91a6fe4022ce 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "86c406e8efb6b333a80699297046d53c3f4b115c2fc872a279b818c2ab7507c7 644",
+   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
    "assets.list": "6af3ab5c43a8a1ffc9eac78a02d224f3ee4fe5b1693c2acc09eba6702eb797b1 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "295eaf0e39f1b017c1b8ea4c9f5a707c284e9628c48b282c50cb1c87e0e39bde",
+  "sha256": "62db89a6237a4bbec6430c1d936e74e9c3cafde4cace32a0e87cf47f1971e994",
+  "version": 2
+ },
+ "boot-repair": {
+  "content": "87b775f33026f8b63d5e061e1c7df41c34b12d7b51b68b85850bc09a917951ae",
+  "members": {
+   "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
+   "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
+   "META-INF/com/google/android/update-binary": "76de277061055f97d892bb993f091c03066372d6e658344cae0892ea363bd8d2 755",
+   "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
+   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
+   "NOTICE.rootfs-reader": "d474ae03fcc808a184cd930c24c476d32adb9da53c8273f8b47d5c10dd6e8f60 644",
+   "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
+   "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
+   "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644",
+   "payload/SHA256SUMS": "ebea60e1eea9d1c06d2becd63c0814e7cc81760c1e53e369c370091e4bdbab55 644",
+   "payload/initramfs-extra-v1.0": "415b45ecfe2d51c72be0a3bd70fc797ed4c8570f2f72785cd90d98b5b4f35ccb 644",
+   "rfs/bin/debugfs": "260e4f2749bf0b01c4d74944cf239a784bfb104d7581e706b102eb0e28357dd2 755",
+   "rfs/lib/ld-musl-armhf.so.1": "30ad527c462b535e1b83932f70f1b6f3b00d999f95683fc1c3a877d0ac8e779e 755",
+   "rfs/lib/libblkid.so.1": "9bf2b8593e9e145250ee51ef8b7af2330894f1c3dbf0fa8e20a799958f517504 644",
+   "rfs/lib/libcom_err.so.2": "df0a524e20ce91144d3ec56b2164fe5345d938efb83aa5d16cb1e11090a2cd0c 644",
+   "rfs/lib/libe2p.so.2": "c3dfcd43b9709edf4a1cdacf1cb42c7fd820e8b459b65c59e53c85ace0e6d907 644",
+   "rfs/lib/libeconf.so.0": "80df1f52ad3f87364394df6ce04e2f87249434011c65fe7a80af10ae8e545ff2 644",
+   "rfs/lib/libext2fs.so.2": "8fd222848ff4e4b6266d357bb85e5eeffa0b3b9a2ee7b108f6c01b81aae0200d 644",
+   "rfs/lib/libgcc_s.so.1": "5f5b5a23b61ebdda8d60c47ed3093079d78d6ba821287394cfde72be07d17744 644",
+   "rfs/lib/libss.so.2": "d9039be3fe2568eab689028f067b1ad35cf9cff8151f67d809b6678b0d37517a 644",
+   "rfs/lib/libuuid.so.1": "34dc6260176d3eb690f21302264463565b300857051082d988954d335e1d0b5c 644"
+  },
+  "sha256": "7aecd6d06d9ccfe584ba5bcb2dd02e6e348f01388320d733279431d1fd38d32a",
   "version": 1
  },
  "restore": {
-  "content": "f9df7346c55a44ef9aafa443ef44ec4a27eb5c8a858ff422fd2b018a481426c8",
+  "content": "1c88da1caf4f2adfa4c3ff1c3f5625719c3cac55d02b036a129ce23c7d37af22",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "3f4c6cf21a52b3905bf3d6025738f950b01bf42fa754dc84319ae3e59a0274b4 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "86c406e8efb6b333a80699297046d53c3f4b115c2fc872a279b818c2ab7507c7 644",
+   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "7508286b7a425523f937b3e6287f33c38e3c723ad9636470e2bce55f711821f1",
-  "version": 1
+  "sha256": "8db9c4fe16e538276066e812caf7a22c11e6de44cb059055a28b0768c2a02827",
+  "version": 2
  },
  "stock-restore": {
-  "content": "c36bf7ba386ba9e75bb465bc0f1de61a133e7874ff4331d19c982093dc20d9fd",
+  "content": "07ed2e466d1a4bd86750d3ae9439fb883fca9094a216bfc50766ce3d52d48b54",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "31fb791f1c194cf9426f6964649ea19ee3803b72c003af60d774f0a549df717a 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "86c406e8efb6b333a80699297046d53c3f4b115c2fc872a279b818c2ab7507c7 644",
+   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "f9948be1151144a26df6e3b43bf7bea5de9b39bc183aa1c431ff9bb18c6935c6",
-  "version": 1
+  "sha256": "a9e242eb337975732d252800c17ed86039ed49bdfa34271d00f8477fd98d63b3",
+  "version": 2
  }
 }

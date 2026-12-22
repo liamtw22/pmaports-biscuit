@@ -1,0 +1,26 @@
+#!/bin/sh
+# apk commit hook. apk runs every executable in etc/apk/commit_hooks.d and
+# lib/apk/commit_hooks.d with "pre-commit" before a commit and "post-commit"
+# after it. This one lives under /usr/lib (/lib is /usr/lib here), so apk never
+# keeps it back as .apk-new.
+#
+# After every apk commit, from any route - the settings page, setup, apk over
+# SSH - it puts the boot partitions in step with /boot. An update rewrites
+# /boot, and the old stage 1 in the boot partitions must not meet a new stage 2
+# in /boot (issue #1). What happens when the new image cannot be installed is
+# `biscuit-boot-update sync`'s business.
+#
+# apk reads this directory when the commit ends, so the copy a transaction
+# installs runs in that same transaction: that is what protects the first
+# update from v1.0, whose own update job knows nothing of this. apk ignores a
+# post-commit hook's exit status, so everything goes to the log and to the
+# markers the settings page reads.
+#
+# Never runs apk itself: apk holds its database lock until the hooks are done.
+[ "${1:-}" = post-commit ] || exit 0
+[ -e /in-pmbootstrap ] && exit 0
+grep -qs 'amazon,biscuit' /sys/firmware/devicetree/base/compatible ||
+	grep -qs 'amazon,biscuit' /proc/device-tree/compatible || exit 0
+[ -x /usr/bin/biscuit-boot-update ] || exit 0
+/usr/bin/biscuit-boot-update sync >> /var/log/biscuit-boot-sync.log 2>&1 < /dev/null
+exit 0

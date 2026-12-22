@@ -58,6 +58,8 @@ start_pre() {
 			return 1
 		fi
 	done
+	# Readable by root and the wheel group only.
+	checkpath -f -m 0640 -o root:wheel /var/log/biscuit-setup.log
 	return 0
 }
 

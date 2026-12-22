@@ -243,18 +243,23 @@ copied.
 | Files | Licence | Origin |
 |---|---|---|
 | `device/testing/linux-amazon-biscuit/*.patch` | GPL-2.0-only | this project's patches against bengris32/linux-mtk (branch mt8163/7.0, commit 20951722df6a); 109 of them are applied by the APKBUILD |
-| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL MT8163 3.18 kernel source release, modified: of its 159 C sources and headers, 133 are unchanged, 24 were changed for Linux 7.0, 2 are new, and the Kconfig and Makefile were written for this port. Branch biscuit-r243 of liamtw22/linux-mtk commits Amazon's original files first and this port's changes on top |
+| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL MT8163 3.18 kernel source release, modified: of its 159 C sources and headers, 133 are unchanged, 24 were changed for Linux 7.0, 2 are new, and the Kconfig and Makefile were written for this port. Branch biscuit-r247 of liamtw22/linux-mtk commits Amazon's original files first, this port's changes on top, and then the change in mt6625l-report-local-disconnect.diff |
+| `device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff` | GPL-2.0 | this project's change to two files of the MT6625L driver above (`mtk_compat.h` and `os/linux/gl_cfg80211.c`, already counted among the new and the changed files), so that the driver reports a disconnect that user space asked for; the kernel APKBUILD's prepare() applies it to the copied driver (since r247) |
 | `lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt` | Apache-2.0 | OHF-Voice/linux-voice-assistant at b0c53c41c11e, as the -voice package installs it. Modified, each with a MODIFIED FILE notice: `__main__.py`, `entity.py`, `satellite.py`, `peripheral_api.py`, `mpv_player.py` and `player/libmpv.py` (whole files from `lva-src/`), and `models.py` (changed in the venv's copy and by two `.patch.txt` patches; its notice is added at build time). New, each with a NEW FILE notice: `peripheral_transport.py`, `qualification_v1.py`. Every other file is byte-identical to upstream |
 | `sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli (22b9ff308afe) and aiosendspin 6.0.5 |
 | `btproxy/api_pb2.py`, `btproxy/api_options_pb2.py` | MIT | aioesphomeapi 45.3.1, unmodified; Copyright (c) 2018 Otto Winter, full notice in btproxy/__init__.py |
 | `nacl-fast.min.js` | Unlicense (public domain) | TweetNaCl-js 1.0.3, unmodified |
 | `pulse-daemon-biscuit.conf`, `pulse-default-biscuit.pa` | MIT | postmarketOS pmaports' archived device-amazon-biscuit, unmodified (postmarketOS contributors); `deviceinfo`, `ucm2/HiFi.conf`, `ucm2/mt8163_biscuit.conf` and the APKBUILD started from the same package |
-| `base-pmaports/*.patch` | GPL-3.0 (pmaports' licence) | patches against postmarketOS pmaports 1ab5c4ed7. 0002 changes boot-deploy (GPL-2.0-or-later) and is the source of the image's boot-deploy 0.24.0-r1; 0003 changes postmarketos-zram (GPL-3.0-or-later); 0001 only deletes upstream files, which keep their licences and authors |
+| `base-pmaports/*.patch` | GPL-3.0 (pmaports' licence) | patches against postmarketOS pmaports 1ab5c4ed7. 0002 changes boot-deploy (GPL-2.0-or-later) and is the source of the image's boot-deploy 0.25.0-r10 (since v1.0.1; 0.24.0-r1 in v1.0); 0003 changes postmarketos-zram (GPL-3.0-or-later); 0001 only deletes upstream files, which keep their licences and authors |
 
 The kernel itself is downloaded at build time from
 `https://github.com/bengris32/linux-mtk` at the pinned commit; the
-patches, the driver tarball and that commit together are the source of
-the published `linux-amazon-biscuit` package.
+patches, the driver tarball, the driver change
+`mt6625l-report-local-disconnect.diff` and that commit together are the
+source of the published `linux-amazon-biscuit` package.
+
+Some contributed changes were written with AI assistance, as their
+commit trailers say.
 
 ## Summary of copyleft obligations
 

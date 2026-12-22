@@ -54,6 +54,217 @@ PORTAL=/usr/bin/biscuit-portal.py
 
 log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
 
+# The saved network while a new one is tried, beside it on the persist
+# partition. restore_conf puts it back if the new one does not connect;
+# wifi.start and biscuit-factory-reset know about it too.
+PREV=$CONF.prev
+JOIN_TRIED=no
+
+# On a driver without the fix below, cfg80211 keeps a link that wpa_supplicant
+# leaves (a stop, a switch, its own time limit on the key handshake), and then
+# refuses every join until the module is unloaded or the Echo restarts. A join
+# that would have to leave such a link is therefore tried after a restart (see
+# join): the submitted network is the saved file, the one that worked is kept in
+# $PREV, and this one-shot marker has wifi.start try the new one alone, once.
+# While it does, wifi.start holds TRIAL_GUARD, naming its own process, and no
+# setup session starts (the "run" case below).
+TRIAL=/opt/persist/wifi-trial
+TRIAL_GUARD=/run/wifi-trial.active
+# Present and Y only on a driver that reports such a disconnect.
+DISCONNECT_FIX=/sys/module/wlan_mt6625l/parameters/reports_local_disconnect
+# Written when a restart is needed and not allowed: why, on one line.
+RESTART_NEEDED=/run/wifi-restart-needed
+# Set by join() once it has stopped wpa_supplicant, and by trial_restart when
+# it leaves $PREV for the start that tries the new network (the EXIT trap then
+# keeps it).
+STA_STOPPED=no
+KEEP_PREV=no
+# Set by join() just before it writes $CONF.
+JOIN_WROTE=no
+
+restore_conf() {
+	if [ -f "$PREV" ]; then
+		mv -f "$PREV" "$CONF" && chmod 600 "$CONF"
+		log "kept the saved network: the new one did not connect"
+	elif [ "$JOIN_WROTE" = yes ]; then
+		# Nothing was saved before this join, so what is there is the
+		# network that did not connect. A $CONF the join did not write is
+		# the saved network itself and stays.
+		rm -f "$CONF"
+	fi
+	rm -f "$TRIAL"
+	sync
+}
+
+# Linked, on a driver without the fix: stopping wpa_supplicant now would leave
+# the station unable to join anything until a restart.
+sta_held() {
+	[ "$(cat "$DISCONNECT_FIX" 2>/dev/null)" = Y ] && return 1
+	iw dev $STA link 2>/dev/null | grep -q '^Connected'
+}
+
+# The checks of the settings page's Restart (biscuit-settings.py, /api/updates,
+# with biscuit_system.py boot_unsafe and boot_damaged): no package job running,
+# no reason not to restart yet, no boot partition that may be damaged. A running
+# job is waited for, up to JOB_WAIT seconds. True, with the reason in $_no,
+# when a restart is not allowed.
+#
+# Called in the caller's shell, never in $(...): a shell waiting for a command
+# substitution runs its TERM trap only once the substitution ends, and the
+# service's stop sends KILL five seconds after TERM. Polled every second, so a
+# stop during the wait ends the session through its EXIT trap.
+PKG_RUNDIR=/run/biscuit-packages
+BOOT_STATE=/var/lib/biscuit
+JOB_WAIT=600
+# How long the restart after a failed trial waits for a setup session to end.
+LOCK_WAIT=$((3 * MAX_WINDOW + 600))
+restart_refused() {
+	_no=""
+	_jw=0
+	while grep -qx 'state=running' "$PKG_RUNDIR/status" 2>/dev/null; do
+		if [ $_jw -ge $JOB_WAIT ]; then
+			_no="a package job is still running"
+			return 0
+		fi
+		[ $_jw -eq 0 ] && log "waiting for a package job to finish before a restart (up to ${JOB_WAIT}s)"
+		sleep 1
+		_jw=$((_jw + 1))
+	done
+	_why=$(grep -h '[^[:space:]]' "$BOOT_STATE/boot-unsafe" "$PKG_RUNDIR/boot-unsafe" 2>/dev/null | head -n 1 | cut -c1-200)
+	if [ -n "$_why" ]; then
+		_no="do not restart yet: $_why"
+		return 0
+	fi
+	# Damaged: the job's marker, or the boot tool's record unless every slot
+	# was checked good since it was written. Read as damaged unless false or null.
+	# "Since" is strictly newer here: test compares whole seconds, and a check
+	# in the same second as the record may have come before it.
+	_rec=$BOOT_STATE/boot-installed.json
+	if [ -e "$PKG_RUNDIR/boot-damaged" ] || {
+		! { [ -e "$PKG_RUNDIR/boot-verified" ] && [ -e "$_rec" ] &&
+			[ "$_rec" -ot "$PKG_RUNDIR/boot-verified" ]; } &&
+		grep -Eq '"damaged": *[^ fn0]' "$_rec" 2>/dev/null; }; then
+		_no="a boot partition may be damaged"
+		return 0
+	fi
+	return 1
+}
+
+restart_needed() { # WHY
+	log "a restart is needed: $1"
+	printf '%s\n' "$1" > "$RESTART_NEEDED" 2>/dev/null
+}
+
+# The settings page stays down until the restart: it was paused for setup, and
+# resuming it, here or in biscuit-setup.initd's stop, would only start it on
+# the way down.
+# If reboot fails, the pause is put back as it was, so that the session's end
+# resumes the page as after any other session.
+do_reboot() { # WHY
+	log "restarting: $1"
+	_was_paused=no
+	[ -f "$PAUSED" ] && _was_paused=yes
+	_was_moved=$settings_moved
+	rm -f "$PAUSED"
+	settings_moved=no
+	sync
+	reboot && return 0
+	[ "$_was_paused" = yes ] && : > "$PAUSED"
+	settings_moved=$_was_moved
+	restart_needed "$1 (the restart failed)"
+	return 1
+}
+
+# Control characters would end a line of wpa_supplicant.conf early.
+has_ctrl() { [ "$(printf '%s' "$1" | tr -d '\000-\037\177')" != "$1" ]; }
+
+# Associated and addressed on the station interface.
+sta_ok() {
+	wpa_cli -i $STA status 2>/dev/null | grep -q '^wpa_state=COMPLETED' &&
+		ip -o -4 addr show $STA 2>/dev/null | grep -q 'inet '
+}
+
+# wlan0's DHCP client, through biscuit-wlan-dhcp (see there and wifi.start's
+# wlan_dhcp, which this matches): one client that stays and renews, and a
+# listener that asks for a new lease on a change of network. With the helper
+# missing, or failing with a status other than 0 or 1, or ending without its
+# verdict line, the udhcpc call this script made before it existed (any
+# client and listener the helper left are ended first).
+DHCP=/usr/libexec/biscuit-wlan-dhcp
+wlan_dhcp() { # start|start-bg|stop|restart
+	if [ -x "$DHCP" ]; then
+		_out=$("$DHCP" "$1" </dev/null 2>/dev/null)
+		_dr=$?
+		case $_dr in
+		0|1)
+			case "$_out" in
+			*"dhcp-done $_dr") return $_dr ;;
+			esac
+			log "biscuit-wlan-dhcp $1 ended without its verdict (status $_dr); running udhcpc as before" ;;
+		*) log "biscuit-wlan-dhcp $1 failed (status $_dr); running udhcpc as before" ;;
+		esac
+		pkill -f "wpa_cli -i $STA -a $DHCP" 2>/dev/null
+		pkill -f "udhcpc -i $STA" 2>/dev/null
+	fi
+	case "$1" in
+	stop) pkill -f "udhcpc -i $STA" 2>/dev/null ;;
+	restart)
+		pkill -f "udhcpc -i $STA" 2>/dev/null
+		udhcpc -i $STA -b -q -t 4 -T 3 >/dev/null 2>&1 ;;
+	*) udhcpc -i $STA -b -q -t 4 -T 3 >/dev/null 2>&1 ;;
+	esac
+	return 0
+}
+
+# Back on the saved network after a session that did not end in a working
+# join. Left alone only when no join ran in this session and the station is
+# associated and addressed (setup entered by the button on a working Echo).
+# After a failed join the supplicant holds the failed network and the address
+# is stale, so everything is restarted. The DHCP client keeps asking until the
+# router answers (start-bg), so a router that comes back later is joined then.
+#
+# Except on a linked station whose driver keeps the link (sta_held), where a
+# stop would leave it unable to join. Not touched by this session (the router
+# came back during the window) and with its supplicant running, it only needs
+# an address. Left linked by this session's join, or with no supplicant (an
+# earlier session stopped after its join had stopped it), only a restart
+# clears it, on the saved file; when a restart is not allowed, the
+# resynchronisation below at least runs the supplicant on the saved file,
+# which the settings page saves from.
+rejoin_saved() {
+	grep -q '^network=' "$CONF" 2>/dev/null || return 0
+	[ "$JOIN_TRIED" = no ] && sta_ok && return 0
+	_then="it is joined as soon as it is on the air"
+	if sta_held; then
+		if [ "$STA_STOPPED" = no ] && pgrep wpa_supplicant >/dev/null 2>&1; then
+			sta_ok && return 0
+			wlan_dhcp restart
+			log "the station is linked; asked for an address on it"
+			return 0
+		fi
+		if [ "$STA_STOPPED" = yes ]; then
+			_held="a join left the station linked"
+		else
+			_held="the station is linked and no supplicant runs"
+		fi
+		if restart_refused; then
+			restart_needed "$_held ($_no)"
+		else
+			do_reboot "$_held; back on the saved network after the restart" && return 0
+		fi
+		_then="a restart is needed before it can join"
+	fi
+	pkill wpa_supplicant 2>/dev/null
+	# The client and its listener (where udhcpc was ended before).
+	wlan_dhcp stop
+	sleep 1
+	ip -4 addr flush dev $STA 2>/dev/null
+	ip link set $STA up 2>/dev/null
+	wpa_supplicant -B -i $STA -c "$CONF" -D nl80211 >/dev/null 2>&1
+	wlan_dhcp start-bg
+	log "back on the saved network; $_then"
+}
+
 # biscuit-ring.py's documented FIFO. Silent no-op when the ring is not up, so
 # setup never depends on it.
 RING_FIFO=/run/biscuit-ring/control
@@ -550,6 +761,24 @@ stop_ap() {
 join() {
 	ssid=$1
 	psk=$2
+	JOIN_TRIED=yes
+	JOIN_WROTE=no
+	# Keep what worked until the new network has. Copied and synced before it
+	# is renamed into place, so that a power cut cannot leave a partial $PREV
+	# for the next start to put back. Without that copy (a full or read-only
+	# store) nothing is tried and $CONF is left as it is.
+	if [ -f "$CONF" ] && [ ! -f "$PREV" ]; then
+		if ! { cp -p "$CONF" "$PREV.tmp" && sync && mv -f "$PREV.tmp" "$PREV" && sync; }; then
+			rm -f "$PREV.tmp"
+			echo "store" > "$RUNDIR/result"
+			log "join not tried: could not keep a copy of the saved network"
+			return 1
+		fi
+	fi
+	if has_ctrl "$ssid" || has_ctrl "$psk"; then
+		log "refused a network name or password with control characters"
+		return 1
+	fi
 	# Set when the portal's "use my router's WPS button" box was ticked. The
 	# passphrase is then never typed, never posted and never written here: the
 	# router hands the credentials to wpa_supplicant over the air, and
@@ -578,9 +807,55 @@ join() {
 		log "regulatory region set to $region"
 	fi
 
+	# Already linked: the stop below would leave the station unable to join
+	# anything until a restart. What the restart path cannot do (WPS), or a
+	# restart that is not allowed now, is refused here, before the stop, so
+	# that the Echo stays on the network it has.
+	if sta_held; then
+		if [ "$wps" = yes ]; then
+			echo "wpsheld" > "$RUNDIR/result"
+			log "join not tried: the station is linked, and a WPS join cannot be made after a restart; it stays on the network it has"
+			return 1
+		fi
+		if restart_refused; then
+			echo "restart" > "$RUNDIR/result"
+			restart_needed "setup could not switch networks without one ($_no); the new network was not saved"
+			log "the station stays on the network it has"
+			return 1
+		fi
+	fi
+
+	# The DHCP client and its listener first, and the address with them: the
+	# test for success below must not pass on the old network's address.
+	wlan_dhcp stop
 	pkill wpa_supplicant 2>/dev/null
 	sleep 1
+	STA_STOPPED=yes
+	# Decided again once it has exited: a link the station still reports then
+	# is one the driver keeps, and a join from here would be refused. (A link
+	# can form between the test above and the stop.)
+	_i=0
+	while pgrep wpa_supplicant >/dev/null 2>&1 && [ $_i -lt 10 ]; do
+		sleep 1
+		_i=$((_i + 1))
+	done
+	held=no
+	if sta_held; then
+		# WPS needs the live join: it cannot wait for the next start.
+		if [ "$wps" = yes ]; then
+			echo "wpsheld" > "$RUNDIR/result"
+			log "join not tried: the station is still linked, and a WPS join cannot be made after a restart"
+			return 1
+		fi
+		if restart_refused; then
+			echo "restart" > "$RUNDIR/result"
+			restart_needed "setup could not switch networks without one ($_no); the new network was not saved"
+			return 1
+		fi
+		held=yes
+	fi
 
+	JOIN_WROTE=yes
 	umask 077
 	{
 		echo "ctrl_interface=/var/run/wpa_supplicant"
@@ -603,6 +878,11 @@ join() {
 	} > "$CONF"
 	chmod 600 "$CONF"
 	umask 022
+
+	if [ "$held" = yes ]; then
+		trial_restart "$ssid"
+		return 1
+	fi
 
 	ip link set $STA up 2>/dev/null
 	wpa_supplicant -B -i $STA -c "$CONF" -D nl80211 >/dev/null 2>&1
@@ -667,7 +947,8 @@ join() {
 		return 1
 	fi
 
-	udhcpc -i $STA -b -q -t 4 -T 3 >/dev/null 2>&1
+	# Waits for a lease; without one it leaves no client behind.
+	wlan_dhcp start
 	if ip -o -4 addr show $STA 2>/dev/null | grep -q "inet "; then
 		echo "ok" > "$RUNDIR/result"
 		log "joined $ssid: $(ip -o -4 addr show $STA | awk '{print $4}')"
@@ -679,8 +960,41 @@ join() {
 	return 1
 }
 
+# The submitted network, just written as $CONF, is tried by wifi.start after a
+# restart, on a fresh driver, alone and once, with the one that worked kept in
+# $PREV (wifi.start's $CONF.prev block). The rest of the submission is applied
+# now, as after a join that worked, except that the apps are only written
+# down: installing them needs the network, and the settings page installs what
+# APPS_PENDING names. Returns only when the marker could not be written or the
+# restart failed; the old file then comes back as after a failed join.
+#
+# The extras come first, so that a stop while they are applied finds no marker
+# yet and ends the session as during any join (its EXIT trap puts $PREV back).
+trial_restart() { # SSID
+	ring "stop $WIFI_ANIM"
+	apply_extras nostart
+	if ! { printf 'setup\n' > "$TRIAL" && sync; }; then
+		rm -f "$TRIAL"
+		echo "restart" > "$RUNDIR/result"
+		restart_needed "setup could not write $TRIAL; the new network was not saved"
+		return 1
+	fi
+	KEEP_PREV=yes
+	log "the station is still linked: $1 is saved and tried after a restart, and the network that worked is kept"
+	if ! do_reboot "to try the network setup saved"; then
+		# Still up: the session goes on as after a refused restart.
+		KEEP_PREV=no
+		rm -f "$TRIAL"
+		sync
+		echo "restart" > "$RUNDIR/result"
+		return 1
+	fi
+	exit 0
+}
+
 # Apply the non-network parts of the submission. Deliberately after a successful
 # join, because installing packages needs the network that was just configured.
+# "nostart": the apps are written down but not installed (trial_restart).
 apply_extras() {
 	name=$(cat "$RUNDIR/device_name" 2>/dev/null)
 	if [ -n "$name" ]; then
@@ -738,7 +1052,7 @@ apply_extras() {
 	# data it names.
 	sync
 
-	apply_apps
+	apply_apps "${1:-}"
 }
 
 # THE APPS TICKED ON THE LAST STEP
@@ -869,6 +1183,7 @@ apply_apps() {
 		log "chosen apps already installed: $(echo $_already)"
 	fi
 	[ -n "$_new" ] || return 0
+	[ "${1:-}" = nostart ] && return 0
 	# The job is told it was started by setup, so it can say so.
 	setsid env BISCUIT_PKGJOB_ORIGIN=setup /usr/bin/biscuit-pkgjob.sh add $_new </dev/null >/dev/null 2>&1 &
 	apps_started=$(echo $_new)
@@ -1043,6 +1358,7 @@ run_setup() {
 	_joined=$?
 	psk=""
 	if [ $_joined -eq 0 ]; then
+		rm -f "$PREV"; sync
 		ring "stop $WIFI_ANIM"
 		apply_extras
 		ring "play $SETUP_OK_ANIM 4"
@@ -1060,8 +1376,9 @@ run_setup() {
 	ring "stop $WIFI_ANIM"
 	ring "play $SETUP_ERR_ANIM 4"
 	# Leave no half-written config behind: a conf with a bad network block would
-	# make wifi.start burn its four attempts on it at every future boot.
-	rm -f "$CONF"
+	# make wifi.start burn its four attempts on it at every future boot. The
+	# network that was saved before this pass, if there was one, is put back.
+	restore_conf
 	return 1
 }
 
@@ -1077,9 +1394,34 @@ run)
 		log "setup already running; ignoring duplicate start"
 		exit 0
 	fi
+	# Not while wifi.start tries a network an earlier session saved (TRIAL):
+	# this session's start and its exit trap would put the kept network back
+	# under it. Read with the lock held, before the trap, so that a refusal
+	# changes nothing but the lock. wifi.start writes the guard before it looks
+	# for the lock, so one of the two always sees the other. Only while the
+	# guard names a running wifi.start, so that one killed before it could
+	# remove the guard does not keep setup out. (The command line is split at
+	# its NULs first: Alpine's busybox grep ends a line at a NUL, and the
+	# script's name comes after the shell's.)
+	_g=$(cat "$TRIAL_GUARD" 2>/dev/null)
+	case "$_g" in
+	""|*[!0-9]*) ;;
+	*)
+		if kill -0 "$_g" 2>/dev/null &&
+			tr '\0' '\n' < "/proc/$_g/cmdline" 2>/dev/null | grep -q 'wifi\.start'; then
+			rmdir "$LOCKDIR" 2>/dev/null
+			log "setup not started: the Wi-Fi start is trying the network setup saved (pid $_g)"
+			ring "play $SETUP_ERR_ANIM 4"
+			earcon setup_error
+			exit 0
+		fi
+		;;
+	esac
 	# The pidfile goes with the session: left behind, a later restart would
 	# signal whatever process has since been given the same pid.
-	trap 'resume_settings; forget_secrets; rm -f "$PIDFILE"; rmdir "$LOCKDIR" 2>/dev/null' EXIT
+	# A session killed in the middle of a join puts the saved network back too,
+	# unless it was left for the start that tries the new one (trial_restart).
+	trap 'resume_settings; forget_secrets; rm -f "$PIDFILE"; rmdir "$LOCKDIR" 2>/dev/null; [ "$KEEP_PREV" = yes ] || { [ -f "$PREV" ] && mv -f "$PREV" "$CONF"; }' EXIT
 	# A signal ends the session, which runs the EXIT trap above. Carrying on
 	# after one, as before, left the teardown to the KILL that follows.
 	trap 'exit 143' INT TERM
@@ -1091,6 +1433,14 @@ run)
 	# session's pid with its own. Renamed into place so a stop never reads it
 	# half-written.
 	echo $$ > "$PIDFILE.tmp" && mv -f "$PIDFILE.tmp" "$PIDFILE"
+	# A join an earlier session did not finish (a power cut) leaves the saved
+	# network in $PREV; it comes back before anything reads $CONF.
+	[ -f "$PREV" ] && mv -f "$PREV" "$CONF" && chmod 600 "$CONF" && log "restored the saved network an interrupted join left behind"
+	# And a trial no start has made yet goes with it.
+	if [ -e "$TRIAL" ]; then
+		rm -f "$TRIAL" && sync
+		log "removed the marker of a network setup saved and no start has tried"
+	fi
 	# A new session starts with every app box clear; see below.
 	rm -f "$RUNDIR/packages.last"
 	# Fresh, so the pause below sees a password changed since boot.
@@ -1105,7 +1455,8 @@ run)
 		rc=$?
 		[ $rc -eq 0 ] && exit 0
 		if [ $rc -eq 2 ]; then
-			log "no submission; leaving the driver loaded. Restart the device to reopen setup (USB networking at 172.16.42.1 only if it was turned on under Connected devices, USB)"
+			log "no submission; back on the saved network. The button set to Enter setup mode, or a restart, reopens setup (USB networking at 172.16.42.1 only if it was turned on under Connected devices, USB)"
+			rejoin_saved
 			exit 0
 		fi
 		# Carry the reason into the next pass so the portal can show it.
@@ -1123,14 +1474,36 @@ run)
 		log "restarting setup (attempt $attempt of 3)"
 	done
 	log "setup gave up after 3 attempts"
+	rejoin_saved
 	exit 1
 	;;
 stop)
 	stop_ap
 	ring "stop $SETUP_ANIM"
 	;;
+reboot-checked)
+	# wifi.start's restart after a network setup saved did not connect,
+	# started detached: the wait for a package job must not hold up the start.
+	# Not while a setup session runs (the button pressed in the meantime):
+	# someone may be part-way through its form. Waited for, up to LOCK_WAIT
+	# seconds (three passes of the longest window).
+	_lw=0
+	while [ -d "$LOCKDIR" ]; do
+		if [ $_lw -ge $LOCK_WAIT ]; then
+			restart_needed "${2:-}: a setup session is still running"
+			exit 1
+		fi
+		sleep 5
+		_lw=$((_lw + 5))
+	done
+	if restart_refused; then
+		restart_needed "${2:-}: $_no"
+		exit 1
+	fi
+	do_reboot "${2:-}"
+	;;
 *)
-	echo "usage: $0 {run|stop}" >&2
+	echo "usage: $0 {run|stop|reboot-checked WHY}" >&2
 	exit 2
 	;;
 esac

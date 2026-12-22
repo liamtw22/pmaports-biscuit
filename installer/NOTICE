@@ -365,14 +365,27 @@ in /lib/apk/db/installed: its exact version (the "V:" line), its licence (the
   this project's     https://github.com/liamtw22/pmaports-biscuit at tag
   packages           rNNN: device-amazon-biscuit and its subpackages,
                      linux-amazon-biscuit (the Linux kernel, GPL-2.0) and its
-                     patches, and the patched boot-deploy 0.24.0-r1
-                     (GPL-2.0-or-later) in base-pmaports/. The kernel is also
+                     patches, and the patched boot-deploy 0.25.0-r10
+                     (since v1.0.1; 0.24.0-r1 in v1.0;
+                     GPL-2.0-or-later) in base-pmaports/. The kernel is also
                      a git tree, in https://github.com/liamtw22/linux-mtk
                      (branch biscuit-r<kernel release>).
 
 The same GitHub release as the zips carries the complete source of the
 kernel in the image, as linux-amazon-biscuit-r<kernel release>-source.tar.gz,
 and of the BusyBox in bin/busybox (section 1).
+
+
+7. payload/ (amazon-biscuit-boot-repair only)
+---------------------------------------------
+
+amazon-biscuit-boot-repair.zip also carries payload/initramfs-extra-v1.0: the
+/boot/initramfs-extra of the public v1.0 image (device-amazon-biscuit 6-r295),
+unchanged. postmarketOS's mkinitfs built it from packages of that image, among
+them BusyBox (GPL-2.0) and other GPL software; each keeps its own licence.
+Their exact versions are those the v1.0 image lists in /lib/apk/db/installed,
+and their source is found as section 6 describes, with this project's
+packages at tag r295.
 
 No Amazon files are in any zip. The firmware, microphone files, speaker
 correction curve, sounds and light ring animations the Echo uses are copied

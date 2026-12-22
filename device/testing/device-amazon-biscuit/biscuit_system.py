@@ -354,6 +354,8 @@ def updates():
         "running_kernel": os.uname().release,
         "boot": boot_status(),
         "boot_damaged": boot_damaged(),
+        "boot_unsafe": boot_unsafe(),
+        "boot_held": boot_held(),
         "auto_check": auto_check_enabled(),
     }
 
@@ -418,6 +420,32 @@ def boot_damaged():
             return bool(json.load(f).get("damaged"))
     except (OSError, ValueError, AttributeError):
         return False
+
+
+BOOT_UNSAFE = "/var/lib/biscuit/boot-unsafe"
+BOOT_HELD = "/var/lib/biscuit/boot-held"
+
+
+def _first_line(*paths):
+    for p in paths:
+        lines = _read_text(p).strip().splitlines()
+        if lines:
+            return lines[0][:300]
+    return None
+
+
+def boot_unsafe():
+    """Why restarting now could start a boot partition that does not match
+    /boot, or None. Written by biscuit-boot-update sync, which the apk commit
+    hook runs after every update; on the root filesystem because /run is
+    empty after a restart."""
+    return _first_line(BOOT_UNSAFE, os.path.join(PKG_RUNDIR, "boot-unsafe"))
+
+
+def boot_held():
+    """Why the last update's start-up files are not the ones this Echo starts
+    from (the previous ones were kept), or None."""
+    return _first_line(BOOT_HELD)
 
 
 def auto_check_enabled():

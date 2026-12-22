@@ -1,0 +1,93 @@
+#!/bin/sh
+# Restarts the services that keep using an old Wi-Fi address after wlan0 has
+# got a new one. Installed as /etc/udhcpc/post-bound/60-biscuit-net-follow:
+# busybox's udhcpc script (/usr/share/udhcpc/default.script) runs every
+# executable file of that directory after it has set the address and the route
+# of a new lease, whichever script started the client.
+#
+# Why. Since v1.0.1 a change of Wi-Fi network needs no restart of the Echo.
+# These services look at the network once, when they start:
+#   biscuit-voice-assistant  listens on the address wlan0 had at that moment
+#                            and announces that address, so Home Assistant was
+#                            refused, and found nothing, until a restart;
+#   biscuit-btproxy          listens on that address too;
+#   biscuit-sendspin         announces itself with the addresses it found, and
+#                            was restarted only by its watchdog, minutes later.
+#
+# The first address after a start is only noted: the services start with it, or
+# wait for it. The same address again (a lost lease, a short change back) is
+# nothing to act on. Only services that are started are restarted.
+#
+# It must not delay or fail the DHCP client: the work is done by a detached
+# copy, and this file always exits 0. One copy works at a time. It waits until
+# the address has been the same for SETTLE seconds (a join binds a lease twice
+# within seconds), and looks again after the restarts, so an address that
+# changes meanwhile is followed too. The log gets no address.
+IFACE=wlan0
+RUN=/run/biscuit-net-follow
+LOG=/var/log/wifi-start.log
+SETTLE=5
+SERVICES="biscuit-voice-assistant biscuit-btproxy biscuit-sendspin"
+
+log() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') net-follow: $*" >> "$LOG" 2>/dev/null
+}
+
+current() {
+	ip -4 addr show "$IFACE" 2>/dev/null |
+		sed -n 's/^ *inet \([0-9.]*\).*/\1/p' | head -n 1
+}
+
+follow() {
+	while :; do
+		_now=$(current)
+		# No address: the next lease runs this file again.
+		[ -n "$_now" ] || return 0
+		_had=$(cat "$RUN/address" 2>/dev/null)
+		[ "$_now" != "$_had" ] || return 0
+		if [ -n "$_had" ]; then
+			sleep "$SETTLE"
+			[ "$(current)" = "$_now" ] || continue
+		fi
+		echo "$_now" > "$RUN/address" || return 0
+		[ -n "$_had" ] || continue
+		log "a new address: the running network services are restarted"
+		for _s in $SERVICES; do
+			[ -e "/etc/init.d/$_s" ] || continue
+			rc-service --ifstarted "$_s" restart </dev/null >/dev/null 2>&1 ||
+				log "$_s could not be restarted"
+		done
+	done
+}
+
+if [ "${1:-}" != work ]; then
+	[ "${interface:-}" = "$IFACE" ] || exit 0
+	setsid "$0" work </dev/null >/dev/null 2>&1 &
+	exit 0
+fi
+
+umask 077
+mkdir -p "$RUN" || exit 0
+# A lock whose holder has gone is taken over. A copy that finds the lock held
+# waits for it instead of leaving the change to the holder, which may have
+# looked at the address for the last time already.
+_t=0
+_e=0
+while ! mkdir "$RUN/lock" 2>/dev/null; do
+	_h=$(cat "$RUN/lock/pid" 2>/dev/null)
+	# No pid for seconds: the holder died before it wrote one.
+	if [ -n "$_h" ]; then _e=0; else _e=$((_e + 1)); fi
+	if [ $_e -gt 5 ] || { [ -n "$_h" ] && ! kill -0 "$_h" 2>/dev/null; }; then
+		rm -rf "$RUN/lock"
+		_e=0
+		continue
+	fi
+	[ $_t -lt 180 ] || exit 0
+	sleep 1
+	_t=$((_t + 1))
+done
+trap 'rm -rf "$RUN/lock"' EXIT
+trap 'exit 143' INT TERM HUP
+echo $$ > "$RUN/lock/pid"
+follow
+exit 0

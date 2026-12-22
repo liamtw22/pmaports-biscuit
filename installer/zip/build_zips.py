@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Build the four biscuit TWRP zips.
+"""Build the five biscuit TWRP zips.
 
     build_zips.py --image pmos.img --boot boot.img --out OUTDIR [--build r295]
-                  [--manifest biscuit-profile-assets.json] [--record]
-    build_zips.py --tools-only [--manifest biscuit-profile-assets.json] --out OUTDIR
+                  [--manifest biscuit-profile-assets.json]
+                  [--repair-extra initramfs-extra] [--record]
+    build_zips.py --tools-only [--manifest biscuit-profile-assets.json]
+                  [--repair-extra initramfs-extra] --out OUTDIR
 
     The manifest is the device package's biscuit-profile-assets.json (in this
     repository at device/testing/device-amazon-biscuit/, and in the image at
@@ -21,7 +23,7 @@
     amazon-biscuit-backup.zip             the tools: versioned on their own. The
     amazon-biscuit-restore.zip            version is inside each zip (zip.prop,
     amazon-biscuit-stock-restore.zip      printed first in TWRP, and a backup's
-                                          made_by line), not in its file name: a
+    amazon-biscuit-boot-repair.zip        made_by line), not in its file name: a
                                           release carries the tool zips beside
                                           its install zip, and a version changes
                                           only when that zip's contents do
@@ -38,7 +40,16 @@ where busybox's source is) and COPYING.GPL-2.0. backup also gets assets.list: th
 accepted files as profile|name|bytes|sha256, so the backup takes a file by
 content, whatever Fire OS called it. install also gets payload/boot.img and
 payload/pmos.img.xz, which it streams to the eMMC, and payload/SHA256SUMS, which
-it checks both against.
+it checks both against. boot-repair also gets payload/initramfs-extra-v1.0,
+v1.0's /boot/initramfs-extra, which it puts back on an Echo whose update left
+it unable to start, and payload/SHA256SUMS. The initramfs-extra is given
+with --repair-extra and must be the public v1.0 image's own
+(V10_EXTRA_SHA256); another file is refused. boot-repair alone also carries
+rfs/, the reader its mode previous reads the root filesystem with (Alpine's
+unmodified armv7 debugfs, musl's loader and the libraries debugfs needs, kept
+in boot-repair/rfs/), and NOTICE.rootfs-reader, their origin and licences.
+Without --repair-extra the boot repair zip is not built, and an image that
+carries a release name is refused: every release carries that zip.
 
 Before anything is written, the image is checked: boot.img must be an Android
 boot image with 2048-byte pages whose kernel starts with MediaTek's header
@@ -72,16 +83,38 @@ TOP = os.path.dirname(HERE)
 # its source is and lists the libraries linked into both binaries.
 LICENCE_FILES = ("LICENSE", "NOTICE", "COPYING.GPL-2.0")
 # The tool zips' versions. Bump one when build_zips refuses to build it: its
-# update-binary, common/functions.sh, bin/, the licence files or (backup)
-# assets.list changed.
-TOOL_VERSIONS = {"backup": 1, "restore": 1, "stock-restore": 1}
+# update-binary, common/functions.sh, bin/, the licence files, (backup)
+# assets.list or (boot-repair) its payload, its reader or the reader's notice
+# changed.
+TOOL_VERSIONS = {"backup": 2, "restore": 2, "stock-restore": 2, "boot-repair": 1}
+# The root filesystem reader, a member of the boot repair zip only: the
+# recovery's kernel cannot mount the root filesystem, so mode previous reads it
+# with e2fsprogs's debugfs, started by musl's loader with these libraries
+# (update-binary names each one to unzip). Unmodified files from Alpine
+# packages; NOTICE.rootfs-reader, beside them, says which and under what
+# licences. (published path, mode)
+RFS_DIR = os.path.join(HERE, "boot-repair")
+RFS_FILES = (
+    ("rfs/bin/debugfs", 0o755),
+    ("rfs/lib/ld-musl-armhf.so.1", 0o755),
+    ("rfs/lib/libblkid.so.1", 0o644),
+    ("rfs/lib/libcom_err.so.2", 0o644),
+    ("rfs/lib/libe2p.so.2", 0o644),
+    ("rfs/lib/libeconf.so.0", 0o644),
+    ("rfs/lib/libext2fs.so.2", 0o644),
+    ("rfs/lib/libgcc_s.so.1", 0o644),
+    ("rfs/lib/libss.so.2", 0o644),
+    ("rfs/lib/libuuid.so.1", 0o644),
+)
+RFS_NOTICE = "NOTICE.rootfs-reader"
 NAMES = {
     "install": "pmos-amazon-biscuit",
     "backup": "amazon-biscuit-backup",
     "restore": "amazon-biscuit-restore",
     "stock-restore": "amazon-biscuit-stock-restore",
+    "boot-repair": "amazon-biscuit-boot-repair",
 }
-ZIPS = ("backup", "install", "restore", "stock-restore")
+ZIPS = ("backup", "boot-repair", "install", "restore", "stock-restore")
 LOCK = os.path.join(HERE, "tool-versions.json")
 RELEASES = os.path.join(HERE, "releases.json")
 # Written by the device package: release=v<X.Y>[.<Z>] and build=<pkgver>-r<pkgrel>.
@@ -96,6 +129,12 @@ MANIFEST_IN_IMAGE = "/usr/share/biscuit/biscuit-profile-assets.json"
 MANIFEST_IN_REPO = os.path.join(os.path.dirname(TOP), "device", "testing", CORE, "biscuit-profile-assets.json")
 # The first four bytes of MediaTek's kernel header, 0x58881688 little-endian.
 MTK_MAGIC = struct.pack("<I", 0x58881688)
+# sha256 of /boot/initramfs-extra in the public v1.0 image (device-amazon-biscuit
+# 6-r295): the file the boot repair zip puts back. That zip checks the Echo's
+# boot_a holds v1.0's first start-up stage, and only this exact file matches
+# it. Set once, from that image; while it is None the boot repair zip is
+# refused.
+V10_EXTRA_SHA256 = "415b45ecfe2d51c72be0a3bd70fc797ed4c8570f2f72785cd90d98b5b4f35ccb"
 
 
 def sha256(path=None, data=None):
@@ -307,6 +346,7 @@ def main():
     ap.add_argument("--build", help="r<N>: asserted against the image's %s; required without debugfs" % CORE)
     ap.add_argument("--release", help="v<X.Y>: without debugfs, the release name the image carries (if any)")
     ap.add_argument("--manifest", help="default: the image's own " + MANIFEST_IN_IMAGE)
+    ap.add_argument("--repair-extra", help="v1.0's initramfs-extra, for the boot repair zip (not built without it)")
     ap.add_argument("--lock", default=LOCK)
     ap.add_argument("--releases", default=RELEASES)
     ap.add_argument("--record", action="store_true", help="register new tool versions and release names")
@@ -316,6 +356,18 @@ def main():
         sys.exit("--build is r<N>, as in r295")
     if a.release and not re.fullmatch(r"v[0-9]+\.[0-9]+(\.[0-9]+)?", a.release):
         sys.exit("--release is v<X.Y> or v<X.Y.Z>, as in v1.0")
+
+    # The boot repair zip's payload, checked before anything is built: any
+    # other initramfs-extra would not match the first stage on a v1.0 Echo.
+    repair_extra = None
+    if a.repair_extra:
+        if not V10_EXTRA_SHA256:
+            sys.exit("V10_EXTRA_SHA256 in %s is not set: put the sha256 of the public v1.0 image's "
+                     "/boot/initramfs-extra there first" % os.path.basename(__file__))
+        repair_extra = read(a.repair_extra)
+        if sha256(data=repair_extra) != V10_EXTRA_SHA256:
+            sys.exit("%s is not v1.0's initramfs-extra: sha256 %s, not %s" % (
+                a.repair_extra, sha256(data=repair_extra), V10_EXTRA_SHA256))
 
     build = core_v = release = None
     if a.tools_only:
@@ -349,6 +401,11 @@ def main():
             # that is only known as 6-r<N> by this package's own convention.
             core_v = "6-" + build if release else None
     alist = assets_list(manifest)
+    # Every release from v1.0.1 on carries the boot repair zip, which INSTALL.md
+    # and the release notes point to; a build without it is not a release.
+    if release and repair_extra is None:
+        sys.exit("release %s: a release carries %s.zip, so give --repair-extra (v1.0's "
+                 "/boot/initramfs-extra)" % (release, NAMES["boot-repair"]))
 
     try:
         lock = json.load(open(a.lock))
@@ -371,7 +428,14 @@ def main():
             ("bin/busybox", read(os.path.join(HERE, "bin", "busybox")), 0o755, False),
             ("bin/biscuit-tool", read(os.path.join(HERE, "bin", "biscuit-tool")), 0o755, False),
             ("common/functions.sh", read(os.path.join(HERE, "common", "functions.sh")), 0o644, False),
-        ] + [(f, read(os.path.join(TOP, f)), 0o644, False) for f in LICENCE_FILES] + ([("assets.list", alist.encode(), 0o644, False)] if name == "backup" else [])
+        ] + [(f, read(os.path.join(TOP, f)), 0o644, False) for f in LICENCE_FILES] + ([("assets.list", alist.encode(), 0o644, False)] if name == "backup" else []) + (
+            # Stored: the file is gzip already.
+            [("payload/initramfs-extra-v1.0", repair_extra, 0o644, True),
+             ("payload/SHA256SUMS", ("initramfs-extra-v1.0 %s %d\n" % (
+                 sha256(data=repair_extra), len(repair_extra))).encode(), 0o644, False),
+             (RFS_NOTICE, read(os.path.join(RFS_DIR, RFS_NOTICE)), 0o644, False)] +
+            [(arc, read(os.path.join(RFS_DIR, arc)), mode, False) for arc, mode in RFS_FILES]
+            if name == "boot-repair" else [])
 
     # Every tool zip is checked before anything is compressed or written.
     plan, recorded = [], False
@@ -379,6 +443,9 @@ def main():
         if name == "install":
             if not a.tools_only:
                 plan.append((name, label, None))
+            continue
+        if name == "boot-repair" and repair_extra is None:
+            print("(%s not built: no --repair-extra)" % NAMES[name])
             continue
         members = members_of(name, "v%d" % TOOL_VERSIONS[name])
         recorded |= check_tool(name, TOOL_VERSIONS[name], members, lock, a.record)

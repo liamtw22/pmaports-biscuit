@@ -9,7 +9,7 @@ This is a community project. It is not affiliated with or endorsed by Amazon or
 postmarketOS. Report problems on the project's
 [GitHub issues](https://github.com/liamtw22/pmaports-biscuit/issues).
 
-Everything runs from a computer through TWRP with four zips, published on the
+Everything runs from a computer through TWRP with these zips, published on the
 project's [GitHub releases](https://github.com/liamtw22/pmaports-biscuit/releases):
 
 | Zip | What it does |
@@ -18,10 +18,11 @@ project's [GitHub releases](https://github.com/liamtw22/pmaports-biscuit/release
 | `pmos-amazon-biscuit-vX.Y.zip` | Replaces Fire OS with postmarketOS |
 | `amazon-biscuit-restore.zip` | Puts this Echo's own files back into an installed postmarketOS |
 | `amazon-biscuit-stock-restore.zip` | Takes the Echo back to Fire OS 6 |
+| `amazon-biscuit-boot-repair.zip` | Makes an installed Echo start again after an update stopped it, keeping its settings |
 
 - **vX.Y** is the release, for example `v1.0`. The settings page shows it as
   **Device software**, with the build number beside it (`6-r295` for v1.0).
-- The three tools have no number in their names: use the ones from the same
+- The tools have no number in their names: use the ones from the same
   release as the install zip. Each tool still has its own version, which
   changes only when that zip changes, so a release can carry the same tools as
   the one before.
@@ -43,7 +44,7 @@ whole page first. None of this can be undone without the backup from step 2.
   or Google USB driver.
 - A micro-USB **data** cable. The Echo is powered through it while in TWRP.
 - A phone or laptop with Wi-Fi, for setup.
-- The four zips from the release. Below, `vX.Y` stands for the release in the
+- The zips from the release. Below, `vX.Y` stands for the release in the
   install zip's name.
 
 ### Check the downloads
@@ -229,6 +230,70 @@ update moves it into the store of imported files. If it cannot, the update
 still succeeds and the speaker plays flat; import `EQ_50.cfg` from your backup's
 `assets/speaker` folder under **Storage › Files from stock**.
 
+## If the Echo stopped starting after an update: `amazon-biscuit-boot-repair`
+
+On v1.0, a system update ("Update all" on the settings page, or `apk upgrade`)
+could rewrite the Echo's start-up files in a format it cannot start from. Do not
+reinstall: the install zip refuses an Echo that already has postmarketOS, and
+going back to Fire OS first erases your settings. This zip repairs the Echo and
+keeps everything else.
+
+1. Unplug the Echo, hold **Volume Up** and plug it back in: TWRP starts
+   (`adb devices` shows it as `recovery`).
+2. Run:
+
+   ```
+   adb push amazon-biscuit-boot-repair.zip /tmp/
+   adb shell twrp install /tmp/amazon-biscuit-boot-repair.zip
+   adb pull /tmp/biscuit-boot-repair-backup
+   adb pull /tmp/biscuit-boot-repair.txt
+   ```
+
+   The two `adb pull` commands copy what the zip replaced and what it printed.
+   TWRP empties `/tmp` when it restarts.
+3. `adb reboot`. When the Echo is up, open the settings page: **Updates**,
+   **Check**, then **Update**. That installs the latest release (v1.0.1 or
+   later) and the matching boot image in one step; after it, **Update all** is
+   safe again.
+
+The zip checks the Echo first. Its first lines say which mode runs and why. It
+changes nothing unless the boot partition still holds v1.0's start-up program,
+and then it puts back only v1.0's `/boot/initramfs-extra`, the one start-up file
+the update replaced. If it stops with "Nothing was changed", nothing was; "No
+file was changed" means no file was, though checking `/boot` may have updated
+its own records. In both cases post `/tmp/biscuit-boot-repair.txt` on
+[issue #1](https://github.com/liamtw22/pmaports-biscuit/issues/1). If it stops
+with another message, part of the repair may be done: run it again, which
+finishes it. The one exception is mode "previous" (below) stopping while it
+writes boot_a: it says so, and then cannot finish it; keep TWRP running, pull
+`/tmp/biscuit-boot-repair-backup` and post the file on issue #1. If it says `/boot` could not be unmounted, restart TWRP
+(`adb reboot recovery`) before anything else, then run it again. Running it a
+second time changes nothing that is already in place.
+
+From v1.0.1 on, every update installs the matching boot image itself. If an Echo
+stops starting right after such an update, the zip can instead put back the boot
+image it last started from, and the start-up files that go with it (mode
+"previous"):
+
+```
+adb shell touch /tmp/biscuit-repair-previous
+adb push amazon-biscuit-boot-repair.zip /tmp/
+adb shell twrp install /tmp/amazon-biscuit-boot-repair.zip
+```
+
+TWRP cannot mount postmarketOS's root filesystem, where that image is kept, so
+the zip reads it with its own copy of e2fsprogs's `debugfs`, without mounting it
+and without writing to it. It writes nothing unless everything it uses matches
+the checksums the Echo recorded, and those records describe what the boot
+partitions hold now. If the boot partitions still hold the image the saved
+start-up files belong to (an update stopped while it replaced them), it puts
+back only those files. Then pull the same two files and restart as above, but do
+not install updates until the cause is known: report it on issue #1.
+
+The file `/tmp/biscuit-repair-previous` stays until TWRP restarts, so every run
+until then is mode "previous". For the default mode instead:
+`adb shell rm /tmp/biscuit-repair-previous`, then run the zip again.
+
 ## Putting this Echo's files back: `amazon-biscuit-restore`
 
 The install already stores this Echo's firmware, microphone files, speaker curve,
@@ -328,6 +393,7 @@ adb reboot
   | `pmos-amazon-biscuit-vX.Y.zip` | `/tmp/biscuit-install.txt` | `/tmp/biscuit-install.log` |
   | `amazon-biscuit-restore.zip` | `/tmp/biscuit-restore.txt` | `/tmp/biscuit-restore.log` |
   | `amazon-biscuit-stock-restore.zip` | `/tmp/biscuit-stock-restore.txt` | `/tmp/biscuit-stock-restore.log` |
+  | `amazon-biscuit-boot-repair.zip` | `/tmp/biscuit-boot-repair.txt` | `/tmp/biscuit-boot-repair.log` |
 
 - **`adb sideload` works too** (`adb shell twrp sideload`, then `adb sideload <zip>`).
   It reports success even when the zip stops with an error, so check its `.txt`

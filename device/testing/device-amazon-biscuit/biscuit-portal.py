@@ -49,6 +49,9 @@ except ImportError:                    # pragma: no cover - only off the device
 RUNDIR = "/run/biscuit-setup"
 ADDR = "192.168.4.1"
 PORT = 80
+# biscuit-setup.sh IFACE. The portal answers only phones on the setup network:
+# its socket is bound to this interface as well as to ADDR.
+SETUP_IFACE = "p2p0"
 APPS_FILE = "/usr/share/biscuit/apps.json"
 
 # ---------------------------------------------------------------------------
@@ -78,8 +81,10 @@ APPS_FILE = "/usr/share/biscuit/apps.json"
 #   passive-only protection this gets without either cost.
 #
 # WHAT THIS DOES. An ephemeral X25519 keypair per setup window; the public half
-# goes in the page, the browser boxes the two secrets with NaCl, and only the
-# ciphertext is posted. A passive listener sees nothing useful.
+# goes in the page, the browser boxes the whole form with NaCl, and only the
+# ciphertext is posted. A passive listener sees nothing useful. A form that
+# arrives unboxed is refused: the proof of presence inside it (see Presence)
+# covers exactly what is boxed with it.
 #
 # WHAT IT DOES NOT DO, AND THE PAGE SAYS SO. It does not stop an attacker who
 # stands up their own AP with the same name and serves their own page and their
@@ -211,6 +216,28 @@ ERROR_TEXT = {
         "Check the name. If it is a 5 GHz network on one of the upper "
         "channels, try its 2.4 GHz side instead."
     ),
+    # biscuit-setup.sh join(): the Echo was still connected to the network it
+    # had, so switching needs a restart, and the settings page's Restart
+    # checks refused one (an update running or not finished). Nothing saved.
+    "restart": (
+        "This Echo was still connected to its Wi-Fi, and switching to another "
+        "network needs a restart, which it cannot do right now: an update is "
+        "running or needs finishing on the settings page. The new network was "
+        "not saved. Try again once the update is done."
+    ),
+    # The same situation with the WPS box ticked: WPS needs the live join.
+    "wpsheld": (
+        "This Echo was still connected to its Wi-Fi, and the router's WPS "
+        "button cannot switch it from there. Untick WPS and type the network's "
+        "password instead."
+    ),
+    # biscuit-setup.sh join(): no copy of the saved network could be kept
+    # while the new one was tried, so nothing was tried. Nothing changed.
+    "store": (
+        "This Echo could not keep a copy of the Wi-Fi network it has, so it "
+        "did not try the new one, and its Wi-Fi settings are unchanged. Its "
+        "storage may be full or read-only."
+    ),
     # These four had no text at all, so a refused username or password
     # re-served the form with an empty banner and no hint of what was wrong.
     "user": (
@@ -218,7 +245,7 @@ ERROR_TEXT = {
         "with a letter or _. Some names, such as root, user and the names of the "
         "device's own services, are taken."
     ),
-    "pass": "Choose a password of at least 8 characters, all on one line.",
+    "pass": "Choose a password of at least 10 characters, all on one line.",
     "mismatch": (
         "The two passwords did not match. Nothing was saved; type the "
         "password in both boxes again."
@@ -227,20 +254,25 @@ ERROR_TEXT = {
         "Play the sound on the Echo and tick \u201cI heard the sound\u201d, or "
         "choose \u201cI can\u2019t hear it\u201d if you cannot."
     ),
-    "reset": (
-        "The password was not reset: the presses on the Echo's microphone "
-        "button were not confirmed, or it took too long. Start the check again."
+    "presence": (
+        "Nothing was saved: two presses of the microphone button on the Echo "
+        "were not confirmed, or another phone on this setup network started a "
+        "check. Press Start at the bottom of the page and press the button "
+        "twice again."
     ),
+    "seal": (
+        "Nothing was saved: this browser could not encrypt the form, and setup "
+        "only accepts it encrypted. Open the phone's own browser (Chrome, "
+        "Safari or Firefox) and go to any http:// address, for example "
+        "http://example.com, while the phone is on the Echo's setup network."
+    ),
+    "busy": "Too many tries from this phone. Wait ten minutes, then try again.",
     "port": (
         "That port cannot be used for the settings page: the Echo uses it "
         "already, or browsers refuse it. Use 8080, 80, or another number from "
         "1024 up."
     ),
     "ssid": "Choose a network, or type its name under Other network.",
-    "resetseal": (
-        "The password was not reset: this browser could not encrypt the form, "
-        "and a reset is only accepted encrypted. Try another browser."
-    ),
 }
 
 
@@ -432,14 +464,17 @@ def window(extend=False):
 # ---------------------------------------------------------------------------
 # Proof of presence: the microphone button
 #
-# Resetting the password from setup mode must need someone at the Echo, not
-# just someone in range of its open setup network. The page asks for two
-# presses of the microphone button, and this reads them from the key device
-# biscuit-audio watches (it does not grab it, so both see every press). Two
-# presses leave the microphone as it was.
+# Every save from setup mode needs someone at the Echo, not just someone in
+# range of its open setup network. The page asks for two presses of the
+# microphone button, and this reads them from the key device biscuit-audio
+# watches (it does not grab it, so both see every press). Two presses leave
+# the microphone as it was.
 #
 # If two phones start a check at once, neither counts: presses cannot be
 # told apart, and a stranger's page must not be able to borrow the owner's.
+# A Start also contests another phone's proof that has not been used yet, a
+# proof waits HOLD seconds before it can be spent, and each Start plays the
+# confirmation sound, so someone at the Echo hears that a phone asked.
 # ---------------------------------------------------------------------------
 
 KEY_DEVICE = "mtk-pmic-keys"
@@ -452,6 +487,8 @@ class Presence:
     TTL = 120            # seconds to press the button
     PROVEN_TTL = 900     # seconds to finish the form after that
     START_GAP = 3        # between starts from one phone
+    HOLD = 20            # seconds a proof waits before it can be spent
+    REPEAT_S = 60        # a second copy of an accepted save gets "received"
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -490,7 +527,7 @@ class Presence:
         """A check for one phone. proof_hash is SHA-512 of a secret the page
         keeps and sends only inside the encrypted form: the check's id crosses
         the open network in the clear, so the id alone must never authorise a
-        reset."""
+        save."""
         path = self.device()
         if path is None:
             raise LookupError("this Echo's buttons cannot be read")
@@ -504,13 +541,17 @@ class Presence:
             for cid in [c for c, v in self.challenges.items()
                         if now > v["expires"] + self.PROVEN_TTL]:
                 del self.challenges[cid]
-            # A phone starting again replaces its own unfinished check - after
-            # a reload, say - rather than contesting it.
+            # A phone starting again replaces its own checks, finished or not.
             for cid in [c for c, v in self.challenges.items()
-                        if v["addr"] == addr and not v["proven"]]:
+                        if v["addr"] == addr and not v["used"]]:
                 del self.challenges[cid]
+            # Every OTHER phone's check that could still be spent is contested:
+            # one waiting for presses, and one already proven but not used. So
+            # presses count only for the phone that started the last check.
             active = [c for c in self.challenges.values()
-                      if not c["proven"] and now < c["expires"]]
+                      if not c["used"] and (
+                          (not c["proven"] and now < c["expires"])
+                          or (c["proven"] and now - c["proven"] < self.PROVEN_TTL))]
             cid = secrets.token_urlsafe(12)
             # Every contested check - the new one and those it contests - is
             # told to wait until all of them have run out. Otherwise the
@@ -526,7 +567,7 @@ class Presence:
             if self.reader is None:
                 self.reader = threading.Thread(target=self._read, args=(path,), daemon=True)
                 self.reader.start()
-        log("presence check started from %s%s" % (addr, " - CONTESTED" if active else ""))
+        log("presence check started%s" % (" - CONTESTED" if active else ""))
         return self.state(cid)
 
     def press(self):
@@ -544,16 +585,26 @@ class Presence:
             c = self.challenges.get(cid)
             if c is None:
                 return None
+            fresh = bool(c["proven"]) and now - c["proven"] < self.PROVEN_TTL
             return {"id": cid, "presses": min(c["presses"], self.NEED), "need": self.NEED,
-                    "done": bool(c["proven"]) and not c["contested"],
+                    "done": fresh and not c["contested"] and not c["used"],
+                    "expired": bool(c["proven"]) and not fresh,
                     "contested": c["contested"],
                     "retry_in": max(0, int(c.get("clear_at", now) - now)) if c["contested"] else 0,
                     "left": 0 if c["proven"] else max(0, int(c["expires"] - now))}
 
+    def hold_left(self, cid):
+        """Seconds until a proven check may be spent (0 when it may, or never will)."""
+        with self.lock:
+            c = self.challenges.get(cid or "")
+            if not c or not c["proven"]:
+                return 0.0
+            return max(0.0, self.HOLD - (time.monotonic() - c["proven"]))
+
     def consume(self, cid, proof, addr):
-        """True once, for a check that was proven, uncontested and recent,
-        submitted from the phone that started it with the secret whose hash
-        it started with."""
+        """True once, for a check that was proven at least HOLD seconds ago,
+        uncontested and recent, submitted from the phone that started it with
+        the secret whose hash it started with."""
         try:
             digest = hashlib.sha512(bytes.fromhex(proof or "")).hexdigest()
         except ValueError:
@@ -563,20 +614,81 @@ class Presence:
             c = self.challenges.get(cid or "")
             ok = bool(c and c["proven"] and not c["contested"] and not c["used"]
                       and now - c["proven"] < self.PROVEN_TTL and c["addr"] == addr
+                      and now - c["proven"] >= self.HOLD
                       and len(proof or "") == 64
                       and hmac.compare_digest(digest, c["proof_hash"]))
             if ok:
                 c["used"] = True
+                c["used_at"] = now
             return ok
+
+    def repeat(self, cid, proof, addr):
+        """True for another copy of a save that was accepted moments ago."""
+        try:
+            digest = hashlib.sha512(bytes.fromhex(proof or "")).hexdigest()
+        except ValueError:
+            return False
+        now = time.monotonic()
+        with self.lock:
+            c = self.challenges.get(cid or "")
+            return bool(c and c["used"] and c["addr"] == addr
+                        and now - c.get("used_at", 0.0) < self.REPEAT_S
+                        and hmac.compare_digest(digest, c["proof_hash"]))
 
 
 PRESENCE = Presence()
+
+
+class Throttle:
+    """At most `burst` saves per address in `period` seconds."""
+
+    def __init__(self, burst=20, period=600):
+        self.burst, self.period = burst, period
+        self.seen = {}
+        self.lock = threading.Lock()
+
+    def allow(self, addr):
+        now = time.monotonic()
+        with self.lock:
+            hist = [t for t in self.seen.get(addr, []) if now - t < self.period]
+            ok = len(hist) < self.burst
+            if ok:
+                hist.append(now)
+            self.seen[addr] = hist
+            if len(self.seen) > 256:            # bounded on an open network
+                self.seen = {addr: hist}
+            return ok
+
+
+SAVES = Throttle()
 
 # The confirmation sound. Anyone in range of the open network can press the
 # button, so it plays at most this often.
 CHIME_GAP = 3.0
 _chime = {"last": 0.0}
 _chime_lock = threading.Lock()
+
+
+def play_chime():
+    """Play the confirmation sound. None when it played (or was asked to),
+    else the seconds to wait before it may play again.
+
+    Rate-limited, for everyone at once: this listens on an open network, and
+    anyone in range could otherwise play it on a loop.
+    """
+    with _chime_lock:
+        now = time.monotonic()
+        wait = CHIME_GAP - (now - _chime["last"])
+        if wait > 0:
+            return wait
+        _chime["last"] = now
+    try:
+        subprocess.Popen(["/usr/bin/biscuit-earcon", "setup_mode"],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except OSError as err:
+        log("could not play the confirmation sound: %s" % err)
+    return None
 
 
 def owner():
@@ -812,16 +924,16 @@ ACCOUNT_GROUP = """  <div class="group">
       <div class="field">
         <label for="pass">Password</label>
         <input id="pass" name="pass" type="password" autocapitalize="none"
-               autocorrect="off" autocomplete="new-password" minlength="8"
+               autocorrect="off" autocomplete="new-password" minlength="10"
                aria-describedby="passnote">
         <p class="note" id="passnote">This is the device&#39;s login. You will
           need it to sign in to the settings page and to connect over SSH. At
-          least 8 characters.</p>
+          least 10 characters.</p>
       </div>
       <div class="field">
         <label for="pass2">Repeat the password</label>
         <input id="pass2" name="pass2" type="password" autocapitalize="none"
-               autocorrect="off" autocomplete="new-password" minlength="8">
+               autocorrect="off" autocomplete="new-password" minlength="10">
       </div>
       <div class="field inline js-only" hidden>
         <input type="checkbox" id="showpass" class="reveal" data-for="pass pass2">
@@ -833,15 +945,14 @@ ACCOUNT_GROUP = """  <div class="group">
 
 # For a device that already has an account - setup started from its button to
 # change network. The account is kept; forgetting its password is the one
-# thing that could otherwise need a reinstall, so it can be reset here, by
-# someone who proves they are at the Echo. Script only: the proof is a live
-# conversation with the page.
+# thing that could otherwise need a reinstall, so it can be reset here. Like
+# every save, a reset needs the confirmation at the Echo on the last step.
 RESET_GROUP = """  <div class="group">
     <h2>Your account</h2>
     <div class="boxed">
       <div class="field">
-        <p class="plain">This Echo&#39;s account is <strong>{owner}</strong>. It
-          stays as it is; sign in to the settings page with it afterwards.</p>
+        <p class="plain">This Echo already has an account. It stays as it is;
+          sign in to the settings page with it afterwards.</p>
       </div>
       <div class="pkg choice js-only" hidden>
         <input type="checkbox" id="reset" name="reset" value="1" aria-controls="resetbox">
@@ -850,25 +961,16 @@ RESET_GROUP = """  <div class="group">
           the Echo.</p></div>
       </div>
       <div id="resetbox" hidden>
-        <div class="field">
-          <p class="plain">Press the <strong>microphone button</strong> on top of
-            the Echo <strong>twice</strong>. That shows you are with the device
-            itself, not just near its setup network. Two presses leave the
-            microphone as it was.</p>
-          <button type="button" class="second" id="presence-start">Start</button>
-          <p class="note" id="presence-status" role="status" aria-live="polite"></p>
-          <input type="hidden" id="presence" name="presence" value="">
-        </div>
         <div class="field" id="newpass" hidden>
           <label for="pass">New password</label>
           <input id="pass" name="pass" type="password" autocapitalize="none"
-                 autocorrect="off" autocomplete="new-password" minlength="8" disabled>
-          <p class="note">For the settings page and SSH. At least 8 characters.</p>
+                 autocorrect="off" autocomplete="new-password" minlength="10" disabled>
+          <p class="note">For the settings page and SSH. At least 10 characters.</p>
         </div>
         <div class="field" id="newpass2" hidden>
           <label for="pass2">Repeat the new password</label>
           <input id="pass2" name="pass2" type="password" autocapitalize="none"
-                 autocorrect="off" autocomplete="new-password" minlength="8" disabled>
+                 autocorrect="off" autocomplete="new-password" minlength="10" disabled>
         </div>
         <div class="field inline" id="newshow" hidden>
           <input type="checkbox" id="showpass" class="reveal" data-for="pass pass2">
@@ -1086,7 +1188,7 @@ button:hover { filter:brightness(1.08); }
 <ol class="steps" id="steps" aria-label="Steps" hidden>
   <li data-for="1">Account</li>
   <li data-for="2">Wi-Fi</li>
-  <li data-for="3">Apps</li>
+  <li data-for="3">Apps and confirm</li>
 </ol>
 
 <section class="step" data-step="1">
@@ -1241,6 +1343,18 @@ button:hover { filter:brightness(1.08); }
 
 <section class="step" data-step="3">
   {packages}
+  <div class="group" id="presencebox">
+    <h2>Confirm at the Echo</h2>
+    <div class="boxed">
+      <div class="field">
+        <p class="plain">Press <strong>Start</strong>, then press the <strong>microphone button</strong> on top of the Echo
+          <strong>twice</strong>. This shows you are with the Echo itself. Two presses leave the microphone as it was.</p>
+        <button type="button" class="second" id="presence-start">Start</button>
+        <p class="note" id="presence-status" role="status" aria-live="polite"></p>
+        <input type="hidden" id="presence" name="presence" value="">
+      </div>
+    </div>
+  </div>
 </section>
 
   <p id="secnote" class="note">{secnote}</p>
@@ -1252,7 +1366,7 @@ button:hover { filter:brightness(1.08); }
 </form>
 <script src="/n.js"></script>
 <script>
-/* Box the two secret fields before the form is posted.
+/* Box the whole form before it is posted; only the box is sent.
  *
  * WebCrypto is not an option here: crypto.subtle is restricted to secure
  * contexts, and this page is http:// on a bare IP. crypto.getRandomValues IS
@@ -1260,30 +1374,25 @@ button:hover { filter:brightness(1.08); }
  * be done in pure JS - so the nonce and the ephemeral key come from there and
  * the rest from TweetNaCl.
  *
- * The plaintext inputs are emptied and disabled once boxed, so a browser that
- * helpfully re-submits, or a retry after a validation bounce, cannot leak what
- * this just protected. Disabled fields are not submitted at all.
+ * Every named field is disabled once boxed, and the password fields emptied,
+ * so a browser that helpfully re-submits, or a retry after a validation
+ * bounce, cannot leak what this just protected. Disabled fields are not
+ * submitted at all. The Echo accepts the form only boxed, with the proof of
+ * the presses inside: a browser that cannot box it is told what to do instead.
  */
 (function () {
   var form = document.getElementById("setup");
   var pk = "{pubkey}";
   var banner = document.getElementById("secnote");
+  var SEAL_TEXT = {sealtext};
   if (!form) return;
 
-  var ok = pk && window.nacl && window.crypto && window.crypto.getRandomValues;
+  var ok = pk && window.nacl && window.nacl.box && window.crypto && window.crypto.getRandomValues;
   if (!ok) {
-    /* Fail OPEN, but say so. This is the only way into a new device: a form
-       that refuses to submit would leave someone with no way to set it up at
-       all. So the submission still works, and the page stops claiming to be
-       protected rather than quietly lying about it. */
-    if (banner) {
-      banner.className = "note warn";
-      banner.textContent =
-        "This browser could not secure the connection, so your passwords will "
-        + "be sent unprotected over this setup network. They are still only "
-        + "sent to this device.";
-    }
-    return;
+    /* Fail closed, and say what to do. */
+    var go0 = document.getElementById("go");
+    if (banner) { banner.className = "note warn"; banner.textContent = SEAL_TEXT; }
+    if (go0) go0.disabled = true;
   }
 
   function b64(u8) {
@@ -1298,37 +1407,48 @@ button:hover { filter:brightness(1.08); }
   }
 
   form.addEventListener("submit", function (ev) {
-    var psk = document.getElementById("psk");
-    var pass = document.getElementById("pass");
-    var pass2 = document.getElementById("pass2");
-    var enc = document.getElementById("enc");
-    if (!enc || enc.value) return;             /* already boxed */
-
+    var enc = document.getElementById("enc"), go = document.getElementById("go");
+    var status = document.getElementById("presence-status");
+    function refuse(text) {
+      ev.preventDefault();
+      if (banner) { banner.className = "note warn"; banner.textContent = text; banner.scrollIntoView(); }
+    }
+    if (enc && enc.value) { ev.preventDefault(); return; }       /* sent already: a second tap does nothing */
+    if (!ok || !enc) return refuse(SEAL_TEXT);
+    if (!window.__presenceDone)
+      return refuse("Press Start at the bottom of this page, then the microphone button on the Echo twice.");
     try {
-      var payload = JSON.stringify({
-        psk: psk ? psk.value : "",
-        pass: pass && !pass.disabled ? pass.value : "",
-        pass2: pass2 && !pass2.disabled ? pass2.value : "",
-        proof: window.__presenceProof || ""
-      });
-      var msg = nacl.util ? nacl.util.decodeUTF8(payload)
-                          : new TextEncoder().encode(payload);
-      var eph = nacl.box.keyPair();
-      var nonce = new Uint8Array(nacl.box.nonceLength);
+      var data = {}, named = form.querySelectorAll("[name]"), i, f;
+      for (i = 0; i < named.length; i++) {
+        f = named[i];
+        if (f.name === "enc" || f.disabled) continue;
+        if ((f.type === "checkbox" || f.type === "radio") && !f.checked) continue;
+        if (f.name === "pkg") { (data.pkg = data.pkg || []).push(f.value); continue; }
+        data[f.name] = f.value;
+      }
+      data.proof = window.__presenceProof || "";
+      var payload = JSON.stringify(data);
+      var msg = nacl.util ? nacl.util.decodeUTF8(payload) : new TextEncoder().encode(payload);
+      var eph = nacl.box.keyPair(), nonce = new Uint8Array(nacl.box.nonceLength);
       window.crypto.getRandomValues(nonce);
       var ct = nacl.box(msg, nonce, unb64(pk), eph.secretKey);
       enc.value = b64(eph.publicKey) + "." + b64(nonce) + "." + b64(ct);
-
-      /* Only now is it safe to drop the plaintext. */
-      [psk, pass, pass2].forEach(function (f) {
-        if (f) { f.value = ""; f.disabled = true; }
-      });
+      for (i = 0; i < named.length; i++) {
+        if (named[i].name === "enc") continue;
+        if (named[i].type === "password") named[i].value = "";
+        named[i].disabled = true;                                /* only enc is posted */
+      }
+      if (status) status.textContent = "Saving… this can take up to 20 seconds.";
+      if (go) setTimeout(function () { go.disabled = true; }, 0);
     } catch (e) {
-      /* Leave the plaintext fields alone and let the post go through
-         unprotected rather than stranding someone mid-setup. */
-      ev.returnValue = true;
+      if (enc) enc.value = "";
+      refuse(SEAL_TEXT);
     }
   });
+
+  /* A page brought back from the browser's history after it was sent has
+     every field disabled; load it afresh instead. */
+  window.addEventListener("pageshow", function (e) { if (e.persisted) location.reload(); });
 })();
 </script>
 <script>
@@ -1501,7 +1621,7 @@ button:hover { filter:brightness(1.08); }
   /* The typed network name only matters when "Other" is chosen - or when
      the scan found nothing, whose placeholder has no name either. Without a
      name (and without WPS) the step does not go on: the server would bounce
-     the whole form, losing what was typed and any password-reset check. */
+     the whole form, losing what was typed. */
   var ssid = document.getElementById("ssid");
   var other = document.getElementById("otherfield");
   var otherName = document.getElementById("ssid_other");
@@ -1588,34 +1708,41 @@ button:hover { filter:brightness(1.08); }
     });
   }
 
-  /* Resetting the password: two presses of the microphone button. */
-  var reset = document.getElementById("reset"), box = document.getElementById("resetbox");
-  if (reset && box) {
-    var startBtn = document.getElementById("presence-start");
-    var status = document.getElementById("presence-status");
-    var token = document.getElementById("presence");
-    var fields = ["newpass", "newpass2", "newshow"].map(function (id) { return document.getElementById(id); });
-    var timer = null, proven = false;
-    var need = function () {
-      reset.setCustomValidity(reset.checked && !proven ?
-        "Press the microphone button on the Echo twice first, or untick this." : "");
+  /* Confirmation at the Echo, for every save: two presses of the microphone
+     button. The check's id and secret are kept for this tab, so a form the
+     Echo bounces for a mistyped field picks the same check up again. */
+  var startBtn = document.getElementById("presence-start");
+  var status = document.getElementById("presence-status");
+  var token = document.getElementById("presence");
+  window.__presenceDone = false;
+  if (startBtn && status && token) {
+    var KEYNAME = "biscuit-presence", timer = null;
+    var store = function (v) {
+      try { if (v) sessionStorage.setItem(KEYNAME, JSON.stringify(v));
+            else sessionStorage.removeItem(KEYNAME); } catch (e) {}
     };
-    var reveal = function (on) {
-      fields.forEach(function (f) { if (f) f.hidden = !on; });
-      [pass, pass2].forEach(function (f) { if (f) { f.disabled = !on; f.required = on; } });
+    var reset_check = function (msg) {
+      clearInterval(timer); startBtn.disabled = false; token.value = "";
+      window.__presenceProof = ""; window.__presenceDone = false; store(null); status.textContent = msg;
     };
-    reset.addEventListener("change", function () {
-      box.hidden = !reset.checked;
-      if (!reset.checked) {
-        /* A check left running would stop being polled; start clean. */
-        reveal(false); clearInterval(timer);
-        if (!proven) {
-          startBtn.disabled = false; token.value = ""; status.textContent = "";
-          window.__presenceProof = "";
-        }
-      } else if (proven) reveal(true);
-      need();
-    });
+    var poll = function (id) {
+      clearInterval(timer);
+      timer = setInterval(function () {
+        fetch("/presence?id=" + encodeURIComponent(id)).then(function (r) {
+          if (r.status === 404) { reset_check("Press Start to confirm at the Echo."); return null; }
+          return r.json();
+        }).then(function (st) {
+          if (!st) return;
+          if (st.contested) reset_check("Another phone on this setup network started the same check, so neither "
+            + "counts. If that was not you, stop here." + (st.retry_in ? " Otherwise press Start again in "
+            + st.retry_in + " seconds." : " Otherwise press Start again."));
+          else if (st.done) { clearInterval(timer); window.__presenceDone = true; startBtn.disabled = true;
+                              status.textContent = "Confirmed. Press Connect."; }
+          else if (st.expired || !st.left) reset_check("Time ran out. Press Start to try again.");
+          else status.textContent = "Pressed " + st.presses + " of " + st.need + " times · " + st.left + " s left.";
+        }).catch(function () {});
+      }, 700);
+    };
     var hex = function (u8) {
       var out = "";
       for (var i = 0; i < u8.length; i++) out += ("0" + u8[i].toString(16)).slice(-2);
@@ -1633,6 +1760,7 @@ button:hover { filter:brightness(1.08); }
       var secret = new Uint8Array(32);
       window.crypto.getRandomValues(secret);
       window.__presenceProof = hex(secret);
+      window.__presenceDone = false;
       startBtn.disabled = true;
       status.textContent = "Starting…";
       fetch("/presence/start", { method: "POST",
@@ -1643,32 +1771,38 @@ button:hover { filter:brightness(1.08); }
         var ok = res[0], d = res[1];
         if (!ok) throw new Error(d.error || "The check could not start.");
         token.value = d.id;
+        store({id: d.id, proof: window.__presenceProof}); poll(d.id);
         status.textContent = "Now press the microphone button twice.";
-        timer = setInterval(function () {
-          fetch("/presence?id=" + encodeURIComponent(d.id)).then(function (r) { return r.json(); }).then(function (st) {
-            if (st.contested) {
-              clearInterval(timer); startBtn.disabled = false; token.value = "";
-              status.textContent = "Another phone on this setup network started the same check, so " +
-                "neither counts. If that was not you, stop here." +
-                (st.retry_in ? " Otherwise press Start again in " + st.retry_in + " seconds." : " Otherwise press Start again.");
-            } else if (st.done) {
-              clearInterval(timer); proven = true; need(); reveal(true);
-              status.textContent = "Confirmed. Choose the new password.";
-              if (pass) pass.focus();
-            } else if (!st.left) {
-              clearInterval(timer); startBtn.disabled = false; token.value = "";
-              status.textContent = "Time ran out. Press Start to try again.";
-            } else {
-              status.textContent = "Pressed " + st.presses + " of " + st.need + " times · " + st.left + " s left.";
-            }
-          }).catch(function () {});
-        }, 700);
       }).catch(function (e) {
         startBtn.disabled = false;
         status.textContent = e.message;
       });
     });
-    need();
+    /* After a bounce the server serves a fresh page: pick the check up again -
+       unless the bounce was the check itself, which then starts clean. */
+    (function () {
+      var saved = null;
+      if (document.querySelector('.err[data-kind="presence"]')) { store(null); return; }
+      try { saved = JSON.parse(sessionStorage.getItem(KEYNAME) || "null"); } catch (e) {}
+      if (saved && saved.id && /^[0-9a-f]{64}$/.test(saved.proof || "")) {
+        token.value = saved.id; window.__presenceProof = saved.proof; startBtn.disabled = true;
+        status.textContent = "Checking the earlier confirmation…"; poll(saved.id);
+      }
+    })();
+  }
+
+  /* Resetting the password: the new password fields, shown when ticked. */
+  var reset = document.getElementById("reset"), box = document.getElementById("resetbox");
+  if (reset && box) {
+    var fields = ["newpass", "newpass2", "newshow"].map(function (id) { return document.getElementById(id); });
+    var reveal = function (on) {
+      fields.forEach(function (f) { if (f) f.hidden = !on; });
+      [pass, pass2].forEach(function (f) { if (f) { f.disabled = !on; f.required = on; } });
+    };
+    reset.addEventListener("change", function () {
+      box.hidden = !reset.checked;
+      reveal(reset.checked);
+    });
   }
 })();
 </script>
@@ -1914,13 +2048,49 @@ h2 { font-size:.78rem; font-weight:700; text-transform:uppercase; letter-spacing
       <div class="swatch red"></div>
       <div><div class="t">Red</div>
         <div class="d">It did not work. <strong>{ssid_setup}</strong> comes back in
-          about a minute; reconnect to it and this page will say why.</div></div>
+          about a minute; reconnect to it and this page will say why.</div>
+        <div class="d">If this Echo was still connected to a Wi-Fi network, it
+          restarts by itself to try this one, and the green sweep follows the
+          restart. Red then means it did not connect: the Echo restarts once more
+          and goes back to the network it had.</div></div>
     </div>
   </div>
 
   {extras}
   <p class="foot">{signin}</p>
 </div>
+<script>
+try { sessionStorage.removeItem("biscuit-presence"); } catch (e) {}
+</script>
+"""
+
+# The answer to a second copy of a save that was accepted moments ago - a
+# double tap, or a browser that re-sent the form. The first copy is the one
+# being acted on, so this says that rather than "nothing was saved".
+RECEIVED = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Received</title>
+<style>
+:root { --bg:#fafafa; --fg:#2e3436; --dim:rgba(0,0,0,.55); color-scheme:light dark; }
+@media (prefers-color-scheme:dark) { :root { --bg:#242424; --fg:#fff; --dim:rgba(255,255,255,.55); } }
+body {
+  margin:0; padding:2rem 1rem 3rem; background:var(--bg); color:var(--fg);
+  font:15px/1.5 -apple-system,system-ui,"Cantarell","Segoe UI",Roboto,sans-serif;
+}
+.wrap { max-width:30rem; margin-inline:auto; text-align:center; }
+h1 { font-size:1.25rem; margin:.6rem 0 .3rem; }
+p { color:var(--dim); margin:0; font-size:.9rem; }
+</style>
+<div class="wrap">
+  <h1>Received</h1>
+  <p>This Echo is connecting to your network now. The setup network will close
+    in a few seconds.</p>
+</div>
+<script>
+try { sessionStorage.removeItem("biscuit-presence"); } catch (e) {}
+</script>
 """
 
 # Shown on the done page only when extras were ticked. They install after the
@@ -1987,7 +2157,10 @@ class Portal(BaseHTTPRequestHandler):
         err = read_file("last_error")
         banner = ""
         if err in ERROR_TEXT:
-            banner = '<div class="err" role="alert">{}</div>'.format(html.escape(ERROR_TEXT[err]))
+            # data-kind tells the page's script which refusal this is: after
+            # "presence" it does not pick the refused check up again.
+            banner = '<div class="err" role="alert" data-kind="{}">{}</div>'.format(
+                html.escape(err), html.escape(ERROR_TEXT[err]))
 
         pkgs = optional_packages()
         pkg_html = ""
@@ -2042,21 +2215,19 @@ class Portal(BaseHTTPRequestHandler):
                        "browser before they are sent, so nobody in range can "
                        "read them off the air.")
         else:
-            secnote = ("This device cannot secure the connection, so your "
-                       "passwords will be sent unprotected over this setup "
-                       "network. They are still only sent to this device.")
+            secnote = ERROR_TEXT["seal"]
 
         # Rendered rather than always present: a device that already has an
         # account is not asked for another - the server refuses one anyway -
         # and a wizard whose first step is a form nobody should fill in is
         # worse than one that starts at the device name.
         #
-        # A device that has one is offered a password reset instead, which
-        # needs the person at the Echo - see Presence.
+        # A device that has one is offered a password reset instead. Every
+        # save needs the person at the Echo - see Presence.
         if needs_account():
             account = ACCOUNT_GROUP
         else:
-            account = RESET_GROUP.replace("{owner}", html.escape(owner() or "yours"))
+            account = RESET_GROUP
 
         name = default_name(ssid)
         port = current_port()
@@ -2068,6 +2239,7 @@ class Portal(BaseHTTPRequestHandler):
             reserved=reserved,
             ssid=html.escape(ssid), options=opts, error=banner, packages=pkg_html,
             pubkey=KEY.public_b64(), secnote=html.escape(secnote),
+            sealtext=json.dumps(ERROR_TEXT["seal"]),
             regions=region_options(),
             timezones=timezone_options(),
             resetnote=reset_note(),
@@ -2106,22 +2278,10 @@ class Portal(BaseHTTPRequestHandler):
             # Deliberately a GET with no body: it is triggered by a button on a
             # page that has not submitted anything yet, and it reveals nothing
             # - the only information it carries is audible in the room.
-            #
-            # Rate-limited, for everyone at once: this listens on an open
-            # network, and anyone in range could otherwise play it on a loop.
-            with _chime_lock:
-                now = time.monotonic()
-                wait = CHIME_GAP - (now - _chime["last"])
-                if wait > 0:
-                    self._json({"wait": round(wait, 1)}, status=429)
-                    return
-                _chime["last"] = now
-            try:
-                subprocess.Popen(["/usr/bin/biscuit-earcon", "setup_mode"],
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            except OSError as err:
-                log("could not play the confirmation sound: %s" % err)
+            wait = play_chime()
+            if wait is not None:
+                self._json({"wait": round(wait, 1)}, status=429)
+                return
             self._send("ok", ctype="text/plain; charset=utf-8")
             return
 
@@ -2165,33 +2325,61 @@ class Portal(BaseHTTPRequestHandler):
             body = self.rfile.read(n).decode("ascii", "replace") if 0 < n <= 1024 else ""
             proof_hash = (urllib.parse.parse_qs(body).get("hash") or [""])[0]
             try:
-                self._json(PRESENCE.start(addr, proof_hash))
+                st = PRESENCE.start(addr, proof_hash)
             except ValueError:
                 self._json({"error": "This browser did not send the check's secret. Reload and try again."}, status=400)
             except LookupError as err:
-                self._json({"error": "This Echo's buttons cannot be read, so the "
-                                     "password cannot be reset here (%s)." % err}, status=503)
+                self._json({"error": "This Echo's buttons cannot be read, so setup "
+                                     "cannot be finished here (%s)." % err}, status=503)
             except PermissionError:
                 self._json({"error": "Wait a few seconds, then press Start again."}, status=429)
+            else:
+                # Someone at the Echo hears that a phone asked for a check.
+                # Shares the sound's own limit, so it is not a loop either.
+                play_chime()
+                self._json(st)
             return
         if path != "/save":
             self._redirect("http://{}/".format(ADDR))
             return
 
+        addr = self.client_address[0] if self.client_address else "?"
         length = int(self.headers.get("Content-Length") or 0)
         # Bound the read: this listens on an open network, so anyone in range
         # can post to it.
-        if length > 64 * 1024:
+        if not 0 <= length <= 64 * 1024:
             self._send("Too large", status=413, ctype="text/plain; charset=utf-8")
             return
         raw = self.rfile.read(length).decode("utf-8", "replace")
+        # Counted once the body is read, so the answer reaches the phone on a
+        # connection with nothing unread left on it.
+        if not SAVES.allow(addr):
+            self._error("busy")
+            return
         form = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        blob = (form.get("enc") or [""])[0].strip()
+        # Sealed or nothing. The proof inside covers exactly what is acted on, so
+        # nothing is read from the plain form any more.
+        #
+        # A blob that FAILS to decrypt is refused too: it is either a bug or
+        # someone poking at the endpoint - see SetupKey.
+        if not blob or not KEY.available:
+            log("refused a submission that was not encrypted")
+            self._error("seal")
+            return
+        try:
+            sealed = KEY.open(blob)                  # raises unless a JSON object
+        except ValueError as err:
+            log("rejected an encrypted submission: %s" % err)
+            self._error("crypto")
+            return
 
-        def field(key, default=""):
-            return (form.get(key) or [default])[0].strip()
+        def s_field(key):
+            v = sealed.get(key, "")
+            return v.strip() if isinstance(v, str) else ""
 
-        def secret_field(key, default=""):
-            """Like field(), but never strips spaces.
+        def s_secret(key):
+            """Like s_field(), but never strips spaces.
 
             A WPA2 passphrase is 8-63 printable ASCII characters and space is
             printable, so a passphrase may legitimately begin or end with one.
@@ -2200,103 +2388,69 @@ class Portal(BaseHTTPRequestHandler):
             identically, every attempt, with the passphrase on screen looking
             correct. Only transport line-endings are removed.
             """
-            return (form.get(key) or [default])[0].strip("\r\n")
+            v = sealed.get(key, "")
+            return v.strip("\r\n") if isinstance(v, str) else ""
 
-        pick = field("ssid_pick")
-        other = field("ssid_other")
+        def has_ctrl(v):
+            return any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+
+        pick, other = s_field("ssid_pick"), s_field("ssid_other")
         ssid = other if (pick == "__other__" or not pick) else pick
-        name = field("name")
-        user = field("user")
+        name, user = s_field("name"), s_field("user")
+        psk, password = s_secret("psk"), s_secret("pass")
+        password2 = s_secret("pass2") if "pass2" in sealed else None
+        heard = s_field("heard")
+        # WPS replaces only the network half of this form: the account and the
+        # device name are still wanted, so it is a choice inside the form
+        # rather than a separate flow.
+        wps = s_field("wps") == "1"
+        tz, region = s_field("tz"), s_field("region").upper()
+        reset = s_field("reset") == "1" and not needs_account()
+        chosen = [c for c in sealed["pkg"] if isinstance(c, str)] \
+            if isinstance(sealed.get("pkg"), list) else []
+        port_text = s_field("port")
+        presence_id, proof = s_field("presence"), s_field("proof")
 
-        # The two secrets arrive boxed when the browser managed it, and in the
-        # clear when it did not - see SetupKey. Both are accepted, because this
-        # form is the only way into a new device and refusing a submission that
-        # cannot be encrypted would strand someone with no way to set it up.
-        #
-        # A blob that FAILS to decrypt is a different matter and is refused: it
-        # is either a bug or someone poking at the endpoint, and silently
-        # falling back to the plaintext fields would turn a broken box into a
-        # downgrade anyone could trigger.
-        blob = field("enc")
-        protected = False
-        sealed = {}
-        if blob:
-            try:
-                sealed = KEY.open(blob)
-            except ValueError as err:
-                log("rejected an encrypted submission: %s" % err)
-                self._error("crypto")
-                return
-            # Line-endings only - see secret_field() for why a passphrase must
-            # not be stripped of spaces.
-            psk = str(sealed.get("psk", "")).strip("\r\n")
-            password = str(sealed.get("pass", "")).strip("\r\n")
-            password2 = (str(sealed["pass2"]).strip("\r\n")
-                         if sealed.get("pass2") is not None else None)
-            protected = True
-        else:
-            psk = secret_field("psk")
-            password = secret_field("pass")
-            password2 = secret_field("pass2") if "pass2" in form else None
         # The sound check must be answered: heard it, or chose to go on
         # without it (someone who cannot hear it must not be stranded). A
         # lookalike page could skip the question, so this is not a defence on
         # its own - it makes sure the question is asked, and the setup log
         # can say how it was answered.
-        heard = form.get("heard") or []
-        if "1" in heard:
-            log("device-presence check confirmed by the user")
-        elif "skip" in heard:
-            log("device-presence check SKIPPED: the user could not hear the sound")
+        if heard == "1":
+            log("device-presence sound confirmed by the user")
+        elif heard == "skip":
+            log("device-presence sound SKIPPED: the user could not hear it")
         else:
             self._error("heard")
             return
-
-        log("credentials submitted %s" %
-            ("encrypted by the browser" if protected
-             else "WITHOUT browser encryption"))
-
-        # WPS replaces only the network half of this form: the account and the
-        # device name are still wanted, so it is a choice inside the form
-        # rather than a separate flow.
-        wps = field("wps") == "1"
-
+        log("settings submitted, encrypted by the browser")
         # Region. Validated to two letters here rather than trusted: it is fed
         # to `iw reg set` and written into wpa_supplicant.conf, and this
         # endpoint is reachable by anyone in radio range of an open AP.
-        tz = field("tz")
         if tz not in zones():
             tz = ""
-        region = field("region").upper()
         if not re.fullmatch(r"[A-Z]{2}", region or ""):
             region = ""
-
         if not ssid and not wps:
             self._error("ssid")
             return
-
+        # One line each in wpa_supplicant.conf, a root daemon's configuration:
+        # no control characters, and an SSID is at most 32 bytes.
+        if ssid and (has_ctrl(ssid) or len(ssid.encode("utf-8")) > 32):
+            self._error("ssid")
+            return
         # A PSK is 8..63 characters; anything else will be rejected by
         # wpa_passphrase later, and finding that out here saves the user a
         # teardown, a failed join and a reconnect to read the error.
-        if psk and not (8 <= len(psk) <= 63):
-            with open(os.path.join(RUNDIR, "last_error"), "w") as fh:
-                fh.write("auth")
-            self._send(self._form(), status=400)
-            os.remove(os.path.join(RUNDIR, "last_error"))
+        if psk and (not (8 <= len(psk) <= 63) or has_ctrl(psk)):
+            self._error("auth")
             return
 
         # The account is only collected when the device has none, so a device
         # that has already been set up is not asked again and cannot be talked
         # into creating a second one by a crafted POST.
-        # A reset is only for the account that exists, and only once the
-        # microphone button was pressed on the device (Presence) - and only
-        # encrypted, which needs the page's script. Said first, before any
-        # password check could point somewhere else.
-        reset = field("reset") == "1" and not needs_account()
-        if reset and not protected:
-            log("password reset refused: the form was not encrypted")
-            self._error("resetseal")
-            return
+        # A reset is only for the account that exists, and, like every save,
+        # only once the microphone button was pressed on the device (Presence).
         if needs_account() or reset:
             if needs_account():
                 # Deliberately the conservative POSIX set. This becomes a real
@@ -2311,7 +2465,7 @@ class Portal(BaseHTTPRequestHandler):
                     return
             # chpasswd reads "user:password" lines, so a line break would end
             # the password early.
-            if len(password) < 8 or "\n" in password or "\r" in password:
+            if len(password) < 10 or "\n" in password or "\r" in password:
                 self._error("pass")
                 return
             if password2 is not None and password2 != password:
@@ -2319,23 +2473,29 @@ class Portal(BaseHTTPRequestHandler):
                 return
 
         port = None
-        if field("port"):
+        if port_text:
             try:
-                port = check_port(field("port"))
+                port = check_port(port_text)
             except ValueError:
                 self._error("port")
                 return
 
-        # Last, so that no other refusal uses the check up on the server. A
-        # bounced form still starts a new page without the page's secret, so
-        # the page itself stops what it can before sending (psk length, the
-        # reserved ports).
-        if reset:
-            addr = self.client_address[0] if self.client_address else "?"
-            if not PRESENCE.consume(field("presence"), str(sealed.get("proof", "")), addr):
-                log("password reset refused: the button presses were not confirmed")
-                self._error("reset")
+        # The presses on the Echo, for every save. Last, so that no other
+        # refusal uses the check up: a form bounced above keeps its check, and
+        # the page picks it up again. A proof younger than Presence.HOLD waits
+        # here, in this request's own thread, while the page says "Saving".
+        wait = PRESENCE.hold_left(presence_id)
+        if 0 < wait <= Presence.HOLD:
+            time.sleep(wait + 0.05)
+        if not PRESENCE.consume(presence_id, proof, addr):
+            if PRESENCE.repeat(presence_id, proof, addr):
+                # A double tap, or the browser re-sent the form: the first copy
+                # is being acted on. Say so instead of "nothing was saved".
+                self._send(RECEIVED)
                 return
+            log("submission refused: the button presses were not confirmed")
+            self._error("presence")
+            return
 
         # Hostnames: letters, digits and hyphens, not starting or ending with
         # one. This goes into /etc/hostname and an avahi config, so it is not a
@@ -2344,7 +2504,6 @@ class Portal(BaseHTTPRequestHandler):
         if not name:
             name = read_file("ssid", "biscuit")
 
-        chosen = form.get("pkg") or []
         by_id = {p["id"]: p["pkgs"] for p in optional_packages()}
         pkgs = [by_id[c] for c in chosen if c in by_id]
 
@@ -2452,6 +2611,14 @@ class Server(socketserver.ThreadingTCPServer):
     # and a single-threaded server makes the sheet look hung.
     daemon_threads = True
     allow_reuse_address = True
+
+    def server_bind(self):
+        # Root only; the portal runs as root. A missing interface raises, the
+        # portal exits, and biscuit-setup.sh reports "the setup page did not
+        # start" as it does for a taken port.
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                               SETUP_IFACE.encode() + b"\0")
+        super().server_bind()
 
 
 if __name__ == "__main__":

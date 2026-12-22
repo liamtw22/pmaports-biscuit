@@ -1,0 +1,62 @@
+diff -ruN a/mt6625l/mtk_compat.h b/mt6625l/mtk_compat.h
+--- a/mt6625l/mtk_compat.h
++++ b/mt6625l/mtk_compat.h
+@@ -170,6 +170,19 @@
+ {
+ 	cfg80211_disconnected(dev, reason, ie, ie_len, false, gfp);
+ }
++
++/*
++ * Mainline cfg80211 leaves a disconnect that user space asked for to the
++ * driver to report; the stock 3.18 kernel generated it in
++ * cfg80211_disconnect() itself (vendor change in net/wireless/sme.c). This
++ * is the six-argument form, so it must stay above the macro below. (K-3b)
++ */
++static inline void mtk_compat_disconnected_local(struct net_device *dev,
++						 u16 reason)
++{
++	cfg80211_disconnected(dev, reason, NULL, 0, true, GFP_KERNEL);
++}
++
+ #define cfg80211_disconnected(dev, reason, ie, ie_len, gfp) \
+ 	mtk_compat_disconnected(dev, reason, ie, ie_len, gfp)
+ 
+diff -ruN a/mt6625l/os/linux/gl_cfg80211.c b/mt6625l/os/linux/gl_cfg80211.c
+--- a/mt6625l/os/linux/gl_cfg80211.c
++++ b/mt6625l/os/linux/gl_cfg80211.c
+@@ -1134,6 +1134,18 @@
+  *         others:  failure
+  */
+ /*----------------------------------------------------------------------------*/
++#include <linux/moduleparam.h>
++
++/*
++ * Read-only marker for user space: this build reports a disconnect that user
++ * space asked for (K-3b), so a change of network works without a restart.
++ * /sys/module/wlan_mt6625l/parameters/reports_local_disconnect reads Y.
++ */
++static bool reports_local_disconnect = true;
++module_param(reports_local_disconnect, bool, 0444);
++MODULE_PARM_DESC(reports_local_disconnect,
++		 "Y: the driver reports a disconnect that user space asked for (read-only)");
++
+ int mtk_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev, u16 reason_code)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+@@ -1145,6 +1157,16 @@
+ 
+ 	rStatus = kalIoctl(prGlueInfo, wlanoidSetDisassociate, NULL, 0, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+ 
++	/*
++	 * cfg80211 keeps the old network until the driver says it is gone
++	 * (net/wireless/sme.c, cfg80211_disconnect()): without this a change of
++	 * network fails with -EALREADY until a restart. Reported also when the
++	 * ioctl failed: the link is gone then too. Guarded as stock did
++	 * (current_bss there; `connected` in this cfg80211). (K-3b)
++	 */
++	if (ndev->ieee80211_ptr && ndev->ieee80211_ptr->connected)
++		mtk_compat_disconnected_local(ndev, reason_code);
++
+ 	if (rStatus != WLAN_STATUS_SUCCESS) {
+ 		DBGLOG(REQ, WARN, "disassociate error:%x\n", rStatus);
+ 		return -EFAULT;

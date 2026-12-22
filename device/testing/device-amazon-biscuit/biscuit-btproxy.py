@@ -71,6 +71,40 @@ from aioesphomeapi_min.api_pb2 import (  # noqa: E402
 
 _LOGGER = logging.getLogger("biscuit-btproxy")
 
+# Limits on what a client of this port may do (Home Assistant uses one
+# connection and sends small messages).
+MAX_FRAME = 64 * 1024     # largest message accepted; a larger one closes the link
+MAX_CLIENTS = 4           # simultaneous connections; see ProxyServer.serve when full
+FIRST_FRAME_S = 30.0      # a new connection must send a whole frame within this
+_WARN = {"start": 0.0, "count": 0}
+_WARN_LOCK = threading.Lock()
+
+
+def _keepalive(sock):
+    """Notice a vanished peer within about a minute (30 s + 3 x 10 s)."""
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except (OSError, AttributeError):
+        pass
+
+
+def warn_limited(fmt, *args):
+    """At most ten such warnings a minute: a scanner must not fill the log."""
+    with _WARN_LOCK:
+        now = time.monotonic()
+        if now - _WARN["start"] > 60.0:
+            _WARN["start"], _WARN["count"] = now, 0
+        _WARN["count"] += 1
+        count = _WARN["count"]
+    if count <= 10:
+        _LOGGER.warning(fmt, *args)
+    elif count == 11:
+        _LOGGER.warning("More refusals this minute; not logged")
+
+
 CONFIG = "/opt/persist/btproxy.env"
 STATE_DIR = "/run/biscuit-btproxy"
 STATE = os.path.join(STATE_DIR, "state")
@@ -508,6 +542,16 @@ class ProxyConnection(threading.Thread):
         self.server = server
         self.subscribed = False
         self.buf = bytearray()
+        self.framed = False             # a whole frame has arrived
+        self.closed = threading.Event()
+        self.pump = None
+
+    def close(self):
+        """End this connection from another thread: its recv returns at once."""
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def send(self, msg_type, msg):
         self.sock.sendall(encode_frame(msg_type, msg.SerializeToString()))
@@ -528,24 +572,33 @@ class ProxyConnection(threading.Thread):
 
     def run(self):
         _LOGGER.info("client connected: %s", self.addr)
+        started = time.monotonic()
         try:
             self.sock.settimeout(1.0)
-            threading.Thread(target=self.pump_advertisements, daemon=True).start()
+            self.pump = threading.Thread(target=self.pump_advertisements, daemon=True)
+            self.pump.start()
             while True:
                 try:
                     data = self.sock.recv(4096)
                 except socket.timeout:
+                    if not self.framed and time.monotonic() - started > FIRST_FRAME_S:
+                        warn_limited("no message from %s within %d s; closing",
+                                     self.addr, FIRST_FRAME_S)
+                        break
                     continue
                 if not data:
                     break
                 self.buf += data
                 if not self.drain():
                     break
+                if len(self.buf) > MAX_FRAME + 32:
+                    break
         except OSError as err:
             _LOGGER.debug("client %s: %s", self.addr, err)
         finally:
             _LOGGER.info("client disconnected: %s", self.addr)
             self.subscribed = False
+            self.closed.set()
             try:
                 self.sock.close()
             except OSError:
@@ -560,18 +613,26 @@ class ProxyConnection(threading.Thread):
             if len(self.buf) < 3:
                 return True
             if self.buf[0] != 0:
-                _LOGGER.warning("frame desync from %s; closing", self.addr)
+                warn_limited("frame desync from %s; closing", self.addr)
                 return False
-            length, pos = _read_varint(self.buf, 1)
-            if length is None:
-                return True
-            msg_type, pos = _read_varint(self.buf, pos)
+            try:
+                length, pos = _read_varint(self.buf, 1)
+                if length is None:
+                    return True
+                if length > MAX_FRAME:
+                    warn_limited("frame of %d bytes from %s; closing", length, self.addr)
+                    return False
+                msg_type, pos = _read_varint(self.buf, pos)
+            except ValueError:                  # a varint longer than 64 bits
+                warn_limited("bad frame header from %s; closing", self.addr)
+                return False
             if msg_type is None:
                 return True
             if len(self.buf) < pos + length:
                 return True
             payload = bytes(self.buf[pos:pos + length])
             del self.buf[:pos + length]
+            self.framed = True
             if not self.handle(msg_type, payload):
                 return False
 
@@ -617,7 +678,7 @@ class ProxyConnection(threading.Thread):
         of reports a second; one frame per advertisement would spend more time
         in syscalls than on the radio.
         """
-        while True:
+        while not self.closed.is_set():
             if not self.subscribed:
                 time.sleep(0.2)
                 continue
@@ -751,6 +812,18 @@ class ProxyServer:
     def serve(self, scanner):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        iface = str(self.cfg.get("interface", "wlan0")).strip() or "wlan0"
+        if str(self.cfg.get("bind", "auto")).strip() in ("", "auto"):
+            # Only packets that arrive on the configured interface reach the
+            # proxy, also when the address below is the 0.0.0.0 fallback.
+            while True:
+                try:
+                    srv.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                                   iface.encode() + b"\0")
+                    break
+                except OSError as err:          # ENODEV: the interface is not there yet
+                    _LOGGER.warning("waiting for %s before listening (%s)", iface, err)
+                    time.sleep(10)
         host = resolve_bind(self.cfg)
         srv.bind((host, self.cfg["port"]))
         srv.listen(4)
@@ -767,10 +840,27 @@ class ProxyServer:
                 _LOGGER.error("accept failed: %s", err)
                 return
             if sock is not None:
-                conn = ProxyConnection(sock, addr[0], self.cfg, self.monitor, self)
+                conn = idle = None
                 with self.lock:
-                    self.clients.append(conn)
-                conn.start()
+                    if len(self.clients) >= MAX_CLIENTS:
+                        # Full: the oldest connection that has not subscribed
+                        # to advertisements makes room. Home Assistant
+                        # subscribes as soon as it connects.
+                        idle = next((c for c in self.clients if not c.subscribed), None)
+                        if idle is not None:
+                            self.clients.remove(idle)
+                    if len(self.clients) < MAX_CLIENTS:
+                        conn = ProxyConnection(sock, addr[0], self.cfg, self.monitor, self)
+                        self.clients.append(conn)
+                if idle is not None:
+                    warn_limited("too many clients; closing the unsubscribed one from %s", idle.addr)
+                    idle.close()
+                if conn is None:
+                    sock.close()
+                    warn_limited("too many clients; refused %s", addr[0])
+                else:
+                    _keepalive(sock)
+                    conn.start()
             now = time.monotonic()
             if now - last_state > 5.0:
                 last_state = now

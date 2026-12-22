@@ -135,4 +135,4 @@ in the kernel tree. Upstream's version covers only the keys and USB; 31 of the
 port's patches extend it to 918 lines: codec, amplifier, the microphone FPGA and
 its four ADCs, the light sensor, the LED ring, CONSYS Wi-Fi and Bluetooth,
 BTCVSD, thermal and ramoops. The patched file is readable in branch
-`biscuit-r243` of `liamtw22/linux-mtk`.
+`biscuit-r247` of `liamtw22/linux-mtk`.

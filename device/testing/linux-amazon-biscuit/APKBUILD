@@ -16,7 +16,7 @@ pkgname=linux-amazon-biscuit
 # r229 had not been built yet, and the project's docs number kernels by pkgrel,
 # so restarting the count would break every reference for no gain.
 pkgver=7.0.0_rc6
-pkgrel=243
+pkgrel=247
 install="$pkgname.pre-install $pkgname.pre-upgrade"
 pkgdesc="Amazon Echo Dot (2nd gen) mainline kernel fork"
 arch="aarch64"
@@ -160,6 +160,7 @@ source="
 	$pkgname.pre-install
 	$pkgname.pre-upgrade
 	mt6625l-wlan-20260823.tar.gz
+	mt6625l-report-local-disconnect.diff
 "
 builddir="$srcdir/$_repository-$_commit"
 _outdir="out"
@@ -185,6 +186,21 @@ prepare() {
 	# into its parent directory is ours.
 	mkdir -p "$builddir/drivers/net/wireless/mediatek/mt6625l"
 	cp -r "$srcdir"/mt6625l/* "$builddir/drivers/net/wireless/mediatek/mt6625l/"
+
+	# The driver reports a disconnect that user space asked for, so a change
+	# of network no longer fails until a restart (r247). The tarball stays as
+	# it was; the change is applied here, after the copy, because
+	# default_prepare runs before the driver is in the tree. That is also why
+	# it is a .diff: default_prepare applies only *.patch, *.patch.gz and
+	# *.patch.xz. No fuzz, and the build fails if it does not apply.
+	(
+		cd "$builddir/drivers/net/wireless/mediatek" &&
+		patch -p1 -F0 -N --no-backup-if-mismatch \
+			-i "$srcdir/mt6625l-report-local-disconnect.diff"
+	) || return 1
+	grep -Fq 'module_param(reports_local_disconnect, bool, 0444);' \
+		"$builddir/drivers/net/wireless/mediatek/mt6625l/os/linux/gl_cfg80211.c" ||
+		return 1
 	grep -q mt6625l "$builddir/drivers/net/wireless/mediatek/Kconfig" || \
 		echo 'source "drivers/net/wireless/mediatek/mt6625l/Kconfig"' \
 			>> "$builddir/drivers/net/wireless/mediatek/Kconfig"
@@ -544,4 +560,5 @@ cb75d8d6f0be8fd83c10743b6ce233f0626476f0cd4f3167b5ff22f16453efb8b40982201382236c
 3a19e82da05c37f901c0ae7efd7c75f0f8e54abff492242bdc644a5527a71141c6f5c7272474c3fa1177f2bbd0745ba4ab83d7ffad57f7febf0defe7a113cf06  linux-amazon-biscuit.pre-install
 3a19e82da05c37f901c0ae7efd7c75f0f8e54abff492242bdc644a5527a71141c6f5c7272474c3fa1177f2bbd0745ba4ab83d7ffad57f7febf0defe7a113cf06  linux-amazon-biscuit.pre-upgrade
 c92922821c8753dd56d99be8b1ace2694bf7d089423e27446e1517a9e6a8dfe9d40e7666650d197a6654b9c30338793c88990030a90d48efad0d2c46eb9badb1  mt6625l-wlan-20260823.tar.gz
+74af0fc75e757a8206643151da90b0b5f17e7e3adfa26d6d0e535a22184710902afb726a6440d5b62ecb9264d46153859814858b7248739d4e9e16cb281c2793  mt6625l-report-local-disconnect.diff
 "

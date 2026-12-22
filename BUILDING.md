@@ -15,7 +15,8 @@ work directory. The kernel is cross-compiled; the device package's C programs ar
 compiled in an aarch64 chroot under qemu.
 
 In the commands, `~/pmaports-biscuit` is a clone of this repository and
-`~/pmaports-build` is the pmaports tree you build from.
+`~/pmaports-build` is the pmaports tree you build from (on the project's build
+VM, releases use `~/pmaports-repro`; see section 7).
 
 ## 1. The pmaports tree
 
@@ -117,6 +118,10 @@ What goes into it, all in `device/testing/linux-amazon-biscuit/`:
   ported to this kernel. `prepare()` copies it to
   `drivers/net/wireless/mediatek/mt6625l` and hooks it into that directory's
   `Kconfig` and `Makefile`.
+- **One change to that driver** (since r247),
+  `mt6625l-report-local-disconnect.diff`: `prepare()` applies it to the copied
+  driver with `patch -p1 -F0 -N` and stops if it does not apply exactly. It is
+  a `.diff`, not a `.patch`, so abuild's own patch step leaves it alone.
 - **The configuration**: `make defconfig`, then the `scripts/config` edits in
   `build()`. There is no config file; a running device exposes the result at
   `/proc/config.gz`.
@@ -126,22 +131,29 @@ What goes into it, all in `device/testing/linux-amazon-biscuit/`:
 
 The same source as a git tree, with each patch as a commit and the device tree
 readable as one file (`arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts`,
-918 lines), is branch `biscuit-r243` of
-[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r243);
+918 lines), is branch `biscuit-r247` of
+[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r247);
 its base is tagged `upstream-20951722`. In that branch the MT6625L driver
-arrives in two commits: first MediaTek's driver exactly as Amazon's GPL source
-release has it, then this port's changes to it, so one `git diff` between the
-two shows everything the port changed. The release also carries the same
-source as `linux-amazon-biscuit-r243-source.tar.gz`.
+arrives in three commits: first MediaTek's driver exactly as Amazon's GPL
+source release has it, then this port's changes to it, then the change in
+`mt6625l-report-local-disconnect.diff`, so one `git diff` from the first of
+them shows everything the port changed. Branch `biscuit-r243` is the same tree
+without that last commit (the kernel of v1.0). The release also
+carries the same source as `linux-amazon-biscuit-r247-source.tar.gz`.
 
 A cold build takes about 50 minutes on the 4-core build VM; with a warm
 ccache, about 4.
 `uname -v` on the device reports one more than the package's `pkgrel` (kernel
-r243 prints `#244`), because pmaports sets `KBUILD_BUILD_VERSION` that way.
+r247 prints `#248`, r243 `#244`), because pmaports sets `KBUILD_BUILD_VERSION` that way.
 
 ## 4. The device packages: `device-amazon-biscuit`
 
+Build `boot-deploy` first: the device package depends on the name it provides
+(`boot-deploy-mtk-dtb`, which only the patched `boot-deploy` of
+`base-pmaports/0002` provides).
+
 ```sh
+pmbootstrap -p ~/pmaports-build build --force boot-deploy --arch aarch64
 pmbootstrap -p ~/pmaports-build build --force device-amazon-biscuit --arch aarch64
 ```
 
@@ -210,7 +222,9 @@ is inside each one.
 ## 5. The disk image and boot image
 
 Build every published image from a fresh `pmbootstrap zap` and a committed
-tree, never by upgrading an older image in place:
+tree, never by upgrading an older image in place. Use a work folder whose local
+package repository holds only this release's packages: `pmbootstrap install`
+takes the newest version it finds there.
 
 ```sh
 pmbootstrap -y -p ~/pmaports-build zap
@@ -284,16 +298,27 @@ and the accounts, to confirm the cleanup.
 The installer's source is in [`installer/`](installer/): the zip scripts,
 `zip/build_zips.py`, `zip/biscuit-tool.c`, the tools and the installation
 guide. It moved into this repository at r294 and is the only source of the
-zips. From the repository root, it builds the four zips that go on a release:
+zips. From the repository root, it builds the five zips that go on a release:
 
 ```sh
 python3 installer/zip/build_zips.py --image ~/payload/pmos.img \
-    --boot ~/payload/boot.img --out out-v1.0 --record
+    --boot ~/payload/boot.img --repair-extra ~/payload/v10-initramfs-extra \
+    --out out-v1.0.1 --record
 ```
 
 `--record` is needed once per release, to register its name (see below).
+`--repair-extra` is the public v1.0 image's own `/boot/initramfs-extra`, which
+`amazon-biscuit-boot-repair.zip` carries; any other file is refused, by its
+sha256 (`V10_EXTRA_SHA256` in `build_zips.py`). An image that carries a release
+name is refused without it, because every release carries that zip. Without
+it, a development build and `--tools-only` skip the boot repair zip and say so.
+That zip alone also carries `installer/zip/boot-repair/rfs/` (Alpine's unmodified
+armv7 `debugfs`, musl's loader and the libraries `debugfs` needs, with which its
+mode "previous" reads the root filesystem TWRP cannot mount) and
+`NOTICE.rootfs-reader` beside it; their source goes on the release as the root
+filesystem reader source bundle that notice describes.
 
-To build only the three tool zips, without an image:
+To build only the tool zips, without an image:
 
 ```sh
 python3 installer/zip/build_zips.py --tools-only --out out-tools
@@ -317,7 +342,7 @@ python3 installer/zip/build_zips.py --tools-only --out out-tools
   `v1.1` for features. `pkgrel` keeps counting underneath, because apk orders
   upgrades by it. Record a name only for the build that is published: if a
   release is rebuilt before it goes out, remove its unpublished entry first.
-- The three tool zips carry no version in their file names; a release carries
+- The tool zips carry no version in their file names; a release carries
   them beside its install zip. Their versions are inside them (`zip.prop`,
   printed first in TWRP) and locked in `installer/zip/tool-versions.json`: a
   tool zip whose contents changed under an unchanged version is refused, and a
@@ -348,15 +373,23 @@ Releases are published in this order, because the optional apps pin the exact
 core version and an install from an older feed would downgrade the core:
 
 1. The package feed (`https://liamtw22.github.io/biscuit-apk/edge`): all five
-   device packages and the kernel, in an index signed with the feed's key. The
-   script is `tools/publish-feed.sh` in the `liamtw22/biscuit-apk` repository.
+   device packages, the kernel and the patched `boot-deploy`, in an index
+   signed with the feed's key. The index is made with
+   `apk index --rewrite-arch aarch64` and holds the latest version of each
+   package only. It must pass `tools/check-feed.py` before `publish-feed.sh`
+   runs (`python -I tools/check-feed.py DIR`, with the directory that holds
+   the packages and the index). The script is `tools/publish-feed.sh` in the
+   `liamtw22/biscuit-apk` repository. Releases are built from `~/pmaports-repro`
+   on the build VM.
 2. The GitHub release `vX.Y` of this repository, tagged `vX.Y` and also
    `rNNN` (its build) on the same commit, because the settings page links a
    build's source by its `rNNN` tag. The release carries the zips, `SHA256SUMS`,
-   and the source bundles: `linux-amazon-biscuit-r243-source.tar.gz` for the
-   kernel, and BusyBox's `busybox-1.38.0.tar.bz2`,
+   and the source bundles: `linux-amazon-biscuit-r247-source.tar.gz` for the
+   kernel, BusyBox's `busybox-1.38.0.tar.bz2`,
    `aports-main-busybox-768a1e87.tar.gz` and
-   `busybox-static-1.38.0-r7.armv7.apk`, the names `installer/NOTICE` gives.
+   `busybox-static-1.38.0-r7.armv7.apk`, the names `installer/NOTICE` gives,
+   and `amazon-biscuit-boot-repair-reader-source.tar.gz` for the filesystem
+   reader in the boot repair zip.
 
 ## Owner-imported files
 

@@ -1,0 +1,15 @@
+#%PAM-1.0
+# Installed by device-amazon-biscuit (v1.0.1) over openssh-server-pam's file,
+# by biscuit-firstboot. Password sign-in over SSH stops for 10 minutes after
+# 10 failures within 15 minutes; key sign-in is not affected. The settings
+# page does not use PAM. A fault in the lock module never refuses a login by
+# itself (default=ignore).
+auth      [success=ok auth_err=die default=ignore]  pam_faillock.so preauth deny=10 fail_interval=900 unlock_time=600
+auth      sufficient                                pam_unix.so nullok
+auth      [default=die]                             pam_faillock.so authfail deny=10 fail_interval=900 unlock_time=600
+auth      required                                  pam_deny.so
+
+account   [success=ok default=ignore]               pam_faillock.so
+account   include                                   base-account
+password  include                                   base-password
+session   include                                   base-session

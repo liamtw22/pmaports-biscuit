@@ -141,6 +141,11 @@ if [ -x /usr/bin/biscuit-import-assets ]; then
     /usr/bin/biscuit-import-assets activate >/dev/null 2>&1 || true
 fi
 
+# Replace the image build host's home path in apk's own log. Never fatal: this
+# script runs under set -e, and a log that cannot be rewritten must not stop an
+# update.
+sed -i 's#/home/[^/ ]*/\.local/var/pmbootstrap#<build>#g' /var/log/apk.log 2>/dev/null || true
+
 # Apply this package's SSH rules now, not at the next boot.
 #
 # sshd reads its configuration only when it starts or reloads, and an upgrade

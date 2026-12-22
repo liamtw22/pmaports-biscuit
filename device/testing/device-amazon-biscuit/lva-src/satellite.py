@@ -8,23 +8,36 @@
 # Changed by liamtw22 and contributors, 2026, for the Amazon Echo Dot
 # (2nd gen) postmarketOS port. The upstream copyright is unchanged.
 # Changes: registration of the peripheral entities, timer ring ownership and
-#   re-display, ducking, and qualification instrumentation.
+#   re-display, ducking, and qualification instrumentation. API hardening:
+#   commands only from the satellite, the satellite role kept for its last
+#   address, validated and confined wake-word downloads; voice events
+#   logged without their data (the data is logged at debug level only).
+#   Every voice start carries audio settings (upstream #656), and a voice
+#   event of an unknown type is dropped instead of ending the connection.
+#   Comments and log lines are plain ASCII.
 """Voice satellite protocol."""
 
 from . import qualification_v1 as _qualification_v1
 import asyncio
 import hashlib
+import http.client
+import ipaddress
+import json
 import logging
+import os
 import posixpath
-import shutil
+import re
+import socket
 import threading
 import time
 import zlib
 from collections.abc import Iterable
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
+from urllib.error import URLError
 from urllib.parse import urlparse, urlunparse
-from urllib.request import urlopen
+from urllib.request import HTTPHandler, HTTPRedirectHandler, HTTPSHandler, build_opener
 
 # pylint: disable=no-name-in-module
 from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
@@ -44,6 +57,7 @@ from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]
     VoiceAssistantAnnounceFinished,
     VoiceAssistantAnnounceRequest,
     VoiceAssistantAudio,
+    VoiceAssistantAudioSettings,
     VoiceAssistantConfigurationRequest,
     VoiceAssistantConfigurationResponse,
     VoiceAssistantEventResponse,
@@ -63,7 +77,7 @@ from google.protobuf import message
 from pymicro_wakeword import MicroWakeWord
 from pyopen_wakeword import OpenWakeWord
 
-from .api_server import APIServer
+from .api_server import APIServer, warn_limited
 from .entity import (
     ButtonEventSensorEntity,
     LEDLightEntity,
@@ -82,6 +96,244 @@ from .util import call_all
 _LOGGER = logging.getLogger(__name__)
 
 PROTO_TO_MESSAGE_TYPE = {v: k for k, v in MESSAGE_TYPE_TO_PROTO.items()}
+
+# Messages that change something on the Echo. Only the satellite - the
+# connection holding the voice role, normally Home Assistant - may send them.
+_EFFECTS = (VoiceAssistantEventResponse, VoiceAssistantAnnounceRequest,
+            VoiceAssistantTimerEventResponse, VoiceAssistantSetConfiguration,
+            MediaPlayerCommandRequest, SwitchCommandRequest, NumberCommandRequest,
+            SelectCommandRequest, LightCommandRequest)
+
+# The last satellite's address, kept across restarts. For ROLE_RESERVE_S after
+# the satellite's connection ends, and after this process starts, only that
+# address may take the role, so it stays with Home Assistant through Home
+# Assistant restarting, the Echo's own forced reconnect and a reboot. After
+# that anyone may (Home Assistant moved address).
+ROLE_FILE = Path("/opt/persist/voice-assistant-satellite")
+ROLE_RESERVE_S = 300.0
+
+
+def _load_reservation() -> dict:
+    try:
+        addr = ROLE_FILE.read_text(encoding="ascii").strip()
+        ipaddress.ip_address(addr)
+    except (OSError, ValueError, UnicodeDecodeError):
+        return {"addr": None, "until": 0.0}
+    return {"addr": addr, "until": time.monotonic() + ROLE_RESERVE_S}
+
+
+_ROLE = _load_reservation()
+
+
+def _remember_satellite(addr: str) -> None:
+    if _ROLE["addr"] == addr:
+        return
+    _ROLE["addr"] = addr
+    try:
+        tmp = ROLE_FILE.with_name(ROLE_FILE.name + ".tmp")
+        tmp.write_text(addr + "\n", encoding="ascii")
+        os.replace(tmp, ROLE_FILE)
+    except OSError as err:
+        _LOGGER.warning("Could not save the satellite's address: %s", err)
+
+
+def _reserved_for_other(addr: str) -> bool:
+    return (_ROLE["addr"] is not None and _ROLE["addr"] != addr
+            and time.monotonic() < _ROLE["until"])
+
+
+_EWW_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}")
+_EWW_MAX_BYTES = 4 * 1024 * 1024      # a micro wake word model is about 60 KB
+_EWW_OP_TIMEOUT_S = 10                # per socket operation
+_EWW_TOTAL_S = 40                     # both files together, on the event loop
+
+
+class _HttpOnlyRedirects(HTTPRedirectHandler):
+    max_redirections = 4
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlparse(newurl).scheme not in ("http", "https"):
+            raise URLError("redirect to a non-http URL refused")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _Deadline:
+    """One download's end. When it is reached every socket the download has
+    opened is shut down, so a read of headers, a chunk line, a body or a TLS
+    handshake that is still waiting ends at once; a connection opened after it
+    is refused."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.expired = False
+        self._socks: List[socket.socket] = []
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(max(0.0, deadline - time.monotonic()), self.expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def remaining(self) -> float:
+        return self.deadline - time.monotonic()
+
+    def add(self, sock: socket.socket) -> None:
+        # A duplicate of the descriptor: shutdown() acts on the connection, and
+        # the duplicate stays valid when TLS takes the original over.
+        dup = sock.dup()
+        with self._lock:
+            if not self.expired:
+                self._socks.append(dup)
+                return
+        self._shut(dup)
+
+    def expire(self) -> None:
+        with self._lock:
+            self.expired = True
+            socks, self._socks = self._socks, []
+        for sock in socks:
+            self._shut(sock)
+
+    def close(self) -> None:
+        self._timer.cancel()
+        with self._lock:
+            socks, self._socks = self._socks, []
+        for sock in socks:
+            sock.close()
+
+    @staticmethod
+    def _shut(sock: socket.socket) -> None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sock.close()
+
+
+_DOWNLOAD = threading.local()       # .deadline: the _Deadline of the download running here
+
+
+def _deadline_connection(address, timeout=socket._GLOBAL_DEFAULT_TIMEOUT, source_address=None):
+    deadline = getattr(_DOWNLOAD, "deadline", None)
+    if deadline is None:
+        return socket.create_connection(address, timeout, source_address)
+    remaining = deadline.remaining()
+    if deadline.expired or remaining <= 0:
+        raise TimeoutError("wake word download took too long")
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None or timeout > remaining:
+        timeout = remaining
+    sock = socket.create_connection(address, timeout, source_address)
+    deadline.add(sock)
+    return sock
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _deadline_connection
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _deadline_connection
+
+
+class _DeadlineHTTPHandler(HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_DeadlineHTTPConnection, req)
+
+
+class _DeadlineHTTPSHandler(HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
+
+
+_OPENER = build_opener(_HttpOnlyRedirects, _DeadlineHTTPHandler, _DeadlineHTTPSHandler)
+
+
+def _fetch(url: str, dest: Path, deadline: float) -> bool:
+    """url -> dest: http(s) only, bounded in size and in total time, atomic."""
+    parsed = urlparse(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or len(url) > 2048:
+        _LOGGER.warning("Refusing a wake word URL with scheme %r", parsed.scheme)
+        return False
+    part = dest.with_name(dest.name + ".part")
+    guard = _Deadline(deadline)
+    _DOWNLOAD.deadline = guard
+    try:
+        chunks, total = [], 0
+        with _OPENER.open(url, timeout=_EWW_OP_TIMEOUT_S) as response:
+            if response.status != 200:
+                _LOGGER.warning("Failed to download: %s, status=%s", url, response.status)
+                return False
+            while True:
+                if time.monotonic() > deadline:
+                    _LOGGER.warning("Wake word download too slow: %s", url)
+                    return False
+                # read1: at most one socket read, so the deadline is checked
+                # however slowly the server sends.
+                chunk = response.read1(16384)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _EWW_MAX_BYTES:
+                    _LOGGER.warning("Refusing %s: larger than %d bytes", url, _EWW_MAX_BYTES)
+                    return False
+                chunks.append(chunk)
+            if guard.expired:
+                # The end of the body was the deadline shutting the socket.
+                _LOGGER.warning("Wake word download too slow: %s", url)
+                return False
+            if getattr(response, "length", None):
+                # The server closed before the length it declared.
+                _LOGGER.warning("Wake word download incomplete: %s", url)
+                return False
+        part.write_bytes(b"".join(chunks))
+        os.replace(part, dest)
+        return True
+    except Exception as err:  # noqa: BLE001 - any failure is a refused download, never a dropped HA connection
+        _LOGGER.warning("Failed to download %s: %s", url, err)
+        return False
+    finally:
+        _DOWNLOAD.deadline = None
+        guard.close()
+        part.unlink(missing_ok=True)
+
+
+def external_wake_word_ok(config: Any, eww_id: str) -> bool:
+    """A downloaded wake word's config: a micro model with a name, whose model
+    is the ID.tflite beside it (the file the download fetches)."""
+    if not isinstance(config, dict) or not _EWW_ID.fullmatch(eww_id or ""):
+        return False
+    return (config.get("type") == WakeWordType.MICRO_WAKE_WORD.value
+            and isinstance(config.get("wake_word"), str)
+            and config.get("model") == eww_id + ".tflite")
+
+
+def find_external_wake_words(eww_dir: Path) -> Dict[str, AvailableWakeWord]:
+    """The downloaded wake words kept in eww_dir, for the start-up list. A file
+    that is not a usable config is skipped with a warning."""
+    found: Dict[str, AvailableWakeWord] = {}
+    for config_path in sorted(eww_dir.glob("*.json")):
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = None
+        if not external_wake_word_ok(config, config_path.stem):
+            _LOGGER.warning("Skipping the external wake word file %s: not a usable config",
+                            config_path.name)
+            continue
+        type_config = config.get("micro")
+        cutoff = type_config.get("probability_cutoff", 0.7) if isinstance(type_config, dict) else 0.7
+        found[config_path.stem] = AvailableWakeWord(
+            id=config_path.stem,
+            type=WakeWordType.MICRO_WAKE_WORD,
+            wake_word=config["wake_word"],
+            trained_languages=config.get("trained_languages") or [],
+            wake_word_path=config_path,
+            probability_cutoff=cutoff,
+        )
+    return found
+
 
 # BISCUIT: what Home Assistant shows on the device page. HA takes manufacturer
 # and model from project_name ("<manufacturer>.<model>") whenever it is set, and
@@ -132,14 +384,13 @@ class VoiceSatelliteProtocol(APIServer):
         # Taking it unconditionally meant any second ESPHome client - a
         # diagnostic tool - captured the wake word, the button and every push,
         # and cleared them for good when it disconnected. A connection takes it
-        # here only when nobody holds it, and otherwise by subscribing to the
-        # voice assistant (_claim_satellite), which only HA does.
+        # in connection_made only when nobody holds it and it is not kept for
+        # another address, and otherwise by subscribing to the voice assistant
+        # (_claim_satellite), which only HA does.
         self._voice_client = False
         # The entity generation this connection enumerated; see
         # PeripheralAPIServer._reconnect_when_settled. None until it has.
         self._listed_generation: Optional[int] = None
-        if self.state.satellite is None:
-            self.state.satellite = self
         if not self.state.connections:
             self.state.connected = False
 
@@ -663,14 +914,14 @@ class VoiceSatelliteProtocol(APIServer):
         stayed connected to LVA and pending_button is already True) and from
         PeripheralAPIServer._register_button() when the command arrives at runtime.
 
-        Safe to call multiple times: idempotent â€” if the entity already exists
+        Safe to call multiple times: idempotent - if the entity already exists
         it is only reattached to the current satellite server instance.
         """
         if not self.state.pending_button:
             return
 
         if self.state.button_event_sensor_entity is not None:
-            # Already materialised â€” reattach the server in case the satellite
+            # Already materialised - reattach the server in case the satellite
             # has been reconstructed for an HA reconnect.
             self.state.button_event_sensor_entity.server = self
             if self.state.button_event_sensor_entity not in self.state.entities:
@@ -763,7 +1014,13 @@ class VoiceSatelliteProtocol(APIServer):
     # ------------------------------------------------------------------
 
     def handle_voice_event(self, event_type: VoiceAssistantEventType, data: Dict[str, str]) -> None:
-        _LOGGER.info("Voice event: type=%s, data=%s", event_type.name, data)
+        if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_ERROR:
+            # Error code and message carry no speech; owners need them.
+            _LOGGER.info("Voice event: %s, code=%s, message=%s", event_type.name,
+                         data.get("code"), data.get("message"))
+        else:
+            _LOGGER.info("Voice event: %s", event_type.name)
+        _LOGGER.debug("Voice event data: %s", data)
 
         if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
             self._tts_url = data.get("url")
@@ -883,13 +1140,22 @@ class VoiceSatelliteProtocol(APIServer):
     # ------------------------------------------------------------------
 
     def handle_message(self, msg: message.Message) -> Iterable[message.Message]:  # noqa: C901  (acceptable complexity for a message router)
+        if isinstance(msg, _EFFECTS) and self.state.satellite is not self:
+            warn_limited("Ignoring %s from %s: not the satellite", type(msg).__name__, self.peer)
+            return
         if isinstance(msg, VoiceAssistantEventResponse):
             # Pipeline event
             data: Dict[str, str] = {}
             for arg in msg.data:
                 data[arg.name] = arg.value
 
-            self.handle_voice_event(VoiceAssistantEventType(msg.event_type), data)
+            # BISCUIT: a type this library does not know (a newer Home
+            # Assistant's) is dropped; raising here would end the connection.
+            event_type = VoiceAssistantEventType.convert(msg.event_type)
+            if event_type is None:
+                _LOGGER.debug("Ignoring voice event of unknown type %s", msg.event_type)
+            else:
+                self.handle_voice_event(event_type, data)
 
         elif isinstance(msg, VoiceAssistantAnnounceRequest):
             _LOGGER.debug("Announcing: %s", msg.text)
@@ -947,7 +1213,7 @@ class VoiceSatelliteProtocol(APIServer):
                 yield from entity.handle_message(msg)
 
             # Emit peripheral event when background music starts playing.
-            # Announcements (TTS) are explicitly excluded â€” those are covered
+            # Announcements (TTS) are explicitly excluded - those are covered
             # by TTS_SPEAKING.
             if isinstance(msg, MediaPlayerCommandRequest) and msg.has_media_url:
                 is_announcement = msg.has_announcement and msg.announcement
@@ -961,7 +1227,7 @@ class VoiceSatelliteProtocol(APIServer):
 
         elif isinstance(msg, VoiceAssistantConfigurationRequest):
             self._claim_satellite()
-            _LOGGER.debug("âœ… Received VoiceAssistantConfigurationRequest from Home Assistant")
+            _LOGGER.debug("Received VoiceAssistantConfigurationRequest from Home Assistant")
             _LOGGER.debug("   -> Request contains %d external wake words", len(msg.external_wake_words))
 
             available_wake_words = [
@@ -983,10 +1249,10 @@ class VoiceSatelliteProtocol(APIServer):
                 _LOGGER.debug("   -> Processing external wake word: id=%s, word='%s', type=%s", eww.id, eww.wake_word, eww.model_type)
 
                 if eww.model_type != "micro":
-                    _LOGGER.debug("      â†’ Skipping: not micro model type")
+                    _LOGGER.debug("      -> Skipping: not micro model type")
                     continue
 
-                _LOGGER.debug("      â†’ Adding to available wake words")
+                _LOGGER.debug("      -> Adding to available wake words")
                 available_wake_words.append(
                     VoiceAssistantWakeWord(
                         id=eww.id,
@@ -995,8 +1261,9 @@ class VoiceSatelliteProtocol(APIServer):
                     )
                 )
 
-                self._external_wake_words[eww.id] = eww
-                _LOGGER.debug("      â†’ Stored in external wake words cache")
+                if self.state.satellite is self and _EWW_ID.fullmatch(eww.id or ""):
+                    self._external_wake_words[eww.id] = eww
+                    _LOGGER.debug("      -> Stored in external wake words cache")
 
             active_ww_ids = [ww.id for ww in self.state.wake_words.values() if ww.id in self.state.active_wake_words]
             _LOGGER.debug("   -> Active wake word IDs: %s", active_ww_ids)
@@ -1008,8 +1275,8 @@ class VoiceSatelliteProtocol(APIServer):
             )
 
             _qualification_v1.configured(self, True)
-            _LOGGER.info("âœ… Connected to Home Assistant - Configuration handshake completed")
-            _LOGGER.debug("âœ… VoiceAssistantConfigurationResponse sent successfully")
+            _LOGGER.info("Connected to Home Assistant - Configuration handshake completed")
+            _LOGGER.debug("VoiceAssistantConfigurationResponse sent successfully")
         elif isinstance(msg, VoiceAssistantSetConfiguration):
             # Change active wake words
             active_wake_words: Set[str] = set()
@@ -1081,7 +1348,7 @@ class VoiceSatelliteProtocol(APIServer):
     # Audio streaming
     # ------------------------------------------------------------------
 
-    # handle_audio â€” both channels in ONE message
+    # handle_audio - both channels in ONE message
     def handle_audio(self, audio_chunk: bytes, audio_chunk_2: Optional[bytes] = None) -> None:
         if not self._is_streaming_audio or self.state.muted:
             return
@@ -1128,7 +1395,7 @@ class VoiceSatelliteProtocol(APIServer):
             "Starting audio streaming for: %s",
             wake_word_phrase,
         )
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase)])
+        self.send_messages([_pipeline_start_request(wake_word_phrase)])
         self._is_streaming_audio = True
         self._emit(LVAEvent.LISTENING)
 
@@ -1138,7 +1405,7 @@ class VoiceSatelliteProtocol(APIServer):
             "Wakeup sound finished, starting audio streaming for: %s",
             wake_word_phrase,
         )
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase)])
+        self.send_messages([_pipeline_start_request(wake_word_phrase)])
         self._is_streaming_audio = True
         self._emit(LVAEvent.LISTENING)
 
@@ -1147,7 +1414,7 @@ class VoiceSatelliteProtocol(APIServer):
         Manually start the voice pipeline from a button press.
 
         Plays ``start_listening_sound`` first, then sends
-        ``VoiceAssistantRequest`` and begins streaming audio â€” identical flow
+        ``VoiceAssistantRequest`` and begins streaming audio - identical flow
         to ``wakeup()`` but without a wake-word phrase and using the dedicated
         button-press sound instead of the wake-word chime. Also stops ringing timer.
         """
@@ -1171,7 +1438,7 @@ class VoiceSatelliteProtocol(APIServer):
     def _on_start_listening_sound_finished(self) -> None:
         """Callback invoked when the start-listening chime finishes; begin STT streaming."""
         _LOGGER.debug("Start-listening sound finished, starting audio streaming")
-        self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase="")])
+        self.send_messages([_pipeline_start_request("")])
         self._is_streaming_audio = True
         self._emit(LVAEvent.LISTENING)
 
@@ -1226,7 +1493,7 @@ class VoiceSatelliteProtocol(APIServer):
                     self._pipeline_active = False
                     self.unduck()
                     return
-                self.send_messages([VoiceAssistantRequest(start=True)])
+                self.send_messages([_pipeline_start_request("")])
                 self._is_streaming_audio = True
                 _LOGGER.debug("Continued conversation started")
 
@@ -1469,6 +1736,20 @@ class VoiceSatelliteProtocol(APIServer):
         # broadcast to all of them (see ServerState.broadcast).
         if self not in self.state.connections:
             self.state.connections.append(self)
+        # The role is free and not reserved for another address: take it (a
+        # Home Assistant with the Assist satellite disabled never subscribes,
+        # and still needs its entity commands).
+        if self.state.satellite is None and not _reserved_for_other(self.peer):
+            self.state.satellite = self
+
+    def holds_role(self) -> bool:
+        return self.state.satellite is self
+
+    def _live_holder(self):
+        holder = self.state.satellite
+        if holder is not None and holder is not self and holder in self.state.connections:
+            return holder
+        return None
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -1500,8 +1781,17 @@ class VoiceSatelliteProtocol(APIServer):
         # ring's "no connection" animation at the room.
         was_satellite = self.state.satellite is self
         if was_satellite:
+            if getattr(self, "_voice_client", False):
+                _remember_satellite(self.peer)
+                _ROLE["until"] = time.monotonic() + ROLE_RESERVE_S
             self.state.satellite = next(
-                (c for c in self.state.connections if getattr(c, "_voice_client", False)), None)
+                (c for c in self.state.connections
+                 if getattr(c, "_voice_client", False) and not _reserved_for_other(c.peer)), None)
+            if self.state.satellite is None:
+                # No voice client waits: the same host's newer connection (it
+                # reconnected before this one was seen to end) carries on.
+                self.state.satellite = next(
+                    (c for c in self.state.connections if c.peer == self.peer), None)
 
         # BISCUIT: a close LVA forced itself so HA re-reads changed entities
         # (PeripheralAPIServer._reconnect_when_settled). HA is back within a
@@ -1572,6 +1862,14 @@ class VoiceSatelliteProtocol(APIServer):
         _LOGGER.info("Disconnected from Home Assistant; waiting for reconnection")
 
     def process_packet(self, msg_type: int, packet_data: bytes) -> None:
+        if self._voice_client and self.state.satellite is not self and self._live_holder() is None:
+            self._claim_satellite()
+        elif self.state.satellite is None and not _reserved_for_other(self.peer):
+            # Free and not kept for another address: taken as in
+            # connection_made, also by a client that never subscribes to voice.
+            self.state.satellite = self
+            if msg_type != PROTO_TO_MESSAGE_TYPE[AuthenticationRequest] and self.state.connected:
+                self._emit(LVAEvent.ZEROCONF, {"status": "connected"})
         super().process_packet(msg_type, packet_data)
 
         if msg_type == PROTO_TO_MESSAGE_TYPE[AuthenticationRequest]:
@@ -1598,82 +1896,94 @@ class VoiceSatelliteProtocol(APIServer):
                 self._emit(LVAEvent.ZEROCONF, {"status": "connected"})
 
     def _claim_satellite(self) -> None:
-        """This connection is Home Assistant's voice client: make it THE satellite.
-
-        Only a client that subscribes to the voice assistant does this. If a
-        diagnostic client happened to connect first it held the role until now;
-        the voice pipeline, the wake word and the button belong here.
-        """
+        """A voice subscription. Becomes the satellite unless another voice
+        client from another address holds it, or the role is reserved for
+        another address; then it waits and is promoted later."""
         self._voice_client = True
-        if self.state.satellite is self:
-            return
-        _LOGGER.info("Voice client connected; it is now the satellite")
-        self.state.satellite = self
-        self._emit(LVAEvent.ZEROCONF, {"status": "connected"})
+        if self.state.satellite is not self:
+            holder = self._live_holder()
+            same_host = holder is not None and holder.peer == self.peer
+            if not same_host:
+                if holder is not None and getattr(holder, "_voice_client", False):
+                    warn_limited("Voice client %s waits: %s is the satellite", self.peer, holder.peer)
+                    return
+                if _reserved_for_other(self.peer):
+                    # Free, or held by a non-voice client, but kept for the last
+                    # satellite's address for now.
+                    warn_limited("Voice client %s waits: the role is kept for the last satellite", self.peer)
+                    return
+            # Free, or held by a non-voice client, or by this same host
+            # reconnecting before its old connection was seen to end.
+            self.state.satellite = self
+            _LOGGER.info("Voice client %s is now the satellite", self.peer)
+            self._emit(LVAEvent.ZEROCONF, {"status": "connected"})
+        _remember_satellite(self.peer)
 
     # ------------------------------------------------------------------
     # External wake word download
     # ------------------------------------------------------------------
 
-    def _download_external_wake_word(self, external_wake_word: VoiceAssistantExternalWakeWord) -> Optional[AvailableWakeWord]:
-        eww_dir = self.state.download_dir / "external_wake_words"
+    def _download_external_wake_word(self, eww) -> Optional[AvailableWakeWord]:
+        if self.state.satellite is not self:
+            return None
+        if not _EWW_ID.fullmatch(eww.id or ""):
+            _LOGGER.warning("Ignoring a wake word with an invalid id")
+            return None
+        eww_dir = (self.state.download_dir / "external_wake_words").resolve()
         eww_dir.mkdir(parents=True, exist_ok=True)
-
-        config_path = eww_dir / f"{external_wake_word.id}.json"
+        config_path = eww_dir / f"{eww.id}.json"
+        model_path = eww_dir / f"{eww.id}.tflite"
+        if config_path.parent != eww_dir or model_path.parent != eww_dir:
+            return None                    # cannot happen with the id rule; kept as the invariant
         should_download_config = not config_path.exists()
-
-        # Check if we need to download the model file
-        model_path = eww_dir / f"{external_wake_word.id}.tflite"
         should_download_model = True
-        if model_path.exists():
-            model_size = model_path.stat().st_size
-            if model_size == external_wake_word.model_size:
-                with open(model_path, "rb") as model_file:
-                    model_hash = hashlib.sha256(model_file.read()).hexdigest()
-
-                if model_hash == external_wake_word.model_hash:
-                    should_download_model = False
-                    _LOGGER.debug(
-                        "Model size and hash match for %s. Skipping download.",
-                        external_wake_word.id,
-                    )
-
+        if model_path.exists() and model_path.stat().st_size == eww.model_size:
+            if hashlib.sha256(model_path.read_bytes()).hexdigest() == eww.model_hash:
+                should_download_model = False
+        deadline = time.monotonic() + _EWW_TOTAL_S
         if should_download_config or should_download_model:
-            # Download config
-            _LOGGER.debug("Downloading %s to %s", external_wake_word.url, config_path)
-            with urlopen(external_wake_word.url) as request:
-                if request.status != 200:
-                    _LOGGER.warning(
-                        "Failed to download: %s, status=%s",
-                        external_wake_word.url,
-                        request.status,
-                    )
-                    return None
-
-                with open(config_path, "wb") as model_file:
-                    shutil.copyfileobj(request, model_file)
-
+            if not _fetch(eww.url, config_path, deadline):
+                return self._discard_wake_word(config_path, model_path)
+        # The config must name this wake word's own model file, nothing else.
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = None
+        if not external_wake_word_ok(config, eww.id):
+            _LOGGER.warning("Wake word config %s is not a usable config", eww.id)
+            return self._discard_wake_word(config_path, model_path)
         if should_download_model:
-            # Download model file
-            parsed_url = urlparse(external_wake_word.url)
-            parsed_url = parsed_url._replace(
-                path=posixpath.join(posixpath.dirname(parsed_url.path), model_path.name),
-            )
-            model_url = urlunparse(parsed_url)
-
-            _LOGGER.debug("Downloading %s to %s", model_url, model_path)
-            with urlopen(model_url) as request:
-                if request.status != 200:
-                    _LOGGER.warning("Failed to download: %s, status=%s", model_url, request.status)
-                    return None
-
-                with open(model_path, "wb") as model_file:
-                    shutil.copyfileobj(request, model_file)
-
+            parsed = urlparse(eww.url)
+            model_url = urlunparse(parsed._replace(
+                path=posixpath.join(posixpath.dirname(parsed.path), model_path.name)))
+            if not _fetch(model_url, model_path, deadline):
+                return self._discard_wake_word(config_path, model_path)
         return AvailableWakeWord(
-            id=external_wake_word.id,
+            id=eww.id,
             type=WakeWordType.MICRO_WAKE_WORD,
-            wake_word=external_wake_word.wake_word,
-            trained_languages=external_wake_word.trained_languages,
+            wake_word=eww.wake_word,
+            trained_languages=eww.trained_languages,
             wake_word_path=config_path,
         )
+
+    @staticmethod
+    def _discard_wake_word(config_path: Path, model_path: Path) -> None:
+        """A refused wake word leaves nothing behind for the next start to list."""
+        for path in (config_path, model_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as err:
+                _LOGGER.warning("Could not remove %s: %s", path.name, err)
+        return None
+
+
+def _pipeline_start_request(wake_word_phrase: str) -> VoiceAssistantRequest:
+    """
+    Build the request that starts a voice pipeline, with audio settings that leave the audio unchanged.
+    :param wake_word_phrase: Name of the wake word that started the pipeline, empty if none did (button, peripheral).
+
+    Home Assistant applies these settings to the microphone audio. Without them protobuf sends a volume multiplier
+    of 0.0 and Home Assistant mutes the audio. LVA processes the audio itself (Mic Volume, WebRTC), so it asks for no processing.
+    """
+    audio_settings = VoiceAssistantAudioSettings(noise_suppression_level=0, auto_gain=0, volume_multiplier=1.0)
+    return VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase, audio_settings=audio_settings)

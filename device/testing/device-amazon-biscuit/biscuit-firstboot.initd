@@ -102,7 +102,35 @@ _log() {
 	echo "$(date '+%H:%M:%S') $*" >> "$LOG"
 }
 
+PAM_SSHD_NEW=/usr/share/biscuit/pam-sshd
+PAM_SSHD=/etc/pam.d/sshd
+PAM_FAILLOCK=/lib/security/pam_faillock.so
+
+# SSH password lockout (v1.0.1). Replaces /etc/pam.d/sshd only while it is the
+# stock file (it includes base-auth) or a copy of ours; an owner's own edit is
+# kept. sshd reads the file for each login. Never fatal.
+apply_pam_lockout() {
+	[ -f "$PAM_SSHD_NEW" ] && [ -e "$PAM_FAILLOCK" ] || return 0
+	cmp -s "$PAM_SSHD_NEW" "$PAM_SSHD" && return 0
+	if [ -f "$PAM_SSHD" ] &&
+	   ! grep -q '^auth[[:space:]]*include[[:space:]]*base-auth' "$PAM_SSHD" &&
+	   ! grep -q 'Installed by device-amazon-biscuit' "$PAM_SSHD"; then
+		_log "$PAM_SSHD was changed by hand; the SSH password lockout is not installed"
+		return 0
+	fi
+	[ -f "$PAM_SSHD" ] && [ ! -f "$PAM_SSHD.biscuit-orig" ] && cp -p "$PAM_SSHD" "$PAM_SSHD.biscuit-orig"
+	if cp "$PAM_SSHD_NEW" "$PAM_SSHD.tmp" 2>/dev/null && chmod 644 "$PAM_SSHD.tmp" &&
+	   mv -f "$PAM_SSHD.tmp" "$PAM_SSHD"; then
+		_log "SSH password lockout installed in $PAM_SSHD"
+	else
+		rm -f "$PAM_SSHD.tmp"
+		_log "FAILED to install the SSH password lockout"
+	fi
+	return 0
+}
+
 start() {
+	apply_pam_lockout
 	retire_default_account
 	apply_ssh_policy
 	return 0
@@ -272,5 +300,6 @@ apply_ssh_policy() {
 }
 
 sshpolicy() {
+	apply_pam_lockout
 	apply_ssh_policy
 }

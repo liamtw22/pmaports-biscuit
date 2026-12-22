@@ -162,6 +162,25 @@ MIN_UID = 1000                  # never allow root or a system account
 LOCKOUT_AFTER = 5
 LOCKOUT_S = 300
 
+# Failed sign-ins from all addresses together (v1.0.1). Only the owner's
+# account can sign in, so this is the account's lock: many addresses cannot
+# add up to more guesses than one. Browsers already signed in keep working,
+# and the USB link is never locked.
+ACCOUNT_LOCK_AFTER = 10
+ACCOUNT_WINDOW_S = 900
+ACCOUNT_LOCK_S = 600
+_account_failures = []          # monotonic times
+_account_locked_until = [0.0]
+_fail_lock = threading.Lock()
+
+
+def _usb_peer(addr):
+    try:
+        return ipaddress.ip_address(addr) in USB_NET
+    except ValueError:
+        return False
+
+
 # A settings page is used from one or two browsers. Anything beyond this is
 # either abandoned sessions accumulating or someone collecting them.
 MAX_SESSIONS = 8
@@ -339,7 +358,11 @@ def unseal(body, addr):
     return body
 
 
-def throttled(addr):
+def throttled(addr, account=True):
+    """Whether a password check from addr waits. account=False for a browser
+    that is already signed in: only its own address's limit applies."""
+    if account and time.monotonic() < _account_locked_until[0] and not _usb_peer(addr):
+        return True
     entry = _failures.get(addr)
     if not entry:
         return False
@@ -353,6 +376,33 @@ def throttled(addr):
 def note_failure(addr):
     count, first = _failures.get(addr, (0, time.monotonic()))
     _failures[addr] = (count + 1, first)
+    now = time.monotonic()
+    with _fail_lock:
+        _account_failures[:] = [t for t in _account_failures if now - t < ACCOUNT_WINDOW_S] + [now]
+        if len(_account_failures) >= ACCOUNT_LOCK_AFTER:
+            _account_locked_until[0] = now + ACCOUNT_LOCK_S
+            _account_failures.clear()
+            _LOGGER.warning("password sign-in paused for %d minutes after %d failures",
+                            ACCOUNT_LOCK_S // 60, ACCOUNT_LOCK_AFTER)
+
+
+# One password check at a time: a failure is counted when its check has
+# finished, so checks running side by side would all pass the limits above
+# before the first of them was counted.
+_verify_lock = threading.Lock()
+
+
+def check_password(addr, user, password, account=True):
+    """None when the password is right. "throttled" when the limits refuse the
+    check, "wrong" when it failed (and was counted)."""
+    with _verify_lock:
+        if throttled(addr, account):
+            return "throttled"
+        if verify_password(user, password):
+            _failures.pop(addr, None)
+            return None
+        note_failure(addr)
+        return "wrong"
 
 
 def new_session(username, addr):
@@ -1416,7 +1466,86 @@ def wifi_state(scan=False):
         "scan": found["scan"],
         "scanned": bool(scan),
         "btproxy": btproxy_state(),
+        "change": wifi_change_state(),
     }
+
+
+# A change of Wi-Fi network (join, "Connect" on a saved network, Forget of the
+# one the Echo is on) is made by biscuit-netcfg.py alone: wifi_change_join,
+# wifi_change_select and wifi_change_forget decide between the live path and
+# the restart path from the running Wi-Fi driver, refuse when a change must
+# not be made, and run the change as a detached job. This page only asks,
+# shows the restart question the back end returns, and shows the job's steps
+# and outcome. It sends nothing to wpa_supplicant itself, and no scan of its
+# own: the network list's scan is wifi_scan's, which asks for a scan-only one
+# while the Echo is associated.
+WIFI_STATE_UNKNOWN = ("The state of the Wi-Fi network change could not be read, so the "
+                      "network cannot be changed now. Reload the page.")
+WIFI_PATH_CHANGED = ("This page is out of date: the way this Echo changes network is not "
+                     "the one it showed. Reload the page and try again.")
+
+
+def wifi_change_state():
+    """What the Wi-Fi page shows about a change of network: biscuit-netcfg.py's
+    wifi_change_status(), with the words for each reason code and the address
+    the settings page has by name - where to come back to once the Echo is
+    on another network. It holds no password: the back end returns none."""
+    try:
+        st = dict(netcfg.wifi_change_status())
+    except Exception as err:          # noqa: BLE001 - the page refuses instead
+        # The type only: a message could carry a network name.
+        _LOGGER.warning("the Wi-Fi change state could not be read (%s)", type(err).__name__)
+        st = {"path": {"path": "", "why": "unknown"}, "job": None, "trial": None,
+              "restart_needed": None,
+              "refusal": {"code": "state", "message": WIFI_STATE_UNKNOWN}}
+    reasons = getattr(netcfg, "REASONS", None)
+    for key in ("job", "trial"):
+        rec = st.get(key)
+        if isinstance(rec, dict):
+            code = rec.get("reason") or ""
+            text = reasons.get(code, code) if isinstance(reasons, dict) else code
+            st[key] = dict(rec, reason_text=text)
+    st["settings_url"] = system.settings_url(netcfg.device_name(), PORT)
+    return st
+
+
+def wifi_change_notice():
+    """The home page's line about a change of Wi-Fi network, from three small
+    files and no Wi-Fi query, like everything else about_state() gathers:
+    "change" while the Wi-Fi page has one to show (a job of this boot, or a
+    trial's outcome not yet dismissed), and "restart_needed", the reason a
+    restart is needed (biscuit-netcfg.py and biscuit-setup.sh write it), or
+    None."""
+    change = False
+    try:
+        # biscuit-netcfg.py's job record (_job_path).
+        with open(os.path.join(netcfg.WIFI_RUNDIR, "change")) as f:
+            change = isinstance(json.load(f), dict)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    if not change:
+        fields = {}
+        try:
+            with open(netcfg.WIFI_TRIAL_RESULT, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    key, sep, value = line.strip().partition("=")
+                    if sep:
+                        fields[key] = value
+        except (OSError, TypeError, AttributeError):
+            pass
+        change = (fields.get("origin") == "page"
+                  and fields.get("result") in ("pending", "trying", "saved", "joined", "unsaved",
+                                               "failed"))
+    needed = None
+    try:
+        with open(netcfg.WIFI_RESTART_NEEDED, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip():
+                    needed = line.strip()[:300]
+                    break
+    except (OSError, TypeError, AttributeError):
+        pass
+    return {"change": change, "restart_needed": needed}
 
 
 BTPROXY_CONF = "/opt/persist/btproxy.env"
@@ -1836,8 +1965,10 @@ def about_state():
     # Not after a deliberate Put back: the owner chose the older image.
     info["boot_differs"] = bool(boot.get("ok") and boot.get("differs") and not boot.get("rolled_back"))
     info["boot_damaged"] = upd["boot_damaged"]
+    info["boot_unsafe"] = upd["boot_unsafe"]
     info["settings_port"] = PORT
     info["settings_url"] = system.settings_url(info.get("device_name"), PORT)
+    info["wifi_change"] = wifi_change_notice()
     root = next((d for d in info.get("storage") or [] if d.get("path") == "/"), None)
     info["storage_free"] = root["free"] if root else None
     info["now"] = int(time.time())
@@ -2104,17 +2235,55 @@ class Handler(BaseHTTPRequestHandler):
         """The owner's password again, before something that cannot be taken
         back - as a phone asks for its PIN. None when it matches, else why."""
         addr = self._client()
-        if throttled(addr):
+        if throttled(addr, account=False):
             return "Too many attempts. Wait a few minutes."
         rec = _sessions.get(self._cookie_token()) or {}
         given = str(body.get("password") or "")
         if not given:
             return "Enter your password."
-        if not verify_password(rec.get("user"), given):
-            note_failure(addr)
+        result = check_password(addr, rec.get("user"), given, account=False)
+        if result == "throttled":
+            return "Too many attempts. Wait a few minutes."
+        if result is not None:
             return "That is not the password."
-        _failures.pop(addr, None)
         return None
+
+    def _wifi_change(self, action, body):
+        """A join, "Connect" or Forget, through biscuit-netcfg.py's
+        wifi_change_join, wifi_change_select or wifi_change_forget and
+        nothing else. Reached only after the sign-in check of every POST.
+
+        "confirm" is true only when the owner has answered the restart
+        question that the same call returned without it. "path" is the path
+        the page showed: when the Echo would now take the other one, nothing
+        is asked of the back end, because the page's warning was for the
+        wrong path. The answer is the back end's (state started, confirm or
+        done: 200; invalid: 400; refused: 409, with its message as "error",
+        as every refusal of this server carries it)."""
+        want = body.get("path")
+        if want is not None and want != (netcfg.wifi_change_path() or {}).get("path"):
+            return self._json(409, {"ok": False, "state": "refused", "code": "path_changed",
+                                    "message": WIFI_PATH_CHANGED, "error": WIFI_PATH_CHANGED})
+        confirm = body.get("confirm") is True
+        if action == "connect":
+            psk = body.get("psk")
+            ans = netcfg.wifi_change_join(str(body.get("ssid") or ""),
+                                          None if psk in (None, "") else str(psk),
+                                          bool(body.get("hidden")), confirm=confirm)
+        else:
+            nid = body.get("id")
+            # JSON's true would be the network with id 1.
+            nid = None if isinstance(nid, bool) else nid
+            change = netcfg.wifi_change_select if action == "select" else netcfg.wifi_change_forget
+            ans = change(nid, confirm=confirm)
+        ans = dict(ans or {})
+        ans.pop("psk", None)
+        state = ans.get("state")
+        if state in ("started", "confirm", "done"):
+            return self._json(200, ans)
+        ans["ok"] = False
+        ans["error"] = ans.get("message") or "The network was not changed."
+        return self._json(400 if state == "invalid" else 409, ans)
 
     def _pending_action(self, action):
         """The apps chosen at setup, as one: install them now rather than at
@@ -2318,6 +2487,10 @@ class Handler(BaseHTTPRequestHandler):
             # known and offers a Scan button.
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._json(200, wifi_state(scan=q.get("scan", ["0"])[0] == "1"))
+        elif path == "/api/wifi/change":
+            # Polled while a change of network runs: its step, then its
+            # outcome. Asks nothing of the radio.
+            self._json(200, wifi_change_state())
         elif path == "/api/bluetooth":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._json(200, bt_state(scan=q.get("scan", ["0"])[0] == "1"))
@@ -2411,8 +2584,12 @@ class Handler(BaseHTTPRequestHandler):
                                 "password is live and this is not the USB link",
                                 user, addr)
                 return self._json(403, {"error": shipped_refusal()})
-            if verify_password(user, str(body.get("password", ""))):
-                _failures.pop(addr, None)
+            result = check_password(addr, user, str(body.get("password", "")))
+            if result == "throttled":
+                _LOGGER.warning("login throttled for %s", addr)
+                return self._json(429, {"error":
+                                        "too many attempts; wait a few minutes"})
+            if result is None:
                 token = new_session(user, addr)
                 _LOGGER.info("login ok for %s from %s", user, addr)
                 payload = json.dumps({"ok": True}).encode()
@@ -2426,7 +2603,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(payload)
                 return
-            note_failure(addr)
             _LOGGER.warning("login failed for %r from %s", user, addr)
             # Deliberately vague: distinguishing "no such user" from "wrong
             # password" tells an attacker which half to keep trying.
@@ -2734,17 +2910,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/wifi":
             action = str(body.get("action", ""))
+            if action in ("connect", "select", "forget"):
+                return self._wifi_change(action, body)
+            if action == "dismiss":
+                # The page has shown a change's outcome; a change still
+                # running or being tried is kept (wifi_change_dismiss).
+                netcfg.wifi_change_dismiss()
+                return self._json(200, {"ok": True})
             try:
-                if action == "connect":
-                    ok, msg = netcfg.wifi_connect(
-                        str(body.get("ssid", "")),
-                        body.get("psk"),
-                        bool(body.get("hidden")))
-                elif action == "forget":
-                    ok, msg = netcfg.wifi_forget(int(body.get("id", -1)))
-                elif action == "select":
-                    ok, msg = netcfg.wifi_select(int(body.get("id", -1)))
-                elif action == "reconnect":
+                if action == "reconnect":
                     ok, msg = netcfg.wifi_reconnect()
                 else:
                     raise ValueError("unknown Wi-Fi action %r" % action)
@@ -2926,6 +3100,8 @@ class Handler(BaseHTTPRequestHandler):
             job = netcfg.package_job()
             if job and job.get("state") == "running":
                 return self._json(409, {"error": "Wait for the running update to finish."})
+            if system.boot_unsafe():
+                return self._json(409, {"error": "Do not restart yet: " + system.boot_unsafe()})
             if system.boot_damaged():
                 return self._json(409, {"error": "A boot partition may be damaged. Install the boot "
                                                  "image again before resetting."})
@@ -2954,6 +3130,8 @@ class Handler(BaseHTTPRequestHandler):
                 # A restart kills the job, and one writing the boot partitions
                 # would leave a device that does not start.
                 return self._json(409, {"error": "Wait for the running update to finish."})
+            if action == "restart" and system.boot_unsafe():
+                return self._json(409, {"error": "Do not restart yet: " + system.boot_unsafe()})
             if action == "restart" and system.boot_damaged():
                 return self._json(409, {"error": "A boot partition may be damaged. Install the boot "
                                                  "image again before restarting."})
@@ -3045,17 +3223,18 @@ class Handler(BaseHTTPRequestHandler):
                     # wrong guess said 403, a right one with an empty new
                     # password said 400.
                     addr = self._client()
-                    if throttled(addr):
+                    if throttled(addr, account=False):
                         return self._json(429, {"error": "Too many attempts. Wait a few minutes."})
                     new = str(body.get("new", ""))
-                    if len(new) < 8 or "\n" in new or "\r" in new:
-                        return self._json(400, {"error": "Choose a password of at least 8 characters, on one line."})
-                    if not verify_password(username,
-                                           str(body.get("current", ""))):
-                        note_failure(addr)
+                    if len(new) < 10 or "\n" in new or "\r" in new:
+                        return self._json(400, {"error": "Choose a password of at least 10 characters, on one line."})
+                    result = check_password(addr, username, str(body.get("current", "")),
+                                            account=False)
+                    if result == "throttled":
+                        return self._json(429, {"error": "Too many attempts. Wait a few minutes."})
+                    if result is not None:
                         return self._json(403,
                                           {"error": "That is not the current password."})
-                    _failures.pop(addr, None)
                     ok, msg = netcfg.set_password(username,
                                                   str(body.get("new", "")))
                 elif action == "full_name":
@@ -4801,34 +4980,351 @@ async function startScan(kind, b) {
   try { await render(); } finally { SCANNING[kind] = false; }
 }
 
-async function joinNetwork(net) {
-  if (net.open) {
-    const go = await confirmDialog("Join " + net.ssid + "?",
-      "This network has no password, so anything on it can see traffic to and " +
-      "from this device.", "Join");
-    if (!go) return;
-    await api("/api/wifi", { action: "connect", ssid: net.ssid });
-    toast("Connecting to " + net.ssid + "…");
-    reloadSoon(3500);
-    return;
+/* ---- A change of network ---------------------------------------------------
+   Every join, "Connect" and Forget goes to /api/wifi, which hands it to
+   biscuit-netcfg.py (wifi_change_join, _select and _forget) and to nothing
+   else: the page sends nothing to wpa_supplicant, and no scan of its own (the
+   network list's scan is the back end's, scan-only while associated). The
+   Echo chooses the path from its running Wi-Fi driver (st.change.path.path):
+     live     the change is made while the Echo runs, by a job on the Echo: it
+              joins, asks for an address, and saves only once it has one;
+              otherwise it goes back to the network it had.
+     restart  the Echo restarts to try the new network alone, and restarts
+              once more onto the networks it had when that does not work.
+   The page says which before anything is sent; on the restart path the
+   Echo's own question is asked before anything changes, and Cancel sends
+   nothing. The words below say what the back end does: keep them in step
+   with biscuit-netcfg.py.
+
+   Between the two "wifi-pure" lines nothing touches the page, so
+   tools/tests/test_settings_wifi_page.py runs these functions under node. */
+/* wifi-pure: begin */
+/* Refusals that also stop a Forget of a network the Echo is not on, which
+   neither leaves the link nor restarts (wifi_change_refusal(plain=True)).
+   restart_needed too: after a change that did not come back, or was cut
+   off, its save would write the other networks as disabled. */
+const WIFI_PLAIN_REFUSALS = ["no_wifi", "no_answer", "busy", "trial", "setup", "change_pending",
+                             "restart_needed", "state"];
+const WIFI_RESTART_FIRST = "Joining another network needs a restart on this Echo. You are asked before " +
+  "it restarts, and nothing changes if you cancel.";
+
+/* "Reason." from a reason on one line, as /run/wifi-restart-needed holds it. */
+function wifiSentence(text) {
+  const t = String(text == null ? "" : text).trim();
+  if (!t) return "";
+  const s = t.charAt(0).toUpperCase() + t.slice(1);
+  return /[.!?]$/.test(s) ? s : s + ".";
+}
+
+/* Where the settings are once the Echo is on another network. HTML. */
+function wifiAwayNote(url) {
+  return url ? "Afterwards the settings are at <b>" + esc(url) + "</b>, from a phone or computer on " +
+               "the same network as the Echo." : "";
+}
+
+/* What the live path does, said before anything is sent. HTML: names are
+   escaped. CURRENT is the network the Echo is on now, or "". */
+function wifiLiveNote(action, target, current, url) {
+  const t = esc(target || "the new network"), c = esc(current || "");
+  let what;
+  if (action === "forget") {
+    what = "The Echo leaves " + c + " for another saved network without a restart, and forgets " + c +
+           " only once it has an address on the other network. If it joins none, or the one it joins " +
+           "gives it no address, it goes back to " + c + " and keeps it; if even that fails, a restart " +
+           "puts it back on the networks saved now. " +
+           "You will need the password again to rejoin " + c + " later.";
+  } else {
+    what = "The Echo " + (current ? "leaves " + c + " and " : "") + "joins " + t + " without a restart. " +
+           (action === "select" ? "It makes " + t + " its first choice" : "It saves " + t) +
+           " only once it has an address there, and the other saved networks stay saved. " +
+           (current ? "If " + t + " does not work, the Echo goes back to " + c + "; if even that fails, a " +
+                      "restart puts it back on the networks saved now."
+                    : "If " + t + " does not work, nothing is saved.");
   }
+  return what + " This takes up to about five minutes.<br><br>While the Echo changes network, this " +
+         "page may lose its connection to it. " + wifiAwayNote(url);
+}
+
+/* Added to the Echo's own restart question (the "confirm" answer). HTML. */
+function wifiRestartNote(url) {
+  return "This takes about two minutes, or about five if the Echo has to go back. Nothing changes " +
+         "until you choose Restart.<br><br>" + wifiAwayNote(url);
+}
+
+/* While a restart-path job runs. HTML. */
+function wifiRestartWait(job, url) {
+  const t = esc(job.ssid || "the new network");
+  return (job.action === "forget" ? "The Echo restarts by itself, without " + t + "."
+                                  : "The Echo restarts by itself and tries " + t + " on its own.") +
+         " When this page can reach the Echo again it reloads by itself; after a restart it asks you " +
+         "to sign in again. " + wifiAwayNote(url);
+}
+
+/* The step a running job is at, as plain text (biscuit-netcfg.py
+   _live_job and _restart_job set "step"). A finished job: its message. */
+function wifiStepText(job) {
+  const t = job.ssid || "the new network", old = job.previous_ssid || "";
+  const forget = job.action === "forget";
+  if (job.state !== "running") return job.message || "";
+  if (job.path === "restart") {
+    if (job.step === "restart" && job.waiting) {
+      return (forget ? "Restarting without " + t : "Restarting to try " + t) +
+             " once the running update or set-up session has finished…";
+    }
+    if (job.step === "restart") return forget ? "Restarting without " + t + "…" : "Restarting to try " + t + "…";
+    return "Preparing the restart…";
+  }
+  const other = forget ? "another saved network" : t;
+  if (job.step === "join") return "Joining " + other + "…";
+  if (job.step === "address") return "Joined " + other + "; asking it for an address…";
+  if (job.step === "save") return "Got an address on " + other + "; saving…";
+  if (job.step === "back") {
+    return "Could not join " + other + (job.reason_text ? " (" + job.reason_text + ")" : "") +
+           (old ? ". Going back to " + old + "…" : ".");
+  }
+  return "Starting the change…";
+}
+
+/* A finished job's badge: [label, kind]. */
+function wifiOutcomeBadge(job) {
+  switch (job.outcome) {
+    case "joined": return ["Done", "ok"];
+    case "restarting": return ["Restarting", "accent"];
+    case "unsaved": return ["Not saved", "warn"];
+    case "restart_needed": case "interrupted": return ["Restart needed", "warn"];
+    default: return ["Not changed", "warn"];
+  }
+}
+
+/* The network name this browser tab kept for a restart-path change, when it
+   is for this trial: the same action, and recent. */
+function wifiKeptFor(trial, kept, nowSec) {
+  if (!trial || !kept || !kept.target || kept.action !== trial.action) return null;
+  const age = nowSec - Number(kept.at || 0);
+  return age >= 0 && age < 3 * 3600 ? kept : null;
+}
+
+/* A trial's outcome after the restart, as plain text: "Now on ..." or
+   "Could not join ... Back on ...". The Echo keeps no network name with the
+   outcome, so the network that was tried is named only from KEPT; without
+   it, the Echo's own words. NOW is the network the Echo is on, or "". */
+function wifiTrialText(t, kept, now) {
+  const name = kept && kept.target;
+  const why = t.reason_text ? " (" + t.reason_text + ")" : "";
+  if (t.result === "joined" && t.action === "forget" && name) {
+    return "Forgot " + name + "; now on " + (now || "another saved network") + ".";
+  }
+  if (t.result === "failed" && name) {
+    const back = (now ? " Back on " + now + "." : "") +
+                 (t.restarting ? " The Echo is about to restart once more." : "");
+    return t.action === "forget"
+      ? "Could not join another saved network" + why + ", so " + name + " was kept." + back
+      : "Could not join " + name + why + "." + back;
+  }
+  return t.message || "";
+}
+
+/* What makes the page worth drawing again while a change runs. */
+function wifiChangeSig(ch) {
+  const j = ch.job || {}, t = ch.trial || {};
+  return JSON.stringify([j.id || null, j.state || null, j.step || null, !!j.waiting, j.outcome || null,
+                         t.result || null, ch.restart_needed || null, (ch.refusal && ch.refusal.code) || null]);
+}
+/* wifi-pure: end */
+
+/* The network a restart-path change tries, kept in this browser tab: the
+   Echo keeps no network name with the outcome (it is on the persist
+   partition), and "Could not join ..." after the restart needs it. Best
+   effort: without it the Echo's own words are shown. */
+const WIFI_KEPT = "biscuit-wifi-change";
+function wifiKept() {
+  try { return JSON.parse(sessionStorage.getItem(WIFI_KEPT) || "null"); } catch (e) { return null; }
+}
+function wifiKeep(v) {
+  try {
+    if (v) sessionStorage.setItem(WIFI_KEPT, JSON.stringify(v));
+    else sessionStorage.removeItem(WIFI_KEPT);
+  } catch (e) { /* storage refused */ }
+}
+
+/* One request of a change, with the path the page showed: the Echo refuses
+   it if it would now take the other path. */
+function wifiSend(ch, body, seal, extra) {
+  const path = (ch.path || {}).path || "";
+  return api("/api/wifi", Object.assign({}, body, path ? { path } : {}, extra || {}), { seal: !!seal });
+}
+
+/* The Echo's answer to the first request. "confirm" (the restart path): its
+   question, and on Restart the same request again with confirm; Cancel
+   sends nothing. "started": the page follows the job. "done": a Forget of a
+   network the Echo is not on, or already on that network. */
+async function wifiAnswered(ch, body, seal, ans, title, destructive) {
+  if (ans.state === "confirm") {
+    const go = await confirmDialog(title, esc(ans.message) + "<br><br>" + wifiRestartNote(ch.settings_url),
+                                   "Restart", destructive);
+    if (!go) { toast("Nothing was changed."); return; }
+    try { ans = await wifiSend(ch, body, seal, { confirm: true }); }
+    catch (e) { toast(e.message, true); reload(); return; }
+  }
+  if (ans.state === "started" && ans.path === "restart") {
+    wifiKeep({ action: body.action === "connect" ? "join" : body.action, target: ans.target || "",
+               at: Date.now() / 1000 });
+  }
+  toast(ans.message || "Done.", ans.state === "done" && !ans.ok);
+  reload();
+}
+
+/* Connect, or Forget of the network the Echo is on: on the live path the
+   page's own question first (it may lose the Echo); on the restart path the
+   Echo's question comes back from the first request. */
+async function wifiStart(ch, body, title, liveText, okLabel, destructive) {
+  if (ch.refusal) { toast(ch.refusal.message, true); return; }
+  if ((ch.path || {}).path === "live" && !await confirmDialog(title, liveText, okLabel, destructive)) return;
+  let ans;
+  try { ans = await wifiSend(ch, body, false); } catch (e) { toast(e.message, true); reload(); return; }
+  await wifiAnswered(ch, body, false, ans, title, destructive);
+}
+
+/* Join from the list, or by name. */
+async function joinNetwork(net, ch, current) {
+  if (ch.refusal) { toast(ch.refusal.message, true); return; }
+  const live = (ch.path || {}).path === "live";
+  const title = "Join " + net.ssid + "?";
+  const note = live ? wifiLiveNote("join", net.ssid, current, ch.settings_url) : WIFI_RESTART_FIRST;
+  const body = { action: "connect", ssid: net.ssid };
+  if (net.open) {
+    const go = await confirmDialog(title,
+      "This network has no password, so anything on it can see traffic to and " +
+      "from this device.<br><br>" + note, "Join");
+    if (!go) return;
+    let ans;
+    try { ans = await wifiSend(ch, body, false); } catch (e) { toast(e.message, true); reload(); return; }
+    return wifiAnswered(ch, body, false, ans, title);
+  }
+  let ans = null, sent = null;
   const r = await dialog({
     title: "Join " + net.ssid,
-    text: wifiBands(net) + " · " + net.security,
+    text: esc(wifiBands(net) + " · " + net.security) + "<br><br>" + note,
     okLabel: "Join",
     fields: [{ name: "psk", label: "Password", type: "password",
                autocomplete: "current-password" }],
     onsubmit: async (v) => {
       if (!v.psk || v.psk.length < 8) throw new Error("A Wi-Fi password is at least 8 characters.");
-      await api("/api/wifi", { action: "connect", ssid: net.ssid, psk: v.psk }, { seal: true });
+      sent = Object.assign({}, body, { psk: v.psk });
+      ans = await wifiSend(ch, sent, true);
     },
   });
-  if (r) {
-    toast("Connecting to " + net.ssid + "…");
-    // Association plus DHCP is up to fifteen seconds on this radio. Reloading
-    // immediately would show "Not connected" and read as a failure.
-    reloadSoon(4000);
+  if (r && ans) await wifiAnswered(ch, sent, true, ans, title);
+}
+
+/* Forget a saved network. The one the Echo is on is a change of network; any
+   other is removed at once. */
+async function forgetNetwork(n, ch, url) {
+  if (n.current) {
+    return wifiStart(ch, { action: "forget", id: n.id }, "Forget " + n.ssid + "?",
+                     wifiLiveNote("forget", "", n.ssid, url), "Forget", true);
   }
+  if (ch.refusal && WIFI_PLAIN_REFUSALS.includes(ch.refusal.code)) { toast(ch.refusal.message, true); return; }
+  if (!await confirmDialog("Forget " + n.ssid + "?",
+        "You will need the password again to rejoin it.", "Forget", true)) return;
+  let ans;
+  try { ans = await wifiSend(ch, { action: "forget", id: n.id }, false); }
+  catch (e) { toast(e.message, true); reload(); return; }
+  await wifiAnswered(ch, { action: "forget", id: n.id }, false, ans, "Forget " + n.ssid + "?", true);
+}
+
+/* While a change runs: its state, every few seconds, with a time limit per
+   request, since the Echo may be on another network or restarting. The page
+   is drawn again when the job moves on; while the Echo cannot be reached,
+   the lines in REACH say so. */
+function watchWifiChange(sig, reach) {
+  const owner = location.hash;
+  let inflight = false;
+  const id = setInterval(async () => {
+    if (location.hash !== owner) { clearInterval(id); return; }
+    if (inflight) return;
+    inflight = true;
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = setTimeout(() => { if (ctl) ctl.abort(); }, 5000);
+    let data = null;
+    try {
+      const r = await fetch("/api/wifi/change", ctl ? { cache: "no-store", signal: ctl.signal }
+                                                     : { cache: "no-store" });
+      // After a restart the sign-in is gone.
+      if (r.status === 401) { clearInterval(id); location.href = "/login"; return; }
+      if (r.ok) data = await r.json();
+    } catch (e) { /* not reachable from here now */ }
+    finally { clearTimeout(timer); inflight = false; }
+    reach.forEach((x) => {
+      x.textContent = data ? "" : "The Echo cannot be reached from here at the moment. This page keeps trying.";
+    });
+    if (data && wifiChangeSig(data) !== sig && $("scrim").hidden) render();
+  }, 2500);
+  PAGE_TIMERS.push(id);
+}
+
+/* The page's "Network change" group: a running job's step, a finished job's
+   or trial's outcome until the owner has seen it (OK), a restart that is
+   needed, and why the network cannot be changed now. Null when there is
+   nothing to say. */
+function wifiChangeGroup(ch, s) {
+  const rows = [];
+  const job = ch.job, trial = ch.trial;
+  const now = s.associated ? s.ssid : "";
+  const url = ch.settings_url || "";
+  const reach = [];
+  const okBtn = () => btn("OK", { cls: "small", onclick: async () => {
+    try { await api("/api/wifi", { action: "dismiss" }); } catch (e) { toast(e.message, true); return; }
+    wifiKeep(null);
+    reload();
+  } });
+  let watching = false;
+  if (job && (job.state === "running" || job.outcome === "restarting")) {
+    watching = true;
+    const r = row({ icon: job.path === "restart" ? "power" : "wifi",
+      title: wifiStepText(job), badge: job.state === "running" ? "Working" : "Restarting", badgeKind: "accent",
+      sub: job.path === "restart" ? wifiRestartWait(job, url)
+                                  : "This page may lose its connection while the Echo changes network. " +
+                                    wifiAwayNote(url) });
+    const line = el('<div class="sub" role="status"></div>');
+    r.querySelector(".txt").appendChild(line);
+    reach.push(line);
+    rows.push(r);
+  } else if (job) {
+    // A job of this boot is newer than any trial's outcome; OK clears both.
+    const [badge, badgeKind] = wifiOutcomeBadge(job);
+    // An interrupted job wrote no "restart needed" of its own.
+    const restart = (job.outcome === "restart_needed" || job.outcome === "interrupted") && !ch.restart_needed
+      ? btn("Restart", { cls: "small", onclick: () => restartNow() }) : null;
+    rows.push(row({ icon: "wifi", title: job.message || "The change has finished.", badge, badgeKind,
+                    end: [restart, okBtn()] }));
+  } else if (trial) {
+    if (trial.result === "pending" || trial.result === "trying") {
+      watching = true;
+      rows.push(row({ icon: "wifi", title: trial.message || "The change is being tried.",
+                      badge: "Trying", badgeKind: "accent" }));
+    } else {
+      const kept = wifiKeptFor(trial, wifiKept(), Date.now() / 1000);
+      const [badge, badgeKind] = trial.result === "joined" ? ["Done", "ok"]
+        : trial.result === "unsaved" ? ["Not saved", "warn"] : ["Not changed", "warn"];
+      rows.push(row({ icon: "wifi", title: wifiTrialText(trial, kept, now), badge, badgeKind,
+                      end: okBtn() }));
+    }
+  }
+  if (ch.restart_needed) {
+    rows.push(row({ icon: "power", title: "Restart needed", badge: "Restart", badgeKind: "warn",
+                    sub: esc(wifiSentence(ch.restart_needed)),
+                    end: btn("Restart", { cls: "small", onclick: () => restartNow() }) }));
+  }
+  const ref = ch.refusal;
+  // A job writes its outcome a moment before it exits and lets go of the
+  // change lock: until then the Echo still says "busy". Watched, not shown.
+  if (ref && ref.code === "busy" && job && job.state === "done") watching = true;
+  if (ref && ref.code !== "restart_needed" && !(watching && (ref.code === "busy" || ref.code === "trial"))) {
+    rows.push(row({ icon: "info", title: "The network cannot be changed now", sub: esc(ref.message) }));
+  }
+  if (watching) watchWifiChange(wifiChangeSig(ch), reach);
+  return rows.length ? group("Network change", boxed(rows)) : null;
 }
 
 PAGES["wifi"] = async function () {
@@ -4836,47 +5332,48 @@ PAGES["wifi"] = async function () {
   window.__wifiScan = false;
   const st = await api("/api/wifi" + (scan ? "?scan=1" : ""));
   const s = st.status;
+  const ch = st.change || {};
+  const changeBox = wifiChangeGroup(ch, s);
 
   if (!s.available) {
     return { title: "Wi-Fi",
-             body: statusPage("wifi", "Wi-Fi is not running",
+             body: [changeBox, statusPage("wifi", "Wi-Fi is not running",
                "wpa_supplicant is not up on this device, so there is nothing to " +
-               "configure. The USB connection still works.") };
+               "configure. The USB connection still works.")] };
   }
 
   const scanBtn = scanButton("wifi", true);
+  const url = ch.settings_url || "";
+  const refused = !!ch.refusal;
+  const plainRefused = refused && WIFI_PLAIN_REFUSALS.includes(ch.refusal.code);
+  const live = (ch.path || {}).path === "live";
 
-  const blocks = [];
+  const blocks = [changeBox];
 
   // --- the current connection ---
   if (s.associated || s.connected) {
+    const mine = (st.saved || []).find((n) => n.current);
     blocks.push(group(s.connected ? "Connected" : "Waiting for network address", boxed([
       row({ lead: el('<div class="icon">' + bars(s.signal) + "</div>"),
             title: s.ssid, badge: s.connected ? "Connected" : "Waiting for DHCP",
             badgeKind: s.connected ? "ok" : "warn",
             sub: s.connected ? s.band + " · " + s.security_label :
                  "Wi-Fi is associated, but the router has not supplied an IP address.",
-            end: btn("Disconnect", { cls: "small", onclick: async () => {
-              const saved = st.saved.find((n) => n.current);
-              if (!saved) return;
-              if (!await confirmDialog("Forget " + s.ssid + "?",
-                    "The device will stop reconnecting to this network, and you " +
-                    "will need the password again to rejoin it.", "Forget", true)) return;
-              await api("/api/wifi", { action: "forget", id: saved.id });
-              toast("Forgotten.");
-              reload();
-            } }) }),
+            end: mine ? btn("Forget", { cls: "small", disabled: refused,
+                                        onclick: () => forgetNetwork(mine, ch, url) }) : null }),
       row({ title: "IP address", value: s.ip || "—" }),
       row({ title: "Signal", value: (s.rssi != null ? s.rssi + " dBm" : "—") }),
       row({ title: "Frequency", value: s.freq ? s.freq + " MHz" : "—" }),
       row({ title: "MAC address", value: s.mac || "—" }),
     ])));
   } else {
+    // No Retry while a change runs or is tried: the change itself is joining.
+    const working = refused && (ch.refusal.code === "busy" || ch.refusal.code === "trial");
     blocks.push(group("Status", boxed([
       row({ icon: "wifi", title: "Not connected",
             sub: "State: " + esc(s.state) +
                  (s.ip ? " · stale address " + esc(s.ip) : ""),
-            end: btn("Retry", { cls: "small", onclick: async () => {
+            end: working ? null : btn("Retry", { cls: "small", onclick: async () => {
               await api("/api/wifi", { action: "reconnect" });
               toast("Reconnecting…");
               reloadSoon(3000);
@@ -4893,7 +5390,14 @@ PAGES["wifi"] = async function () {
     })])));
   }
   const found = (st.networks || []).filter((n) => n.ssid !== current);
-  if (st.scan && st.scan.cached) {
+  const pathHelp = live ? "On this Echo, joining another network needs no restart."
+                        : "On this Echo, joining another network needs a restart. You are asked first.";
+  if (st.scan && st.scan.state === "busy") {
+    blocks.push(group("Scan status", boxed([row({
+      title: "No scan while the Wi-Fi network is being changed",
+      sub: (st.networks || []).length ? "Showing networks found before." : "Scan again once the change has finished.",
+    })])));
+  } else if (st.scan && st.scan.cached) {
     blocks.push(group("Scan status", boxed([row({
       title: st.scan.state === "timeout" ? "Scan is taking longer than expected" : "Scan did not complete",
       sub: (st.networks || []).length ? "Showing previously discovered networks. Try scanning again." :
@@ -4909,16 +5413,16 @@ PAGES["wifi"] = async function () {
       row({
         lead: el('<div class="icon">' + bars(n.signal) + "</div>"),
         title: n.ssid,
-        sub: wifiBands(n) + " · " + n.security + (n.open ? " (unsecured)" : ""),
+        sub: esc(wifiBands(n) + " · " + n.security + (n.open ? " (unsecured)" : "")),
         end: n.open ? null : el('<div class="icon">' + icon("lock", 14) + "</div>"),
-        onclick: () => joinNetwork(n),
-      })))));
+        onclick: () => joinNetwork(n, ch, current || ""),
+      }))), pathHelp));
   } else {
     blocks.push(group("Available networks", boxed([
       row({ title: "Not scanned yet",
             sub: "Scanning takes a few seconds and briefly interrupts Bluetooth.",
             end: scanButton("wifi") }),
-    ])));
+    ]), pathHelp));
   }
 
   // --- saved ---
@@ -4930,18 +5434,11 @@ PAGES["wifi"] = async function () {
         title: n.ssid,
         sub: n.disabled ? "Disabled" : "Saved on this device",
         end: [
-          btn("Connect", { cls: "small", onclick: async () => {
-            await api("/api/wifi", { action: "select", id: n.id });
-            toast("Switching to " + n.ssid + "…");
-            reloadSoon(4000);
-          } }),
-          btn("", { cls: "flat destructive", icon: "trash", onclick: async () => {
-            if (!await confirmDialog("Forget " + n.ssid + "?",
-                  "You will need the password again to rejoin it.", "Forget", true)) return;
-            await api("/api/wifi", { action: "forget", id: n.id });
-            toast("Forgotten.");
-            reload();
-          } }),
+          btn("Connect", { cls: "small", disabled: refused, onclick: () =>
+            wifiStart(ch, { action: "select", id: n.id }, "Switch to " + n.ssid + "?",
+                      wifiLiveNote("select", n.ssid, current || "", url), "Switch") }),
+          btn("", { cls: "flat destructive", icon: "trash", disabled: n.current ? refused : plainRefused,
+                    onclick: () => forgetNetwork(n, ch, url) }),
         ],
       })))));
   }
@@ -4950,8 +5447,11 @@ PAGES["wifi"] = async function () {
     row({ icon: "plus", title: "Join a hidden network",
           sub: "For a network that does not broadcast its name",
           onclick: async () => {
+            if (ch.refusal) { toast(ch.refusal.message, true); return; }
+            let ans = null, sent = null;
             const r = await dialog({
               title: "Join a hidden network",
+              text: live ? wifiLiveNote("join", "", current || "", url) : WIFI_RESTART_FIRST,
               okLabel: "Join",
               fields: [
                 { name: "ssid", label: "Network name" },
@@ -4959,11 +5459,11 @@ PAGES["wifi"] = async function () {
               ],
               onsubmit: async (v) => {
                 if (!v.ssid.trim()) throw new Error("A network name is required.");
-                await api("/api/wifi", { action: "connect", ssid: v.ssid.trim(),
-                                         psk: v.psk || null, hidden: true }, { seal: !!v.psk });
+                sent = { action: "connect", ssid: v.ssid.trim(), psk: v.psk || null, hidden: true };
+                ans = await wifiSend(ch, sent, !!v.psk);
               },
             });
-            if (r) { toast("Connecting…"); reloadSoon(4000); }
+            if (r && ans) await wifiAnswered(ch, sent, !!sent.psk, ans, "Join " + sent.ssid + "?");
           } }),
   ])));
 
@@ -6019,7 +6519,7 @@ async function changePassword(text) {
       { name: "confirm", label: "Repeat new password", type: "password", autocomplete: "new-password" },
     ],
     onsubmit: async (v) => {
-      if (v.next.length < 8) throw new Error("Choose at least 8 characters.");
+      if (v.next.length < 10) throw new Error("Choose at least 10 characters.");
       if (v.next !== v.confirm) throw new Error("The two new passwords do not match.");
       await api("/api/account", { action: "password", current: v.current, new: v.next }, { seal: true });
     },
@@ -7116,7 +7616,11 @@ PAGES[""] = async function () {
       sub: "Anyone on this network can sign in with postmarketOS's published default.",
       go: "#/security" }));
   }
-  if (about.boot_damaged) {
+  if (about.boot_unsafe) {
+    // As on the Updates page: the server refuses Restart while this stands.
+    notices.push(row({ icon: "download", title: "Do not restart yet", badge: "Do not restart",
+      badgeKind: "warn", sub: esc(about.boot_unsafe), go: "#/updates" }));
+  } else if (about.boot_damaged) {
     notices.push(row({ icon: "download", title: "A boot partition may be damaged", badge: "Do not restart",
       badgeKind: "warn", sub: "Install the boot image again before restarting.", go: "#/updates" }));
   } else if (about.boot_differs) {
@@ -7144,6 +7648,16 @@ PAGES[""] = async function () {
       title: pend.labels.length === 1 ? "An app chosen at setup is not installed yet"
                                       : "Apps chosen at setup are not installed yet",
       sub: esc(andList(pend.labels)) + ". " + pendingWhy(pend, about.now, true) }));
+  }
+  // A change of Wi-Fi network: after its restart the sign-in brings the owner
+  // here, not to the Wi-Fi page that shows how it went.
+  const wch = about.wifi_change || {};
+  if (wch.restart_needed) {
+    notices.push(row({ icon: "wifi", title: "Restart needed", badge: "Wi-Fi", badgeKind: "warn",
+      sub: esc(wifiSentence(wch.restart_needed)), go: "#/wifi" }));
+  } else if (wch.change) {
+    notices.push(row({ icon: "wifi", title: "Wi-Fi network change",
+      sub: "See where it stands on the Wi-Fi page.", go: "#/wifi" }));
   }
   if (notices.length) main.appendChild(group("", boxed(notices)));
 
@@ -7257,7 +7771,8 @@ PAGES["devices"] = async function () {
 PAGES["system"] = async function () {
   const [u, dt, inv] = await Promise.all([api("/api/updates"), api("/api/datetime"), api("/api/inventory")]);
   let upd = rel(u.version);
-  if (u.boot_damaged) upd += " · a boot partition may be damaged";
+  if (u.boot_unsafe) upd += " · do not restart yet";
+  else if (u.boot_damaged) upd += " · a boot partition may be damaged";
   else if (u.reboot_required) upd += " · restart to finish";
   else if (u.target) upd += " · " + rel(u.target) + " available";
   else if ((u.system || []).length) upd += " · " + u.system.length + " system updates";
@@ -7276,7 +7791,10 @@ PAGES["system"] = async function () {
       ])),
       group("", boxed([
         row({ icon: "refresh", title: "Reset options", sub: "Wi-Fi and Bluetooth, settings, or everything", go: "#/reset" }),
-        u.boot_damaged
+        u.boot_unsafe
+          ? row({ icon: "power", title: "Restart", badge: "Not now", badgeKind: "warn",
+                  sub: esc(u.boot_unsafe), go: "#/updates" })
+        : u.boot_damaged
           ? row({ icon: "power", title: "Restart", badge: "Not now", badgeKind: "warn",
                   sub: "A boot partition may be damaged. Install the boot image again first.", go: "#/updates" })
           : row({ icon: "power", title: "Restart", sub: "Back in about a minute and a half", onclick: restartNow }),
@@ -7692,6 +8210,7 @@ PAGES["updates"] = async function () {
   pollPage(() => api("/api/updates"),
     (d) => JSON.stringify([d.job && d.job.state, d.job && d.job.message, !!d.app_job, d.checked_at, d.target,
                            d.kernel_available, d.reboot_required, (d.system || []).length, d.auto_check,
+                           d.boot_unsafe, d.boot_held, d.boot_damaged,
                            d.boot && [d.boot.differs, d.boot.checked_at, d.boot.rolled_back,
                                       d.boot.rollback && d.boot.rollback.available]]),
     busy ? 2500 : 10000);
@@ -7720,6 +8239,7 @@ PAGES["updates"] = async function () {
   const rolledBack = !!(boot && (boot.ok ? boot.rolled_back
                                          : boot.ok === null && boot.last_apply && boot.last_apply.rolled_back));
   const damaged = !!u.boot_damaged;
+  const unsafe = u.boot_unsafe;
   const bootNew = !!(boot && boot.ok && boot.differs && !rolledBack);
   const failed = job && job.state === "failed";
   const top = [];
@@ -7734,12 +8254,19 @@ PAGES["updates"] = async function () {
   if (!jobBusy && failed) {
     top.push(row({ icon: "info", title: "The last attempt failed", badge: "Failed", badgeKind: "warn", sub: esc(job.message || "") }));
   }
-  if (!busy && damaged) {
+  if (!busy && unsafe) {
+    // Restarting now could start the old boot partitions against new start-up
+    // files (issue #1). The server refuses Restart as well.
+    top.push(row({ icon: "info", title: "Do not restart yet", badge: "Do not restart", badgeKind: "warn",
+      sub: esc(/[.!?]$/.test(unsafe) ? unsafe : unsafe + ".") +
+           " Check for updates again later; this goes away when restarting is safe." }));
+  } else if (!busy && damaged) {
     // Nothing that restarts is offered: the Echo would start from the
     // damaged slot. Installing again, or putting back, rewrites both.
     top.push(row({ icon: "info", title: "A boot partition may be damaged", badge: "Do not restart", badgeKind: "warn",
       sub: "An install could not put a slot back as it was. Install the boot image again, or put back the " +
-           "previous one, before restarting. If that fails too, reinstall from TWRP.",
+           "previous one, before restarting. If that fails too, the boot repair zip can put back the " +
+           "previous one from TWRP (see the install guide); reinstalling would erase the settings.",
       end: btn("Install again", { cls: "small suggested", onclick: () => guarded({ action: "boot" },
         "Install the boot image again?", "Both boot slots are written again and read back.", "Install") }) }));
   } else if (!busy && u.reboot_required) {
@@ -7807,6 +8334,10 @@ PAGES["updates"] = async function () {
   // boot image built from it is installed here.
   const bootRows = [row({ icon: "info", title: "Kernel", value: u.running_kernel || "—",
     sub: u.kernel ? '<span class="mono">linux-amazon-biscuit-' + esc(u.kernel) + "</span>" : "" })];
+  if (u.boot_held) {
+    bootRows.push(row({ icon: "info", title: "The update's start-up files are not in use", badge: "Kept",
+      badgeKind: "warn", sub: esc(u.boot_held) }));
+  }
   if (!boot || boot.ok === null) {
     bootRows.push(row({ icon: "info", title: "Boot image not checked yet",
       sub: "It is compared with the installed kernel whenever updates are checked." }));
@@ -7865,8 +8396,9 @@ PAGES["updates"] = async function () {
       sub: "postmarketOS's own packages, from its edge channel." + partial,
       end: btn("Update all", { cls: "small suggested", disabled: busy, onclick: () => guarded({ action: "sysupdate" },
         "Update " + sys.length + " system packages?",
-        "Installs the newer postmarketOS packages. Python stays at its current version, so the apps keep " +
-        "working. Takes a few minutes; restart when it finishes.", "Update") }) }));
+        "Installs the newer postmarketOS packages. The apps keep the Python and libraries they were built " +
+        "for, and the boot image is installed with the update. Takes a few minutes; this page says when " +
+        "restarting is safe.", "Update") }) }));
   } else if (u.checked_at && !u.check_ok) {
     // Nothing could be checked: not "up to date".
     sysRows.push(row({ icon: "info", title: "Could not check", sub: couldNot }));

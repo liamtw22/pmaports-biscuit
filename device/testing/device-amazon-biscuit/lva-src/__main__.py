@@ -11,7 +11,9 @@
 # Changes: device start-up and options: the wake-input AGC, command-based
 #   microphone capture and the processed microphone profile; the peripheral API
 #   moved from a TCP listener to a root-only Unix socket; device build
-#   reporting; qualification instrumentation.
+#   reporting; qualification instrumentation; the ESPHome API answering on one
+#   interface only (--bind-interface); downloaded wake words checked one by one
+#   at start-up.
 from . import qualification_v1 as _qualification_v1
 import argparse
 import asyncio
@@ -39,7 +41,7 @@ from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
 from .models import Preferences, ServerState, WakeWordType, initial_stop_word_threshold
 from .mpv_player import MpvMediaPlayer
 from .peripheral_api import LVAEvent, PeripheralAPIServer
-from .satellite import VoiceSatelliteProtocol
+from .satellite import VoiceSatelliteProtocol, find_external_wake_words
 from .util import (
     get_default_interface,
     get_default_ipv4,
@@ -84,7 +86,7 @@ def device_build(db: Path = _APK_DB, package: str = _DEVICE_PACKAGE) -> Optional
     return None
 
 
-def listening_socket(host: str, port: int) -> socket.socket:
+def listening_socket(host: str, port: int, bind_interface: Optional[str] = None) -> socket.socket:
     """Bind and listen now; asyncio starts accepting later.
 
     A connection that arrives before serving starts completes its TCP handshake
@@ -98,6 +100,12 @@ def listening_socket(host: str, port: int) -> socket.socket:
     sock = socket.socket(family, kind, proto)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if bind_interface:
+            # Only packets that arrive on this interface reach the API, whatever
+            # local address they are sent to: not the setup network, not the
+            # USB link.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                            bind_interface.encode() + b"\0")
         sock.bind(address)
         sock.listen(16)
         sock.setblocking(False)
@@ -362,6 +370,11 @@ async def main() -> None:
         "--network-interface",
         help="Network interface the application listens on (default: auto-detected by gateway)",
     )
+    parser.add_argument(
+        "--bind-interface",
+        default=None,
+        help="Answer API connections only when they arrive on this interface (default: any interface)",
+    )
     # Note that default port is also set in docker-entrypoint.sh
     parser.add_argument(
         "--port",
@@ -557,8 +570,10 @@ async def main() -> None:
     if oww_dir not in wake_word_dirs:
         wake_word_dirs.append(oww_dir)
 
-    wake_word_dirs.append(args.download_dir / "external_wake_words")
     available_wake_words = find_available_wake_words(wake_word_dirs, args.stop_model)
+    # Downloaded wake words: each file checked as the download checks it, and
+    # one that fails skipped, not fatal.
+    available_wake_words.update(find_external_wake_words(args.download_dir / "external_wake_words"))
 
     # Load preferences
     preferences_path = Path(args.preferences_file)
@@ -766,7 +781,7 @@ async def main() -> None:
             # Not serving yet: see the peripheral wait below.
             server = await loop.create_server(
                 lambda: VoiceSatelliteProtocol(state),
-                sock=listening_socket(host_ip_address, args.port),
+                sock=listening_socket(host_ip_address, args.port, args.bind_interface),
                 start_serving=False,
             )
             break  # connection successful, exit the loop

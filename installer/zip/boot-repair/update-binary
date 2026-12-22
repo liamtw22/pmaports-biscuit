@@ -1,0 +1,426 @@
+#!/sbin/sh
+# amazon-biscuit-boot-repair: make an installed postmarketOS Echo start again
+# when an update left its boot partitions and its /boot start-up files out of
+# step. The settings store and everything else stay as they are.
+#
+# Two modes:
+#   extra     (the default) for an Echo on v1.0 that stopped starting after a
+#             system update: boot_a still holds v1.0's boot image, whose first
+#             start-up stage reads /boot/initramfs-extra, but the update
+#             rewrote that file in a format the first stage cannot read. This
+#             puts back v1.0's own initramfs-extra, carried in this zip, after
+#             checking that boot_a's first stage is v1.0's.
+#   previous  for an Echo that stopped starting right after an update wrote a
+#             new boot image itself (v1.0.1 and later do). This puts back the
+#             boot image it last started from, which postmarketOS keeps on its
+#             root filesystem, and the /boot files that image was built from.
+#             If the boot partitions still hold the image those files were
+#             built from (an update stopped while it replaced /boot), only the
+#             /boot files are put back. TWRP's kernel cannot mount the root
+#             filesystem, so it is read with the zip's own reader (rfs/:
+#             e2fsprogs's debugfs), attached read-only.
+#             Chosen with: adb shell touch /tmp/biscuit-repair-previous
+#
+# What it writes:
+#   extra     /boot/initramfs-extra
+#   previous  /boot/initramfs-extra, /boot/initramfs, /boot/boot.img, boot_a
+#             and boot_b (only the /boot files when the slots hold their image)
+# The root filesystem is only read, and never mounted. Partitions 1-8,
+# recovery, persist and the partition table are not touched, and nothing is
+# formatted. Every check runs before the first write. A check that fails
+# before /boot is opened says "Nothing was changed"; after e2fsck and the
+# read-write mount of /boot, which may update its superblock, it says "No file
+# was changed". A copy of everything it replaces is kept in
+# /tmp/biscuit-boot-repair-backup: copy it off with adb pull before TWRP
+# restarts. Running it again changes nothing that is already in place.
+
+OUTFD=$2
+ZIP=$3
+WORK=/dev/tmp/biscuit
+LOG=/tmp/biscuit-boot-repair.log
+# Copies of what this zip replaces. On postmarketOS's layout TWRP has no
+# /sdcard, so they stay in /tmp, to be pulled with adb.
+OUT=/tmp/biscuit-boot-repair-backup
+# The owner creates this file to choose mode previous.
+PREVIOUS_FLAG=/tmp/biscuit-repair-previous
+MODE=extra
+[ -e $PREVIOUS_FLAG ] && MODE=previous
+# TWRP's e2fsprogs: /boot is checked with it before a file is replaced, when
+# TWRP has it.
+E2FSCK=/sbin/e2fsck
+# Anything still mounted under $WORK (a run stopped part-way, or a mount made by
+# hand in TWRP's shell) would be deleted through by the rm below.
+if grep -q " $WORK[/ ]" /proc/mounts 2>/dev/null; then
+	echo -e "ui_print (!) Something is still mounted under $WORK. Restart TWRP (adb reboot recovery), then run this zip again. Nothing was changed.\nui_print" >> /proc/self/fd/$OUTFD
+	exit 1
+fi
+rm -rf $WORK
+mkdir -p $WORK
+: > $LOG
+# TWRP's unzip ignores wildcards - it extracts nothing and still succeeds -
+# so every member is named. Each mode unpacks only what it uses: extra the
+# payload, previous the root filesystem reader.
+MEMBERS="zip.prop bin/busybox bin/biscuit-tool common/functions.sh"
+if [ $MODE = previous ]; then
+	MEMBERS="$MEMBERS rfs/bin/debugfs rfs/lib/ld-musl-armhf.so.1 rfs/lib/libblkid.so.1 rfs/lib/libcom_err.so.2 rfs/lib/libe2p.so.2 rfs/lib/libeconf.so.0 rfs/lib/libext2fs.so.2 rfs/lib/libgcc_s.so.1 rfs/lib/libss.so.2 rfs/lib/libuuid.so.1"
+else
+	MEMBERS="$MEMBERS payload/initramfs-extra-v1.0 payload/SHA256SUMS"
+fi
+ok=1
+unzip -o "$ZIP" $MEMBERS -d $WORK >> $LOG 2>&1 || ok=0
+for f in $MEMBERS; do [ -s $WORK/$f ] || ok=0; done
+[ $ok = 1 ] || { echo -e "ui_print (!) Could not unpack the zip\nui_print" >> /proc/self/fd/$OUTFD; exit 1; }
+chmod 755 $WORK/bin/*
+[ $MODE = extra ] || chmod 755 $WORK/rfs/bin/debugfs $WORK/rfs/lib/ld-musl-armhf.so.1
+. $WORK/common/functions.sh
+fix_outfd
+
+banner
+# Which mode runs, and why.
+case $MODE in
+	previous)
+		ui_print "Mode previous ($PREVIOUS_FLAG exists): puts back the boot image this Echo last started from."
+		ui_print "For mode extra instead: adb shell rm $PREVIOUS_FLAG, then run this zip again." ;;
+	*)
+		ui_print "Mode extra (the default: $PREVIOUS_FLAG does not exist): puts back v1.0's /boot/initramfs-extra." ;;
+esac
+check_device
+read_layout
+[ "$KIND" = v2_merged_geometry ] ||
+	abort "postmarketOS is not installed here (the layout is '$KIND'). Nothing was changed."
+# sha256 of init_functions.sh in v1.0's first start-up stage (the initramfs
+# inside the boot image). It is the same on every v1.0 Echo. The initramfs as
+# a whole is not: the install adds each Echo's own firmware to it.
+V10_STAGE1=622432907c827b8425b434f1921dc4ddee8ee49e4f90fd037c3eb3c9101a71c5
+# Where postmarketOS's image puts /boot (ext2, pmOS_boot) and / (ext4,
+# pmOS_root) inside userdata, in bytes. Both are below 2 GiB, which TWRP's
+# 32-bit tools need.
+NESTED_BOOT=1048576
+NESTED_ROOT=127926272
+USERDATA=$(by_name userdata) || abort "No userdata partition. Nothing was changed."
+# The boot slots are read and written at the sectors read_layout checked.
+set -- $(prefix_range boot_a)
+A_FIRST=$1
+SLOT_SECTORS=$(($2 - $1 + 1))
+unmount_all
+mkdir -p $OUT $WORK/s1 $WORK/boot
+# Said when /boot could not be unmounted: it stays mounted until TWRP restarts.
+STUCK="/boot could not be unmounted and is still mounted at $WORK/boot. Restart TWRP before anything else (adb reboot recovery), then run this zip again."
+
+le32() { $BB dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | $BB od -An -tu4 | tr -d ' '; }
+# A kernel boot image as LK needs it: Android header, 2048-byte pages, MediaTek KERNEL header.
+is_kernel_image() {   # FILE
+	[ "$($BB dd if="$1" bs=8 count=1 2>/dev/null)" = "ANDROID!" ] &&
+	[ "$(le32 "$1" 36)" = 2048 ] &&
+	[ "$($BB dd if="$1" bs=1 skip=2048 count=4 2>/dev/null | $BB od -An -tx1 | tr -d ' ')" = 88168858 ]
+}
+# How much of a boot partition its image is, from the header alone, as
+# biscuit-boot-update's image_length() reads it: the 2048-byte header page and
+# the kernel, ramdisk and second stage, each padded to 2048 bytes. Prints the
+# byte count, or returns 1 when the header claims more than a boot partition
+# (16 MiB) holds; each size is checked before any sum, as the shell counts in
+# 32 bits.
+image_length() {   # FILE
+	[ "$($BB dd if="$1" bs=8 count=1 2>/dev/null)" = "ANDROID!" ] && [ "$(le32 "$1" 36)" = 2048 ] || return 1
+	set -- $(le32 "$1" 8) $(le32 "$1" 16) $(le32 "$1" 24)
+	[ $# = 3 ] || return 1
+	for v in "$@"; do
+		case $v in ''|*[!0-9]*) return 1 ;; esac
+		[ ${#v} -le 8 ] && [ "$v" -le 16777216 ] || return 1
+	done
+	n=$((2048 + ($1 + 2047) / 2048 * 2048 + ($2 + 2047) / 2048 * 2048 + ($3 + 2047) / 2048 * 2048))
+	[ $n -le 16777216 ] || return 1
+	echo $n
+}
+# sha256 of stage 1's init_functions.sh in a boot image: the ramdisk's first gzip member.
+stage1_sha() {   # FILE
+	k=$(le32 "$1" 8); r=$(le32 "$1" 16)
+	rm -rf $WORK/s1; mkdir -p $WORK/s1
+	$BB dd if="$1" bs=2048 skip=$((1 + (k + 2047) / 2048)) count=$(((r + 2047) / 2048)) 2>/dev/null |
+		$BB head -c "$r" | $BB gzip -dc 2>/dev/null | (cd $WORK/s1 && $BB cpio -i -d 2>/dev/null)
+	[ -f $WORK/s1/init_functions.sh ] && sha_of_file $WORK/s1/init_functions.sh
+}
+# A device node for the loop device busybox names. busybox names /dev/loopN
+# (or /dev/loop/N), which TWRP may not have: it keeps them as /dev/block/loopN.
+# Without either, one is made in $WORK from the numbers the kernel gives in
+# /sys/block/loopN/dev. Prints the node, or returns 1.
+loop_node() {   # NAME
+	[ -b "$1" ] && { echo "$1"; return 0; }
+	n=${1##*loop}
+	n=${n#/}
+	case $n in ''|*[!0-9]*) return 1 ;; esac
+	[ -b /dev/block/loop$n ] && { echo /dev/block/loop$n; return 0; }
+	[ -b $WORK/loop$n ] && { echo $WORK/loop$n; return 0; }
+	mm=$(cat /sys/block/loop$n/dev 2>/dev/null)
+	case $mm in
+		*[!0-9:]*|*:*:*|:*|*:) return 1 ;;
+		*:*) ;;
+		*) return 1 ;;
+	esac
+	$BB mknod $WORK/loop$n b ${mm%:*} ${mm#*:} 2>/dev/null && [ -b $WORK/loop$n ] || return 1
+	echo $WORK/loop$n
+}
+# Attach a nested filesystem of userdata read-write or read-only and check its
+# label. Prints the loop device. It runs inside $(...), where abort would only
+# leave the subshell, so it returns 1 and leaves the reason in $WORK/why.
+attach() {   # OFFSET LABEL [ro]
+	F=$($BB losetup -f) || { echo "No free loop device." > $WORK/why; return 1; }
+	L=$(loop_node "$F") || { echo "Could not attach $2: this recovery has no device node for $F." > $WORK/why; return 1; }
+	$BB losetup ${3:+-r} -o "$1" "$L" "$USERDATA" || { echo "Could not attach $2." > $WORK/why; return 1; }
+	lab=$($BB blkid "$L" | sed -n 's/.*LABEL="\([^"]*\)".*/\1/p')
+	[ "$lab" = "$2" ] || { $BB losetup -d "$L"; echo "userdata does not hold $2 where v1.0 put it (found '$lab')." > $WORK/why; return 1; }
+	echo "$L"
+}
+# Attach, check and mount /boot read-write at $WORK/boot. Sets LB. From
+# e2fsck on, /boot's superblock may have been written, so a stop says "No
+# file was changed" rather than "Nothing was changed".
+mount_boot() {
+	LB=$(attach $NESTED_BOOT pmOS_boot) || abort "$(cat $WORK/why) Nothing was changed."
+	if [ -x $E2FSCK ]; then
+		$E2FSCK -fp "$LB" >> $LOG 2>&1
+		rc=$?
+		[ $rc -lt 4 ] || { $BB losetup -d "$LB"; abort "/boot has errors e2fsck could not fix (exit $rc). No file was replaced."; }
+	else
+		ui_print "(/boot was not checked for errors: this TWRP has no $E2FSCK)"
+	fi
+	mount -t ext2 "$LB" $WORK/boot || { $BB losetup -d "$LB"; abort "Could not mount /boot. No file was changed."; }
+}
+# Unmount /boot, detach its loop device and write everything out. busybox's
+# umount leaves the loop device attached and TWRP's own frees it, so the
+# detach's complaint about a device already free is not shown. When /boot
+# cannot be unmounted, it and its loop device stay as they are, and the zip
+# stops and says so, after DONE (what this run did).
+release_boot() {   # DONE
+	umount $WORK/boot || { sync; abort "$1 $STUCK"; }
+	$BB losetup -d "$LB" 2>/dev/null
+	sync
+}
+# Stop with /boot unmounted and its loop device detached, or say that /boot
+# could not be unmounted.
+give_up() {   # MESSAGE
+	release_boot "$1"
+	abort "$1"
+}
+# Keep a copy of a file about to be replaced in $OUT, and check it. A copy
+# from an earlier run in this TWRP session is never overwritten: it may be
+# the only copy of the original, so the next free name is used.
+keep() {   # FILE NAME
+	n=$OUT/$2.before
+	i=1
+	while [ -e "$n" ]; do i=$((i + 1)); n=$OUT/$2.before-$i; done
+	cp "$1" "$n" && [ "$(sha_of_file "$n")" = "$(sha_of_file "$1")" ]
+}
+# Replace one file in the mounted /boot and read it back. The new file is
+# written beside the old one and renamed over it, so /boot never holds a
+# half-written file under the real name.
+put() {   # SRC NAME
+	{ cp "$1" "$WORK/boot/$2.tmp" && sync; } ||
+		{ rm -f "$WORK/boot/$2.tmp"; give_up "Could not write $2 (the old one is still in place)."; }
+	[ "$(sha_of_file "$WORK/boot/$2.tmp")" = "$(sha_of_file "$1")" ] ||
+		{ rm -f "$WORK/boot/$2.tmp"; give_up "$2 did not copy correctly (the old one is still in place)."; }
+	mv "$WORK/boot/$2.tmp" "$WORK/boot/$2" && sync
+	[ "$(sha_of_file "$WORK/boot/$2")" = "$(sha_of_file "$1")" ] || give_up "$2 did not read back correctly."
+}
+
+read_range $WORK/boot_a.img $A_FIRST $SLOT_SECTORS
+is_kernel_image $WORK/boot_a.img || abort "boot_a does not hold a kernel image. Nothing was changed."
+S1=$(stage1_sha $WORK/boot_a.img)
+ui_print "boot_a: stage 1 $(echo "${S1:-unreadable}" | cut -c1-12)"
+# boot_b only for the record: both slots are written together, so it differs
+# only after a write that stopped part-way or one made by hand.
+set -- $(prefix_range boot_b)
+read_range $WORK/boot_b.img $1 $(($2 - $1 + 1))
+S1B=$(stage1_sha $WORK/boot_b.img)
+rm -f $WORK/boot_b.img
+ui_print "boot_b: stage 1 $(echo "${S1B:-unreadable}" | cut -c1-12)"
+
+if [ $MODE = extra ]; then
+	# --- mode extra -------------------------------------------------------------
+	[ "$S1" = "$V10_STAGE1" ] ||
+		abort "boot_a does not hold v1.0's start-up program, so v1.0's initramfs-extra would not match it. Nothing was changed. If this Echo stopped right after an update from v1.0.1 or later, run: adb shell touch /tmp/biscuit-repair-previous, then this zip again."
+	want=$(sed -n 's/^initramfs-extra-v1.0 \([0-9a-f]*\) .*/\1/p' $WORK/payload/SHA256SUMS)
+	[ -n "$want" ] && [ "$(sha_of_file $WORK/payload/initramfs-extra-v1.0)" = "$want" ] ||
+		abort "The zip is corrupt. Download it again. Nothing was changed."
+	mount_boot
+	E=$WORK/boot/initramfs-extra
+	if [ -f $E ] && [ "$(sha_of_file $E)" = "$want" ]; then
+		release_boot "/boot already holds v1.0's initramfs-extra. No file was changed."
+		ui_print "/boot already holds v1.0's initramfs-extra. No file was changed."
+		ui_print "Restart with: adb reboot. If the Echo still does not start, post /tmp/biscuit-boot-repair.txt on issue #1."
+		exit 0
+	fi
+	if [ -f $E ]; then
+		ui_print "/boot/initramfs-extra was $(sha_of_file $E | cut -c1-12), starts $($BB od -An -tx1 -N4 $E)"
+		keep $E initramfs-extra || give_up "Could not keep a copy of /boot/initramfs-extra in $OUT. No file was changed."
+	else
+		ui_print "/boot has no initramfs-extra."
+	fi
+	put $WORK/payload/initramfs-extra-v1.0 initramfs-extra
+	release_boot "Put back v1.0's initramfs-extra. The replaced file is in $OUT (adb pull $OUT)."
+	ui_print "Put back v1.0's initramfs-extra. The replaced file is in $OUT (adb pull $OUT)."
+	[ "$S1B" = "$S1" ] ||
+		ui_print "(!) boot_b holds another start-up program than boot_a. This repairs what boot_a starts; if the Echo still does not start, post /tmp/biscuit-boot-repair.txt on issue #1."
+	ui_print "Restart with: adb reboot. Then open the settings page, Updates, Check, and Update."
+	exit 0
+fi
+
+# --- mode previous: put back the image this Echo last started from ------------
+# What biscuit-boot-update keeps on the root filesystem: boot-installed.json,
+# the record of the last install (its "sha256", "previous_sha256" and, after a
+# Put back on the settings page, "rolled_back"); boot-previous.img, the image
+# the Echo started from before it; and boot-good/, the /boot set that image
+# was built from, with its manifest.
+S=/var/lib/biscuit
+# The reader: musl's loader runs debugfs with the libraries beside it. It
+# reads the root through its loop device, attached read-only, so the kernel
+# refuses any write. debugfs exits 0 even when a file cannot be read: a file
+# counts only through the checks below.
+RFS="$WORK/rfs/lib/ld-musl-armhf.so.1 --library-path $WORK/rfs/lib $WORK/rfs/bin/debugfs -c"
+# A file the reader left empty or did not write.
+unreadable() {   # NAME
+	abort "$S/$1 could not be read from the root filesystem (see the log). Nothing was changed."
+}
+# The bytes biscuit-boot-update compares: what current() reads from boot_a
+# (the image, by its header's length), as status() and the record hash it.
+n=$(image_length $WORK/boot_a.img) ||
+	abort "boot_a's image header claims more than a boot partition holds. Nothing was changed."
+cur=$($BB dd if=$WORK/boot_a.img bs=512 count=$((n / 512)) 2>/dev/null | $BB sha256sum | cut -d' ' -f1)
+rm -f $WORK/boot_a.img
+LR=$(attach $NESTED_ROOT pmOS_root ro) || abort "$(cat $WORK/why) Nothing was changed."
+mkdir -p $WORK/good
+$RFS -R features "$LR" > $WORK/features 2>> $LOG
+for f in boot-installed.json boot-previous.img; do
+	$RFS -R "dump $S/$f $WORK/$f" "$LR" >> $LOG 2>&1
+done
+for f in manifest.json initramfs-extra initramfs boot.img; do
+	$RFS -R "dump $S/boot-good/$f $WORK/good/$f" "$LR" >> $LOG 2>&1
+done
+# The kernel releases whose modules the root holds (for the check below).
+for d in /lib/modules /usr/lib/modules; do
+	$RFS -R "ls -p $d" "$LR" >> $WORK/modules 2>> $LOG
+done
+$BB losetup -d "$LR" 2>/dev/null
+cat $WORK/features >> $LOG
+grep -q needs_recovery $WORK/features &&
+	ui_print "(The root filesystem was not shut down cleanly. Its journal is not replayed here: the files are read as they were last written out, which can be older than what the Echo wrote in its last seconds.)"
+
+same() { [ -n "$1" ] && [ "$1" = "$2" ]; }
+J=$WORK/boot-installed.json
+[ -s $J ] || unreadable boot-installed.json
+# The record's own "sha256", not the one inside "rolled_back" or "damaged".
+rec=$(sed -e 's/"rolled_back": {"sha256"/"rolled_back": {"x"/' -e 's/"damaged": {"sha256"/"damaged": {"x"/' $J |
+	sed -n 's/.*"sha256": "\([0-9a-f]*\)".*/\1/p')
+rolled=$(sed -n 's/.*"rolled_back": {"sha256": "\([0-9a-f]*\)".*/\1/p' $J)
+prev=$(sed -n 's/.*"previous_sha256": "\([0-9a-f]*\)".*/\1/p' $J)
+echo "boot_a's image: $cur ($n bytes); record: ${rec:-none}, put back: ${rolled:-none}, previous: ${prev:-none}" >> $LOG
+# The record must describe what boot_a holds now: the image it installed, the
+# one a Put back wrote, or the previous one (an earlier run of this mode). A
+# power cut can leave the root filesystem's last written-out state older than
+# the boot partitions; its previous image would then be two versions back.
+same "$cur" "$rec" || same "$cur" "$rolled" || same "$cur" "$prev" ||
+	abort "The saved records describe an older install than the boot partitions hold. Nothing was changed."
+M=$WORK/good/manifest.json
+P=$WORK/boot-previous.img
+ms=$(sed -n 's/.*"slot_sha256": "\([0-9a-f]*\)".*/\1/p' $M 2>/dev/null)
+echo "saved set built: ${ms:-none}" >> $LOG
+if same "$ms" "$cur" && ! same "$ms" "$prev"; then
+	# The boot partitions hold the image the saved set was built from (an
+	# update stopped while it replaced /boot): only /boot is put back.
+	only_files=1
+	ui_print "The boot partitions hold the image the saved start-up files were built from ($(echo $cur | cut -c1-12)): only /boot is put back."
+	# boot_b is not written here: say so when it holds another image.
+	set -- $(prefix_range boot_b)
+	[ "$(sha_of_range $1 $((n / 512)))" = "$cur" ] ||
+		ui_print "(!) boot_b holds another start-up program than boot_a. This repairs what boot_a starts; if the Echo still does not start, post /tmp/biscuit-boot-repair.txt on issue #1."
+else
+	only_files=0
+	# On an Echo whose boot_a still starts v1.0's first stage, mode extra is the repair.
+	noprev="No checked previous boot image on this Echo. Nothing was changed."
+	[ "$S1" = "$V10_STAGE1" ] &&
+		noprev="$noprev boot_a holds v1.0's start-up program, which mode extra repairs: adb shell rm $PREVIOUS_FLAG, then run this zip again."
+	[ -n "$prev" ] || abort "$noprev"
+	[ -s $P ] || unreadable boot-previous.img
+	[ "$(sha_of_file $P)" = "$prev" ] || abort "$noprev"
+	is_kernel_image $P || abort "The previous image is not a kernel image. Nothing was changed."
+	size=$($BB stat -c %s $P)
+	[ $((size % 512)) = 0 ] && [ $((size / 512)) -le $SLOT_SECTORS ] ||
+		abort "The previous image does not fit a boot partition. Nothing was changed."
+	[ -s $M ] || unreadable boot-good/manifest.json
+	same "$ms" "$prev" || abort "The saved start-up files do not belong to the previous image. Nothing was changed."
+	ui_print "previous boot image $(echo $prev | cut -c1-12)"
+fi
+for f in initramfs-extra initramfs boot.img; do
+	[ -s $WORK/good/$f ] || unreadable boot-good/$f
+	h=$(sed -n "s/.*\"$f\": \"\([0-9a-f]*\)\".*/\1/p" $M)
+	[ -n "$h" ] && [ "$(sha_of_file $WORK/good/$f)" = "$h" ] || abort "The saved $f is damaged. Nothing was changed."
+done
+# After a kernel update the root may no longer hold the modules of the kernel
+# put back (the Wi-Fi driver among them). The saved initramfs names its
+# kernel's release in its module folder.
+krel=$($BB gzip -dc $WORK/good/initramfs 2>/dev/null | $BB cpio -t 2>/dev/null |
+	sed -n 's#^\(\./\)\{0,1\}\(usr/\)\{0,1\}lib/modules/\([^/][^/]*\)$#\3#p' | head -n 1)
+if [ -z "$krel" ]; then
+	echo "(the saved initramfs names no kernel release)" >> $LOG
+elif ! grep -q '/\.//$' $WORK/modules 2>/dev/null; then
+	echo "(the root's module folders could not be listed)" >> $LOG
+elif ! grep -qF "/$krel//" $WORK/modules; then
+	ui_print "(!) The root filesystem has no modules for the kernel being put back ($krel): the Echo may start without Wi-Fi or sound. Going on; report it on issue #1."
+fi
+
+# What is already in place is left alone, so a second run changes nothing.
+# Everything that will be replaced is copied to $OUT before the first write.
+slots=
+[ $only_files = 1 ] || for slot in boot_a boot_b; do
+	set -- $(prefix_range $slot)
+	[ "$(sha_of_range $1 $((size / 512)))" = "$prev" ] && continue
+	read_range $WORK/$slot.now $1 $SLOT_SECTORS
+	keep $WORK/$slot.now $slot || abort "Could not keep a copy of $slot in $OUT. Nothing was changed."
+	rm -f $WORK/$slot.now
+	slots="$slots $slot"
+done
+mount_boot
+files=
+for f in initramfs-extra initramfs boot.img; do
+	[ -f $WORK/boot/$f ] && [ "$(sha_of_file $WORK/boot/$f)" = "$(sha_of_file $WORK/good/$f)" ] && continue
+	if [ -f $WORK/boot/$f ]; then
+		keep $WORK/boot/$f $f || give_up "Could not keep a copy of /boot/$f in $OUT. No file was changed."
+	fi
+	files="$files $f"
+done
+if [ -z "$slots$files" ]; then
+	if [ $only_files = 1 ]; then
+		said="/boot already holds the start-up files of the image in the boot partitions. No file was changed."
+	else
+		said="The boot partitions and /boot already hold the previous image and its files. No file was changed."
+	fi
+	release_boot "$said"
+	ui_print "$said"
+	ui_print "Restart with: adb reboot. If the Echo still does not start, post /tmp/biscuit-boot-repair.txt on issue #1."
+	exit 0
+fi
+ui_print "Putting back:$files$slots. Do not unplug the Echo."
+# /boot first: if this stops half-way, the slots still hold the image that did not start, and running it again finishes.
+for f in $files; do put $WORK/good/$f $f; done
+if [ -n "$slots" ]; then
+	release_boot "/boot holds the previous start-up files now; the boot partitions were not written yet."
+	[ -z "$files" ] || ui_print "/boot holds the previous start-up files now."
+	# A rerun accepts boot_a only as the record's image or the previous one,
+	# so a write of boot_a that stopped part-way cannot be finished by it.
+	ui_print "Writing the boot partitions. If this stops with an error while boot_b is written, run this zip again: it finishes it."
+	ui_print "If it stops while boot_a is written, this zip cannot finish it: keep TWRP running, copy off $OUT (adb pull $OUT) and post /tmp/biscuit-boot-repair.txt on issue #1."
+else
+	release_boot "Put back the start-up files. The replaced ones are in $OUT (adb pull $OUT)."
+fi
+for slot in $slots; do
+	ui_print "Writing $slot."
+	set -- $(prefix_range $slot)
+	write_range $P $1
+done
+sync
+if [ $only_files = 1 ]; then
+	ui_print "Put back the start-up files the image in the boot partitions was built from. The replaced ones are in $OUT (adb pull $OUT)."
+else
+	ui_print "Put back the boot image this Echo last started from, and its start-up files. The replaced ones are in $OUT (adb pull $OUT)."
+fi
+ui_print "Restart with: adb reboot. Do not install updates until the cause is known: report it on issue #1."
+exit 0

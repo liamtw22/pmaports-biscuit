@@ -1,0 +1,84 @@
+#!/bin/sh
+# boot-deploy hook: the last moment before /boot is rewritten.
+#
+# boot-deploy (set -eu) runs /usr/share/boot-deploy/hooks/* and then
+# /etc/boot-deploy/hooks/*, each as `sh HOOK`, before it appends the dtb, adds
+# the MediaTek header, builds boot.img or copies anything into /boot. A hook
+# that exits non-zero stops boot-deploy there: /boot is not touched, the
+# mkinitfs trigger fails, and apk reports that and installs everything else.
+#
+# This refuses start-up files this Echo cannot start from, so that /boot keeps
+# matching the boot partitions (issue #1):
+#   - a boot-deploy without the MediaTek header fix (base-pmaports/0002);
+#   - an initramfs or initramfs-extra that is not gzip: stage 1 unpacks the
+#     extra with `gzip -d | cpio` and has no zstd;
+#   - an initramfs without init, or an initramfs-extra without init_2nd.sh.
+# It looks at what boot-deploy is about to install, in its work directory,
+# rather than at deviceinfo: mkinitfs 2.12 ignores
+# deviceinfo_initfs_extra_compression.
+#
+# Before boot-deploy may write, it saves the /boot set the boot partitions
+# were built from (biscuit-boot-update save-good). The apk commit hook
+# biscuit-boot-sync puts that set back if the new boot image cannot be
+# installed.
+#
+# Only on the Echo: pmbootstrap runs mkinitfs when it builds an image.
+[ -e /in-pmbootstrap ] && exit 0
+grep -qs 'amazon,biscuit' /sys/firmware/devicetree/base/compatible ||
+	grep -qs 'amazon,biscuit' /proc/device-tree/compatible || exit 0
+
+LOG=/var/log/biscuit-boot-sync.log
+HELD=/var/lib/biscuit/boot-held
+FUNCS=/usr/share/boot-deploy/boot-deploy-functions.sh
+
+say() {
+	echo "$(date '+%Y-%m-%d %H:%M:%S') guard: $*" >> "$LOG"
+	echo "biscuit-guard: $*"
+}
+
+# Refusing leaves /boot as it is, which still matches the boot partitions, so a
+# restart is safe; the note says why the update's start-up files are not used.
+refuse() {
+	say "refused: $*"
+	mkdir -p /var/lib/biscuit
+	printf 'The new start-up files were not installed: %s. This Echo still starts from the previous ones.\n' \
+		"$*" > "$HELD.tmp" && mv "$HELD.tmp" "$HELD"
+	exit 1
+}
+
+grep -qF '_kernel="${_kernel}-dtb"' "$FUNCS" 2>/dev/null ||
+	refuse "boot-deploy has no MediaTek header fix"
+
+# boot-deploy's own arguments (-d WORKDIR, -i INITRAMFS, then the extra files):
+# boot-deploy is this hook's parent.
+wd="" initfs=initramfs prev=""
+for a in $(tr '\0' '\n' < "/proc/$PPID/cmdline" 2>/dev/null); do
+	case "$prev" in
+	-d) wd=$a ;;
+	-i) initfs=$a ;;
+	esac
+	prev=$a
+done
+[ -n "$wd" ] && [ -d "$wd" ] || refuse "boot-deploy's work directory could not be found"
+
+magic() { od -An -tx1 -N2 "$1" 2>/dev/null | tr -d ' \n'; }
+
+for f in "$initfs" initramfs-extra; do
+	[ -f "$wd/$f" ] || refuse "$f is missing from boot-deploy's work directory"
+	m=$(magic "$wd/$f")
+	[ "$m" = 1f8b ] || refuse "$f is not gzip (it starts ${m:-empty})"
+	gzip -dc "$wd/$f" > /dev/null 2>&1 || refuse "$f does not inflate"
+done
+gzip -dc "$wd/$initfs" | cpio -t 2>/dev/null | grep -qxE '(\./)?init' ||
+	refuse "the initramfs has no init"
+gzip -dc "$wd/initramfs-extra" | cpio -t 2>/dev/null | grep -qxE '(\./)?init_2nd\.sh' ||
+	refuse "initramfs-extra has no init_2nd.sh"
+
+if out=$(/usr/bin/biscuit-boot-update save-good 2>&1); then
+	say "$out"
+else
+	say "could not save the current /boot set: $out"
+fi
+rm -f "$HELD"
+say "passed: $initfs and initramfs-extra are gzip and complete, boot-deploy has the MediaTek fix"
+exit 0
