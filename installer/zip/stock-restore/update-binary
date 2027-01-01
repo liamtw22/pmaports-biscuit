@@ -2,15 +2,23 @@
 # amazon-biscuit-stock-restore: take an Echo back from postmarketOS to Fire OS 6.
 #
 # Restores, from this Echo's backup (made by amazon-biscuit-backup):
-#   the stock amonet v2 partition table (system_a, system_b, cache, userdata)
 #   persist, boot_a, boot_b and misc as they were before postmarketOS
+#   the stock amonet v2 partition table (system_a, system_b, cache, userdata)
 # and clears system_a, system_b, cache and userdata. Fire OS itself is then
 # installed the way amonet's own guide does it, from Amazon's Fire OS 6 update
 # (the steps are printed at the end). amonet's bootloaders, kaeru and TWRP are
 # left as they are, so the Echo stays unlocked.
 #
+# It can be stopped at any point and run again. Partitions 1-12 lie at the
+# same sectors in both layouts, so they are written first, then the clearing,
+# and the partition table last: until it is written the layout still reads as
+# postmarketOS's and a second run starts over; once it is, nothing is left.
+# The one exception is a cut between the table's two copies (milliseconds):
+# no zip reads that table, and INSTALL.md's last resort repairs it.
+#
 # On postmarketOS's layout TWRP has no /sdcard, so push the backup first:
-#   adb push biscuit-backup/<serial> /tmp/biscuit-backup/<serial>
+#   adb shell mkdir -p /tmp/biscuit-backup
+#   adb push biscuit-backup/<serial> /tmp/biscuit-backup/
 
 OUTFD=$2
 ZIP=$3
@@ -22,11 +30,12 @@ mkdir -p $WORK
 # TWRP's unzip ignores wildcards - it extracts nothing and still succeeds -
 # so every member is named.
 ok=1
-unzip -o "$ZIP" zip.prop bin/busybox bin/biscuit-tool common/functions.sh -d $WORK >> $LOG 2>&1 || ok=0
-for f in zip.prop bin/busybox bin/biscuit-tool common/functions.sh; do [ -s $WORK/$f ] || ok=0; done
+unzip -o "$ZIP" zip.prop bin/busybox bin/biscuit-tool common/functions.sh common/disk-safe.sh -d $WORK >> $LOG 2>&1 || ok=0
+for f in zip.prop bin/busybox bin/biscuit-tool common/functions.sh common/disk-safe.sh; do [ -s $WORK/$f ] || ok=0; done
 [ $ok = 1 ] || { echo -e "ui_print (!) Could not unpack the zip\nui_print" >> /proc/self/fd/$OUTFD; exit 1; }
 chmod 755 $WORK/bin/*
 . $WORK/common/functions.sh
+. $WORK/common/disk-safe.sh
 fix_outfd
 
 banner
@@ -34,16 +43,31 @@ check_device
 read_layout
 case "$KIND" in
 	v2_merged_geometry|v2_merged_without_stubs) ;;
-	v2_stock_geometry) abort "This Echo already has the stock layout. Install Fire OS 6 with amonet's guide." ;;
+	# Finished already, or cut by an older zip: the backup says which, below.
+	v2_stock_geometry) ;;
 	*) abort "The partition table is '$KIND'; not restoring over an unknown layout." ;;
 esac
 
-BACKUP=$(find_backup) ||
-	abort "No backup in /tmp. Push it first: adb push biscuit-backup/$SERIAL /tmp/biscuit-backup/$SERIAL"
+if ! BACKUP=$(find_backup); then
+	[ "$KIND" = v2_stock_geometry ] &&
+		abort "This Echo already has the stock layout. Install Fire OS 6 with amonet's guide. (To check what an earlier stock-restore left, push the backup and run this again.)"
+	abort "No backup in /tmp. Push it first: adb shell mkdir -p /tmp/biscuit-backup, then adb push biscuit-backup/$SERIAL /tmp/biscuit-backup/"
+fi
 ui_print "Checking the backup in $BACKUP ..."
 verify_backup "$BACKUP"
+# Each raw image exactly the size of what it is written over: a longer one
+# would run into the next partition, and one that is not whole sectors would
+# stop every run part-way.
 for f in gpt-head.bin gpt-tail.bin persist.img boot_a.img boot_b.img misc.img; do
 	[ -f "$BACKUP/raw/$f" ] || abort "The backup has no raw/$f."
+	case $f in
+		gpt-head.bin) what="the partition table's copy at the start of the eMMC"; set -- 0 33 ;;
+		gpt-tail.bin) what="the partition table's copy at the end of the eMMC"; set -- 0 32 ;;
+		*) what=${f%.img}; set -- $(prefix_range $what) ;;
+	esac
+	size=$($BB stat -c %s "$BACKUP/raw/$f")
+	[ $((size % 512)) = 0 ] && [ $((size / 512)) = $(($2 - $1 + 1)) ] ||
+		abort "The backup's raw/$f is not the size of $what ($(($2 - $1 + 1)) sectors). Nothing was changed."
 done
 
 # The saved table must be the stock one, and for a disk of exactly this size.
@@ -59,16 +83,14 @@ case "$saved" in
 	*) abort "The backed-up table is not the stock layout for this disk ($saved)." ;;
 esac
 
-ui_print " "
-ui_print "Restoring the stock layout. Do not unplug the Echo."
-unmount_all
-write_range "$BACKUP/raw/gpt-tail.bin" $((TOTAL - 33))
-write_range "$BACKUP/raw/gpt-head.bin" 0
-sync
-read_layout
-[ "$KIND" = v2_stock_geometry ] || abort "The partition table reads back as '$KIND'."
-$BB blockdev --rereadpt $DISK >> $LOG 2>&1
+# The stock layout already: say what is left, and stop.
+[ "$KIND" = v2_stock_geometry ] && stock_left "$BACKUP"
 
+ui_print " "
+# A zip cannot ask; it says so before it writes anything.
+ui_print "This erases postmarketOS and all it keeps: settings, Wi-Fi, keys, Home Assistant pairing."
+ui_print "Restoring the stock layout. Do not unplug the Echo; if it is cut, run this again."
+unmount_all
 for name in persist boot_a boot_b misc; do
 	ui_print "Restoring $name ..."
 	set -- $(prefix_range $name)
@@ -76,28 +98,20 @@ for name in persist boot_a boot_b misc; do
 done
 
 ui_print "Clearing system, cache and userdata (about 3 minutes) ..."
-span=$((LAST + 1 - MERGED_FIRST))
-mib=$((span / 2048))
-$BB dd if=/dev/zero of=$DISK bs=1048576 seek=$((MERGED_FIRST / 2048)) count=$mib conv=notrunc,fsync 2>>$LOG ||
-	abort "Could not clear the old postmarketOS area."
-rest=$((span - mib * 2048))
-[ $rest = 0 ] || $BB dd if=/dev/zero of=$DISK bs=512 seek=$((MERGED_FIRST + mib * 2048)) count=$rest conv=notrunc,fsync 2>>$LOG
+zero_range $MERGED_FIRST $LAST
 sync
+
+# Last, the table: its backup copy, then the primary, one right after the
+# other, because no zip reads a disk whose two copies differ.
+ui_print "Writing the stock partition table ..."
+write_range "$BACKUP/raw/gpt-tail.bin" $((TOTAL - 33))
+write_range "$BACKUP/raw/gpt-head.bin" 0
+sync
+read_layout
+[ "$KIND" = v2_stock_geometry ] || abort "The partition table reads back as '$KIND'."
+$BB blockdev --rereadpt $DISK >> $LOG 2>&1
 
 ui_print " "
 ui_print "The stock layout and this Echo's own partitions are back."
-# userdata is now zeroes: it has no filesystem, so TWRP has no /sdcard until
-# "format data" makes one ("wipe data" expects one it can mount). The update
-# goes to /tmp, which a restart of TWRP empties, so it is pushed each time.
-ui_print "Now install Fire OS 6 as amonet's guide does, from Amazon's update:"
-ui_print "  adb reboot recovery"
-ui_print "  adb shell twrp wipe cache"
-ui_print "  adb shell twrp format data"
-ui_print "  adb push update-kindle-biscuit_<version>.bin /tmp/update.zip"
-ui_print "  adb shell twrp install /tmp/update.zip"
-ui_print "  adb reboot recovery"
-ui_print "  adb push update-kindle-biscuit_<version>.bin /tmp/update.zip"
-ui_print "  adb shell twrp install /tmp/update.zip"
-ui_print "  adb reboot"
-ui_print "(Twice, because the Echo has two system slots.)"
+fireos_steps
 exit 0

@@ -25,4 +25,146 @@ if [ -d /boot ] && grep -q " /boot .*[( ,]ro[, )]" /proc/mounts 2>/dev/null; the
 		echo "==> WARNING: could not remount /boot rw; the kernel will not update" >&2
 	fi
 fi
+
+# Keep the modules of the kernel release this upgrade replaces.
+#
+# A put-back of the previous boot image (the settings page's "Put back", or the
+# repair zip's mode previous) starts the previous kernel, and that kernel needs
+# its own /lib/modules/<release>: the Wi-Fi driver is a module. When the release
+# changes, apk removes the old package's files and kmod's trigger removes what
+# depmod made, so nothing of the old set was left (k245 replay, section 8).
+#
+# Here, before apk changes any file, and only when the release changes:
+# 1. remove every module directory that no package owns and that is neither
+#    the running kernel's nor the release about to be replaced, so that one
+#    previous set is kept and not one per update;
+# 2. set the release about to be replaced aside, with hard links (no space is
+#    used until apk deletes the originals), into /lib/modules/.$_tag-keep.
+# The post-upgrade script puts it back under its own name once apk has
+# replaced the files. It has its modules.order, so kmod's trigger, which runs
+# after the package scripts, runs depmod for it instead of deleting it. From
+# then on the files belong to no package; the next update that changes the
+# release removes them in step 1.
+#
+# This must never fail an upgrade: every step is guarded and the script ends
+# with exit 0. A copy that an interrupted upgrade left behind is dealt with
+# first, by the same code the post-upgrade script runs (keep_settle).
+#
+# BISCUIT_KMOD_ROOT is for the host test (module-keep-test.sh) only; it is
+# empty on the device.
+_r=${BISCUIT_KMOD_ROOT-}
+_tag=linux-amazon-biscuit
+
+# >>> shared with linux-amazon-biscuit.post-upgrade: keep the two identical
+keep_log() {
+	command -v logger >/dev/null 2>&1 && logger -t "$_tag" "$*" 2>/dev/null
+	return 0
+}
+
+# The real modules directory (/lib is a link to usr/lib on this device), or
+# nothing if it is not one.
+keep_moddir() {
+	_d=$(cd -P "$_r/lib/modules" 2>/dev/null && pwd -P) || return 1
+	case $_d in
+	"$_r"/lib/modules|"$_r"/*/lib/modules) echo "$_d" ;;
+	*) return 1 ;;
+	esac
+}
+
+# A copy in the keep directory goes back under its own name, unless that
+# directory has its modules.order: then a package has put its files there (or
+# the copy is back already), and the copy is not needed.
+keep_settle() {
+	[ -d "$_k" ] || return 0
+	for _c in "$_k"/*; do
+		[ -d "$_c" ] && [ ! -h "$_c" ] || continue
+		_n=${_c##*/}
+		if [ -e "$_m/$_n/modules.order" ]; then
+			rm -rf "$_c" 2>/dev/null
+			continue
+		fi
+		rm -rf "$_k/.stale" 2>/dev/null
+		if [ -e "$_m/$_n" ] || [ -h "$_m/$_n" ]; then
+			if ! mv "$_m/$_n" "$_k/.stale" 2>/dev/null; then
+				keep_log "could not put the modules of $_n back"
+				continue
+			fi
+		fi
+		mv "$_c" "$_m/$_n" 2>/dev/null || keep_log "could not put the modules of $_n back"
+	done
+	rm -rf "$_k/.stale" 2>/dev/null
+	rmdir "$_k" 2>/dev/null
+	return 0
+}
+# <<< shared
+
+# The kernel release of a package version: pkgver is the release, with apk's
+# "_rc" for the kernel's "-rc" (7.0.0_rc6-r243 builds 7.0.0-rc6). package() in
+# the APKBUILD stops the build if that ever stops being true.
+keep_release() {
+	_v=${1%-r[0-9]*}
+	case $_v in
+	*_rc*) _v=${_v%%_rc*}-rc${_v#*_rc} ;;
+	esac
+	echo "$_v"
+}
+
+# Whether a package owns /lib/modules/<release>, by apk's database (in a
+# package script it still shows the state before this transaction). Without a
+# readable database the answer is yes, so that nothing is removed.
+keep_owned() {
+	[ -r "$_r/lib/apk/db/installed" ] || return 0
+	grep -q -x -F -e "F:lib/modules/$1" -e "F:usr/lib/modules/$1" \
+		"$_r/lib/apk/db/installed" 2>/dev/null
+	[ $? -ne 1 ]
+}
+
+# Room for a plain copy of $1: the copy, as much again for the new package's
+# files, and 16 MiB to spare.
+keep_room() {
+	_need=$(du -sk "$1" 2>/dev/null | awk '{ print $1 }')
+	_avail=$(df -kP "$_m" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	case $_need in ''|*[!0-9]*) return 1 ;; esac
+	case $_avail in ''|*[!0-9]*) return 1 ;; esac
+	[ "$_avail" -ge $((2 * _need + 16384)) ]
+}
+
+# $1 is the new version, $2 the old one (apk's arguments to pre-upgrade). The
+# release about to be replaced is that of $2, the package whose files apk is
+# about to remove; after an interrupted upgrade kernel.release may already be
+# the new package's, so it is only the fallback.
+keep_aside() {
+	_m=$(keep_moddir) || return 0
+	_k=$_m/.$_tag-keep
+	keep_settle
+	_new=$(keep_release "$1")
+	_old=$(keep_release "$2")
+	[ -n "$_old" ] || _old=$(cat "$_r/usr/share/kernel/amazon-biscuit/kernel.release" 2>/dev/null)
+	[ -n "$_new" ] && [ -n "$_old" ] && [ "$_new" != "$_old" ] || return 0
+	[ -e "$_m/$_old/modules.order" ] || return 0
+	# Without the running kernel's release there is no telling which set must
+	# stay, so nothing is removed then.
+	_run=$(uname -r 2>/dev/null)
+	[ -n "$_run" ] && for _d in "$_m"/*; do
+		[ -d "$_d" ] && [ ! -h "$_d" ] || continue
+		_n=${_d##*/}
+		[ "$_n" = "$_run" ] || [ "$_n" = "$_old" ] || keep_owned "$_n" || rm -rf "$_d" 2>/dev/null
+	done
+	if ! mkdir -p "$_k" 2>/dev/null; then
+		keep_log "the modules of $_old were not kept (no keep directory): a put-back to $_old has no modules"
+		return 0
+	fi
+	rm -rf "$_k/$_old" 2>/dev/null
+	if ! cp -al "$_m/$_old" "$_k/$_old" 2>/dev/null; then
+		rm -rf "$_k/$_old" 2>/dev/null
+		if ! keep_room "$_m/$_old" || ! cp -a "$_m/$_old" "$_k/$_old" 2>/dev/null; then
+			rm -rf "$_k/$_old" 2>/dev/null
+			keep_log "the modules of $_old were not kept (no hard links, no room for a copy): a put-back to $_old has no modules"
+		fi
+	fi
+	rmdir "$_k" 2>/dev/null
+	return 0
+}
+
+keep_aside "$1" "$2"
 exit 0

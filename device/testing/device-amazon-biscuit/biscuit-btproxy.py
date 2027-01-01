@@ -44,12 +44,14 @@ produced 0 underruns and sounded clean. Only Wi-Fi pays.
 import logging
 import os
 import queue
+import re
 import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -113,6 +115,7 @@ STATE = os.path.join(STATE_DIR, "state")
 #   PASSIVE_SCAN       = 1 << 0   forward advertisements
 #   ACTIVE_CONNECTIONS = 1 << 1   let HA open GATT connections THROUGH us
 #   RAW_ADVERTISEMENTS = 1 << 5   send raw AD bytes rather than parsed fields
+#   STATE_AND_MODE     = 1 << 6   report whether and how the scanner is running
 #
 # ACTIVE_CONNECTIONS is set only when active.py loads and BTPROXY_ACTIVE is on.
 # It was left off at first because it needs the whole GATT message set mapped
@@ -125,6 +128,7 @@ STATE = os.path.join(STATE_DIR, "state")
 FEATURE_PASSIVE_SCAN = 1 << 0
 FEATURE_ACTIVE_CONNECTIONS = 1 << 1
 FEATURE_RAW_ADVERTISEMENTS = 1 << 5
+FEATURE_STATE_AND_MODE = 1 << 6
 
 # Shared connect exclusion with the :8080 settings portal. Mirrored in
 # biscuit-netcfg.py, which documents the measurements behind the contract: this
@@ -137,8 +141,36 @@ FEATURE_RAW_ADVERTISEMENTS = 1 << 5
 BT_BUSY_DIR = "/run/biscuit-bt/busy"
 BT_BUSY_OWNER = "btproxy"
 
-# Never cached as an identity - see ProxyServer.adapter_mac.
-MAC_UNKNOWN = "00:00:00:00:00:00"
+# Home Assistant's ESPHome integration uses this field to decide whether to warn
+# that the firmware is too old for Bluetooth, and it compares it as a version:
+# anything that is not version-shaped raises on connect. It is the release of
+# the ESPHome API this file follows, not a claim that ESPHome is running here.
+ESPHOME_API_RELEASE = "2026.5.1"
+
+# Where the settings pages listen, for Home Assistant's "Visit" link.
+# Same store and same default as biscuit_system.settings_port().
+SETTINGS_PORT_FILE = "/opt/persist/settings-port"
+DEFAULT_SETTINGS_PORT = 8080
+
+# The public release this build is (release=v1.1, build=6-r353), written by the
+# package from the APKBUILD's _release; biscuit_system.release() reads it too.
+RELEASE_FILE = "/usr/share/biscuit/release"
+
+# The longest gap between scans. Home Assistant marks a remote scanner as not
+# scanning after 90 s without an advertisement (habluetooth's
+# SCANNER_WATCHDOG_TIMEOUT) and leaves it out when choosing a path to a device,
+# so a whole cycle has to fit well inside that.
+MAX_IDLE_SECS = 70
+
+# How often to look for the Bluetooth adapter while it is not up yet.
+IDENTITY_RETRY_S = 5.0
+
+# How long to wait for the Wi-Fi address before listening on 0.0.0.0 (still on
+# the interface only: see serve()).
+BIND_WAIT_S = 180
+BIND_RETRY_S = 2.0
+
+AVAHI_SERVICE = "/etc/avahi/services/biscuit-btproxy.service"
 
 AF_BLUETOOTH = 31
 BTPROTO_HCI = 1
@@ -151,21 +183,10 @@ LE_SUB_ADV_REPORT = 0x02
 LE_SUB_EXT_ADV_REPORT = 0x0D
 
 
-def resolve_bind(cfg):
-    """The address to listen on.
-
-    "auto" means the configured interface's own IPv4. If that cannot be read -
-    the interface is down, renaming, or has no address yet - fall back to
-    0.0.0.0 and SAY SO, because silently listening everywhere is exactly the
-    behaviour this setting exists to stop.
-    """
-    want = str(cfg.get("bind", "auto")).strip()
-    if want and want != "auto":
-        return want
-    iface = str(cfg.get("interface", "wlan0")).strip() or "wlan0"
+def interface_address(iface):
+    """The interface's IPv4 address, or None if it has none right now."""
     try:
         import fcntl
-        import struct
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             # SIOCGIFADDR
@@ -174,10 +195,76 @@ def resolve_bind(cfg):
             return socket.inet_ntoa(packed[20:24])
         finally:
             s.close()
-    except OSError as err:
-        _LOGGER.warning("cannot read %s address (%s); listening on 0.0.0.0, "
-                        "which exposes the proxy on every interface", iface, err)
-        return "0.0.0.0"
+    except OSError:
+        return None
+
+
+def resolve_bind(cfg):
+    """The address to listen on.
+
+    "auto" means the configured interface's own IPv4. At boot Wi-Fi can come up
+    after this service, so give it BIND_WAIT_S to get an address. Only if it
+    still has none, fall back to 0.0.0.0 and SAY SO. serve() has bound the
+    socket to the interface before it asks, so even then only connections that
+    arrive on that interface reach the proxy.
+    """
+    want = str(cfg.get("bind", "auto")).strip()
+    if want and want != "auto":
+        return want
+    iface = str(cfg.get("interface", "wlan0")).strip() or "wlan0"
+    deadline = time.monotonic() + BIND_WAIT_S
+    logged = False
+    while True:
+        addr = interface_address(iface)
+        if addr:
+            return addr
+        if time.monotonic() >= deadline:
+            break
+        if not logged:
+            _LOGGER.info("waiting for an address on %s", iface)
+            logged = True
+        time.sleep(BIND_RETRY_S)
+    _LOGGER.warning("%s has no address after %d s; listening on 0.0.0.0, "
+                    "on %s only", iface, BIND_WAIT_S, iface)
+    return "0.0.0.0"
+
+
+def settings_port():
+    """The settings page's port, as the page reads it (biscuit_system.settings_port):
+    80 or a port from 1024 to 65535, 8080 when none is stored or the stored one
+    is unusable. The voice assistant reports the same port the same way
+    (lva-src/satellite.py, _settings_port). The page's list of reserved ports is
+    not repeated: the page never stores one of them."""
+    try:
+        with open(SETTINGS_PORT_FILE, encoding="ascii") as f:
+            port = int(f.read().strip() or DEFAULT_SETTINGS_PORT)
+    except (OSError, ValueError):
+        return DEFAULT_SETTINGS_PORT
+    return port if port == 80 or 1024 <= port <= 65535 else DEFAULT_SETTINGS_PORT
+
+
+def release_label():
+    """The release this Echo runs, as the settings page shows it (v1.1), or ""
+    when the file names none: the same checks as biscuit_system.release(),
+    and a fork's suffix left out as biscuit_system.short_release() does
+    (v1.1-jr -> v1.1)."""
+    fields = {}
+    try:
+        with open(RELEASE_FILE, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                key, _, value = line.partition("=")
+                fields[key.strip()] = value.strip()
+    except OSError:
+        return ""
+    name, build = fields.get("release", ""), fields.get("build", "")
+    if (re.fullmatch(r"v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)?", name)
+            and re.fullmatch(r"[0-9][0-9.]*-r[0-9]+", build)):
+        return re.sub(r"-[a-z]+$", "", name)
+    return ""
+
+
+def friendly_name():
+    return "%s Bluetooth Proxy" % socket.gethostname()
 
 
 def load_config():
@@ -230,6 +317,9 @@ def load_config():
                         cfg["name"] = v
     except OSError:
         pass
+    # Also an older btproxy.env's longer gap (the settings page's Light wrote
+    # 110 s): every reader of the state file sees the gap the scanner keeps.
+    cfg["idle_secs"] = min(cfg["idle_secs"], MAX_IDLE_SECS)
     return cfg
 
 
@@ -293,6 +383,22 @@ MT_SUBSCRIBE_STATES_REQUEST = 20
 MT_SUBSCRIBE_BLUETOOTH_LE_ADVERTISEMENTS = 66
 MT_BLUETOOTH_LE_RAW_ADVERTISEMENTS_RESPONSE = 93
 MT_UNSUBSCRIBE_BLUETOOTH_LE_ADVERTISEMENTS = 87
+MT_BLUETOOTH_SCANNER_STATE_RESPONSE = 126
+MT_BLUETOOTH_SCANNER_SET_MODE_REQUEST = 127
+
+# BluetoothScannerStateResponse: state = 1, mode = 2, configured_mode = 3, as
+# fixed bytes (the tests decode them with the vendored api_pb2's message):
+# RUNNING (2) or IDLE (0, the default, so not sent), and ACTIVE (1) for both
+# modes.
+#
+# Home Assistant shows "No scanning" for a proxy that does not report this.
+# The mode is always active, because that is what `bluetoothctl scan le` runs
+# (LE Set Scan Parameters type 1, and scan responses arrive), and BlueZ offers no
+# passive equivalent through it. So a request for another mode is answered with
+# the truth rather than obeyed, which Home Assistant's Auto mode copes with: its
+# short active windows simply find the scanner already active.
+SCANNER_RUNNING_ACTIVE = bytes((0x08, 2, 0x10, 1, 0x18, 1))
+SCANNER_IDLE_ACTIVE = bytes((0x10, 1, 0x18, 1))
 
 
 # ------------------------------------------------------- advertisements -----
@@ -545,6 +651,10 @@ class ProxyConnection(threading.Thread):
         self.framed = False             # a whole frame has arrived
         self.closed = threading.Event()
         self.pump = None
+        # One frame at a time on this socket: the reader thread, the
+        # advertisement pump, the active module and set_scan_paused (from
+        # another connection's thread) all send on it.
+        self._send_lock = threading.Lock()
 
     def close(self):
         """End this connection from another thread: its recv returns at once."""
@@ -554,17 +664,35 @@ class ProxyConnection(threading.Thread):
             pass
 
     def send(self, msg_type, msg):
-        self.sock.sendall(encode_frame(msg_type, msg.SerializeToString()))
+        data = encode_frame(msg_type, msg.SerializeToString())
+        with self._send_lock:
+            self.sock.sendall(data)
+
+    def send_scanner_state(self):
+        # Read the flag and encode under the send lock, so an answer that read
+        # "running" cannot go out after the newer "idle" of a pause.
+        with self._send_lock:
+            state = SCANNER_IDLE_ACTIVE if self.server.scan_paused else SCANNER_RUNNING_ACTIVE
+            self.sock.sendall(encode_frame(MT_BLUETOOTH_SCANNER_STATE_RESPONSE, state))
 
     def device_info(self):
         info = DeviceInfoResponse()
         info.name = self.cfg["name"]
-        info.friendly_name = self.cfg["name"]
-        info.mac_address = self.server.adapter_mac()
-        info.esphome_version = "biscuit-btproxy"
+        info.friendly_name = friendly_name()
+        mac = self.server.adapter_mac()
+        info.mac_address = mac
+        info.bluetooth_mac_address = mac
+        info.esphome_version = ESPHOME_API_RELEASE
+        # A project name also tells Home Assistant that firmware updates are
+        # this project's business, so it never suggests updating ESPHome.
+        info.project_name = "postmarketOS.Amazon Echo Dot (2016)"
         info.model = "Amazon Echo Dot (2016)"
         info.manufacturer = "postmarketOS"
-        flags = FEATURE_PASSIVE_SCAN | FEATURE_RAW_ADVERTISEMENTS
+        # Home Assistant shows it as the firmware, beside the API release.
+        info.project_version = release_label()
+        # This is what puts "Visit" on the device page in Home Assistant.
+        info.webserver_port = settings_port()
+        flags = FEATURE_PASSIVE_SCAN | FEATURE_RAW_ADVERTISEMENTS | FEATURE_STATE_AND_MODE
         if self.cfg.get("active"):
             flags |= FEATURE_ACTIVE_CONNECTIONS
         info.bluetooth_proxy_feature_flags = flags
@@ -660,6 +788,11 @@ class ProxyConnection(threading.Thread):
             _LOGGER.info("Home Assistant subscribed to advertisements")
             self.subscribed = True
             self.monitor.subscribed.set()
+            # Home Assistant takes this as proof the subscription landed, and
+            # keeps resubscribing and warning until it arrives.
+            self.send_scanner_state()
+        elif msg_type == MT_BLUETOOTH_SCANNER_SET_MODE_REQUEST:
+            self.send_scanner_state()
         elif msg_type == MT_UNSUBSCRIBE_BLUETOOTH_LE_ADVERTISEMENTS:
             _LOGGER.info("Home Assistant unsubscribed")
             self.subscribed = False
@@ -715,6 +848,7 @@ class ProxyServer:
         self.lock = threading.Lock()
         self._mac = None
         self.active = None
+        self.scan_paused = False
         if cfg.get("active"):
             # Imported lazily via the module so a passive-only device never
             # loads jeepney or opens a bus connection.
@@ -735,60 +869,61 @@ class ProxyServer:
 
         The same flag is published for the settings portal, so a user pressing
         "Scan" for a speaker while Home Assistant holds a GATT connection defers
-        instead of tearing it down.
+        instead of tearing it down. Every subscribed client is told the
+        scanner's new state (idle while paused).
         """
         if self.scanner is not None:
             self.scanner.set_paused(paused)
         bt_busy_set(paused)
+        self.scan_paused = paused
+        with self.lock:
+            subscribers = [c for c in self.clients if c.subscribed]
+        for conn in subscribers:
+            try:
+                conn.send_scanner_state()
+            except OSError:
+                pass
 
     def adapter_mac(self):
-        """A stable unique id for Home Assistant.
+        """The Bluetooth adapter's address, or None until it is up.
 
-        HA keys an ESPHome device on mac_address, so this MUST NOT be the same
-        value the voice assistant reports or the two would collide as one
-        device. The Bluetooth adapter address would be ideal and is genuinely
-        distinct, but this kernel exposes no address file under
-        /sys/class/bluetooth/hci0 - only device/power/reset/rfkill/subsystem -
-        so it has to come from bluetoothctl, which needs bluetoothd up.
+        Home Assistant keys an ESPHome device on mac_address and treats any
+        other value at the same address as a different device, refusing it
+        until the user repairs the entry. So this has to be the same answer on
+        every boot, and it has to differ from the wlan0 address the voice
+        assistant reports. That rules out a stand-in while bluetoothd is still
+        coming up, which on this device is about 40 s after boot: serve() waits
+        for the real address instead.
 
-        The fallback derives an address from wlan0 with the locally-administered
-        bit set. That is stable across reboots, cannot collide with the real
-        wlan0 MAC the assistant uses, and is exactly what that bit is for.
-
-        BOTH sources can be missing at boot. This service starts before
-        bluetoothd answers and before the CONSYS driver has created wlan0, and
-        the first run of this really did log 00:00:00:00:00:00 - which HA would
-        then have used as the device's permanent identity, colliding with any
-        other device that failed the same way. So the sentinel is never cached:
-        a caller that got it asks again, and the answer is resolved for real as
-        soon as either source appears.
+        This kernel exposes no address file under /sys/class/bluetooth/hci0,
+        hence bluetoothctl.
         """
-        if self._mac and self._mac != MAC_UNKNOWN:
-            return self._mac
-        mac = self._resolve_mac()
-        if mac != MAC_UNKNOWN:
-            self._mac = mac
-        return mac
+        if self._mac is None:
+            self._mac = self._resolve_mac()
+        return self._mac
 
     def _resolve_mac(self):
         try:
             out = subprocess.run(["bluetoothctl", "show"], capture_output=True,
                                  text=True, timeout=8).stdout
-            for line in out.splitlines():
-                line = line.strip()
-                if line.startswith("Controller "):
-                    mac = line.split()[1].upper()
-                    if len(mac) == 17:
-                        return mac
-        except (OSError, subprocess.TimeoutExpired, IndexError):
-            pass
-        try:
-            with open("/sys/class/net/wlan0/address") as f:
-                octets = f.read().strip().upper().split(":")
-            octets[0] = "%02X" % (int(octets[0], 16) ^ 0x02)
-            return ":".join(octets)
-        except (OSError, ValueError, IndexError):
-            return MAC_UNKNOWN
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "Controller":
+                mac = parts[1].upper()
+                if len(mac) == 17 and mac != "00:00:00:00:00:00":
+                    return mac
+        return None
+
+    def wait_for_identity(self):
+        """Block until the adapter's address is known."""
+        logged = False
+        while self.adapter_mac() is None:
+            if not logged:
+                _LOGGER.info("waiting for the Bluetooth adapter")
+                logged = True
+            time.sleep(IDENTITY_RETRY_S)
 
     def drop(self, conn):
         with self.lock:
@@ -810,6 +945,9 @@ class ProxyServer:
             self.monitor.subscribed.clear()
 
     def serve(self, scanner):
+        # Before the waits: the settings page waits for this file after a toggle.
+        publish_state(self.cfg, self.monitor, scanner, 0, self.active)
+        self.wait_for_identity()
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         iface = str(self.cfg.get("interface", "wlan0")).strip() or "wlan0"
@@ -828,6 +966,8 @@ class ProxyServer:
         srv.bind((host, self.cfg["port"]))
         srv.listen(4)
         srv.settimeout(2.0)
+        # Only now: Home Assistant connects as soon as it sees the record.
+        publish_mdns(self.cfg, self.adapter_mac())
         _LOGGER.info("listening on %s:%d as %s (%s)",
                      host, self.cfg["port"], self.cfg["name"], self.adapter_mac())
         last_state = 0.0
@@ -869,11 +1009,63 @@ class ProxyServer:
                 publish_state(self.cfg, self.monitor, scanner, n, self.active)
 
 
-# mDNS is published by a static avahi service file, /etc/avahi/services/
-# biscuit-btproxy.service, whose port the init script keeps in step with the
-# config. This image ships the avahi daemon but no avahi CLI tools, so there is
-# nothing to spawn - and a file avoids supervising a subprocess whose only job
-# is to sit there.
+def mdns_service(port, mac):
+    """The avahi service file that makes Home Assistant offer this proxy.
+
+    Home Assistant drops an _esphomelib._tcp record with no `mac` TXT entry
+    (mdns_missing_mac in its config flow), so a static file cannot do this: the
+    address is this device's own. `version` and `friendly_name` are what real
+    ESPHome devices send alongside it.
+    """
+    nl = chr(10)
+    txt = (("version", ESPHOME_API_RELEASE),
+           ("mac", mac.replace(":", "").lower()),
+           ("friendly_name", friendly_name()),
+           ("network", "wifi"))
+    return nl.join(
+        ['<?xml version="1.0" standalone=\'no\'?>',
+         '<!DOCTYPE service-group SYSTEM "avahi-service.dtd">',
+         "<!-- Written by biscuit-btproxy, removed while it is off. -->",
+         "<service-group>",
+         '  <name replace-wildcards="yes">%h Bluetooth Proxy</name>',
+         "  <service>",
+         "    <type>_esphomelib._tcp</type>",
+         "    <port>%d</port>" % port]
+        + ["    <txt-record>%s=%s</txt-record>" % (k, escape(v)) for k, v in txt]
+        + ["  </service>", "</service-group>", ""])
+
+
+def publish_mdns(cfg, mac):
+    """Advertise the proxy. avahi notices changes in its directory by itself.
+
+    This image ships the avahi daemon but no avahi CLI tools, and a file avoids
+    supervising a subprocess whose only job is to sit there. Rewritten only when
+    it differs, so a service restart is not announced to the network.
+    """
+    want = mdns_service(cfg["port"], mac)
+    try:
+        with open(AVAHI_SERVICE) as f:
+            if f.read() == want:
+                return
+    except OSError:
+        pass
+    try:
+        tmp = AVAHI_SERVICE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(want)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, AVAHI_SERVICE)
+    except OSError as err:
+        _LOGGER.warning("cannot advertise over mDNS (%s); add this device "
+                        "by address in Home Assistant", err)
+
+
+def unpublish_mdns():
+    """A proxy that is off should not be offered to Home Assistant."""
+    try:
+        os.unlink(AVAHI_SERVICE)
+    except OSError:
+        pass
 
 
 def main():
@@ -888,6 +1080,7 @@ def main():
         # service restart rather than a runlevel change, and the state file
         # still exists for the settings page to read.
         _LOGGER.info("disabled in %s; idling", CONFIG)
+        unpublish_mdns()
         publish_state(cfg, monitor, None, 0)
         while True:
             time.sleep(3600)

@@ -9,8 +9,13 @@
 # be last: wifi.start comes earlier, so by the time this runs the network has
 # either come up or exhausted its retries. "Finished booting" for this device
 # reasonably means "on the network", so waiting for that is the point rather
-# than a side effect. The cost is that a boot where Wi-Fi never associates
-# delays the animation by however long wifi.start spends retrying.
+# than a side effect. The cost is that a boot where Wi-Fi gets no address
+# delays the animation by however long wifi.start spends retrying: four
+# attempts, about four minutes after wlan0 comes up, and when the router
+# accepts the Wi-Fi password but gives no address, up to about six minutes
+# more (DHCP_WAIT). So about ten and a half minutes at most, while the
+# supplicant answers: one that stops answering makes each of an attempt's
+# 30 polls wait for wpa_cli's reply timeout.
 #
 # boot_success is stock's own resource: a cyan ring that fades out over ~2s.
 # It is the DEFAULT; the user can pick any animation or effect for this moment.

@@ -30,7 +30,7 @@ import os
 #                         going to that trouble is a clear statement of intent,
 #                         and it survives a reflash with the rest of persist.
 #   EARCON_DIR            a stock pack, if one is ever installed separately.
-#   the assistant's own   linux-voice-assistant ships eleven sounds of its own
+#   the assistant's own   linux-voice-assistant ships thirteen sounds of its own
 #                         (wake_word_triggered, timer_finished, mute_switch_*,
 #                         processing, the button presses). They are upstream
 #                         assets and redistributable, so they are the DEFAULT
@@ -80,6 +80,12 @@ DEFAULT_SOUNDS = {
     # processing.wav and it can be chosen on the settings page, but a sound on
     # every single query is noise rather than feedback.
     "thinking":           {"sound": None,                          "owner": "lva"},
+    # New in linux-voice-assistant v1.1.18: a sound after a run that ended with
+    # no reply (nothing heard, for example). Silent by default, as stock was -
+    # the agent already plays the error earcon for a failed run - but it can be
+    # chosen on the settings page. Under the "Assistant defaults" set the
+    # assistant plays its own pipeline_ended_low.
+    "pipeline_ended":     {"sound": None,                          "owner": "lva"},
     "timer_ringing":      {"sound": ["system_alerts_melodic_01", "timer_finished"],
                                                                    "owner": "lva"},
     "mute":               {"sound": ["state_privacy_mode_on", "mute_switch_on"],
@@ -106,7 +112,7 @@ DEFAULT_SOUNDS = {
 #
 # linux-voice-assistant takes each of its sounds as a --<name>-sound FILE PATH,
 # and a flag that is left out means its own bundled sound. So "no sound" has
-# two different meanings for these six activities, and they used to be stored
+# two different meanings for these seven activities, and they used to be stored
 # the same way ({"sound": null}):
 #
 #   silent            Off, or Silent picked for one activity. The assistant
@@ -127,6 +133,7 @@ LVA_FLAGS = {
     "wake_word_detected": ("--wakeup-sound", "wake_word_triggered"),
     "start_listening":    ("--start-listening-sound", "start_listening_button"),
     "thinking":           ("--processing-sound", "processing"),
+    "pipeline_ended":     ("--pipeline-ended-sound", "pipeline_ended_low"),
     "timer_ringing":      ("--timer-finished-sound", "timer_finished"),
     "mute":               ("--mute-sound", "mute_switch_on"),
     "unmute":             ("--unmute-sound", "mute_switch_off"),

@@ -1,0 +1,83 @@
+# Exact contents of biscuit-voice-venv.tar.gz, apart from the voice assistant
+# itself (build-voice-venv.sh installs that from its git commit) and pip (the
+# venv's own, upgraded by the script). Chosen on 22 November 2026 as the newest
+# releases that linux-voice-assistant v1.1.18 allowed; moved on 2 December 2026
+# to what v2.0.0 (989c61ff5f80) asks for, and on 18 December 2026 to what v2.2.1
+# (a9363adc83906b06fe9829e9a89f37b4922293fb) asks for: aioesphomeapi 46.33.0 and
+# websockets 17.4. v2.2.1's pyproject.toml, and the requirements of the libraries
+# below, bound every line. build-voice-venv.sh installs this file with --no-deps, so a library that is not listed here is
+# not in the bundle; `pip check` at the end of the script proves that the set
+# is closed.
+#
+# NOT HERE, ON PURPOSE:
+#   numpy, ifaddr   come from Alpine (py3-numpy, py3-ifaddr; the voice package
+#                   depends on them). The venv is built with
+#                   --system-site-packages, as before.
+#   setuptools, wheel, packaging, pybind11
+#                   build tools; shipped by the old bundle, not shipped now.
+#   backports.zstd  aioesphomeapi 46.33.0 asks for it only below Python 3.14;
+#                   the bundle is Python 3.15 (since 30 December 2026).
+#
+# HELD BY UPSTREAM'S OWN PINS (v2.2.1 pyproject.toml). Do not move these until
+# upstream does:
+#   aioesphomeapi==46.33.0    (v2.0.0 held 46.30.1, v1.1.18 held 45.3.1). 46.35.1
+#                             is newer, but v2.2.1 pins ==46.33.0 and the recipe's
+#                             pip check refuses a mismatch.
+#   netifaces2==0.0.22
+#   pulsectl-asyncio==1.3.2   new in v2.0.0 (below, with pulsectl)
+#   pymicro-wakeword==2.5.0   exact in v2.0.0 (v1.1.18 allowed >=2,<3; below)
+#   websockets==17.4          upstream's pin moved from 12 to 17.4 (#535); 17.4
+#                             has no dependencies. The port's
+#                             peripheral_transport.py uses websockets.legacy.*
+#                             (unix_serve, unix_connect): the bundle checks
+#                             (voice-venv-checks.py, PORT_IMPORTS) import both
+#                             modules, so a 17.4 without them stops the
+#                             bundle round. [by reading: 17.4 not yet run here]
+aioesphomeapi==46.33.0
+netifaces2==0.0.22
+websockets==17.4
+# aioesphomeapi 46.33.0 asks for the same list as 46.30.1 did (PyPI metadata):
+# aiohappyeyeballs>=2.7.1, async-interrupt>=1.2.2,
+# protobuf>=6,<8, tzdata>=2026.6, tzlocal>=5.3.1,<6, zeroconf>=0.152.1,<2,
+# chacha20poly1305-reuseable>=0.13.2, cryptography>=50.0.2, noiseprotocol>=0.3.1,<1
+# (and backports.zstd below Python 3.14 only). The lines below met every one of
+# these floors already (cryptography, zeroconf and protobuf moved on 18 December 2026
+# to the newest releases, 51.0.1, 0.154.1 and 7.37.0, inside the same floors and caps;
+# protobuf to 7.37.1 on 19 December 2026, released after that move).
+aiohappyeyeballs==2.7.1
+async-interrupt==1.2.2
+chacha20poly1305-reuseable==0.13.2
+cryptography==51.0.1
+noiseprotocol==0.3.1
+protobuf==7.37.1
+tzdata==2026.6
+tzlocal==5.4.5
+zeroconf==0.154.1
+# cryptography asks for cffi>=2.0.0; cffi asks for pycparser.
+cffi==2.1.1
+pycparser==3.12
+# Asked for by linux-voice-assistant v2.2.1 directly (soundcard<1, getmac<1,
+# python-mpv>=1,<2, types-protobuf, pymicro-wakeword==2.5.0, pyopen-wakeword>=1,<2,
+# webrtc-noise-gain>=1,<2, pulsectl-asyncio==1.3.2). numpy>=2,<3 is Alpine's.
+SoundCard==0.4.6
+getmac==0.9.6
+python-mpv==1.0.8
+types-protobuf==7.37.0.20261218
+# pulsectl-asyncio is imported at start-up even with the Sendspin bridge off
+# (__main__.py imports sendspin/bridge.py, which imports pulse_stream_ducker.py).
+pulsectl-asyncio==1.3.2
+# pulsectl-asyncio 1.3.2 asks for pulsectl>=23.5.0,<=24.12.0. pip took 24.12.0,
+# the highest that allows, on the build VM in the bundle round of 5 December
+# 2026; the Sendspin bundle pins the same version.
+pulsectl==24.12.0
+# The four distributions below have no wheel that fits this system on PyPI
+# (PyPI has only manylinux/glibc wheels of the two wake engines, a source
+# distribution of pymicro-features that is built here, and only a source
+# distribution of webrtc-noise-gain). build-voice-venv.sh builds each from the
+# source distribution whose sha256 it carries, into a wheel of its own, and
+# installs that wheel; it then refuses a bundle in which one of the four does
+# not carry the linux_aarch64 tag.
+pymicro-features==2.0.2
+pymicro-wakeword==2.5.0
+pyopen-wakeword==1.1.0
+webrtc-noise-gain==1.3.0

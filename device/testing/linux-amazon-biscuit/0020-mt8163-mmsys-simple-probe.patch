@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:30 +0000
+Subject: [PATCH] mt8163 mmsys simple probe
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0031-mt8163-mmsys-simple-probe.patch (kernel r243)
+---
+ drivers/clk/mediatek/clk-mt8163-mmsys.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/mediatek/clk-mt8163-mmsys.c b/drivers/clk/mediatek/clk-mt8163-mmsys.c
+index 155b8140b..9067a971e 100644
+--- a/drivers/clk/mediatek/clk-mt8163-mmsys.c
++++ b/drivers/clk/mediatek/clk-mt8163-mmsys.c
+@@ -101,8 +101,8 @@ static const struct of_device_id of_match_clk_mt8163_mm[] = {
+ MODULE_DEVICE_TABLE(of, of_match_clk_mt8163_mm);
+ 
+ static struct platform_driver clk_mt8163_mm_drv = {
+-	.probe = mtk_clk_pdev_probe,
+-	.remove = mtk_clk_pdev_remove,
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
+ 	.driver = {
+ 		.name = "clk-mt8163-mmsys",
+ 		.of_match_table = of_match_clk_mt8163_mm,

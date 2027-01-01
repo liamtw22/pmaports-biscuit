@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:17 +0000
+Subject: [PATCH] mt8163 biscuit tlv320 reset active low
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0018-mt8163-biscuit-tlv320-reset-active-low.patch (kernel r243)
+---
+ arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index 582a9312c..d0fe613e0 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -133,7 +133,8 @@
+ 
+                 compatible = "ti,tlv320aic32x4";
+                 reg = <0x18>;
+-                reset-gpios = <&pio 51 0>;
++                /* TLV320 RESET is electrically active-low. */
++                reset-gpios = <&pio 51 1>;
+                 clocks = <&biscuit_codec_mclk>;
+                 clock-names = "mclk";
+         };

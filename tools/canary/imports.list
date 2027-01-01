@@ -1,0 +1,15 @@
+# What assert-imports.sh loads in the upgraded root (see the script for the
+# format). Paths are the ones the start scripts use.
+
+# The Music Assistant speaker's own environment (biscuit-sendspin.initd): the
+# player, its network stack, the audio library, and what v1.1 added.
+import /usr/lib/sendspin/bin/python av numpy aiohttp zeroconf aiosendspin aiosendspin.client aiosendspin.server sendspin.cli cryptography noise pulsectl_asyncio
+ctypes /usr/lib/sendspin/bin/python libmpv.so.2
+
+# The voice assistant (biscuit-voice-assistant.initd): the start script's own
+# library path first, then the modules of v2.0.0 that the port's code takes,
+# the voice imports among them (pulsectl_asyncio, noise, cryptography).
+env LD_LIBRARY_PATH=/usr/lib/biscuit-tflite:/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/pymicro_wakeword/lib
+import /usr/lib/linux-voice-assistant/bin/python numpy ifaddr zeroconf aioesphomeapi pymicro_wakeword mpv webrtc_noise_gain pulsectl_asyncio noise cryptography linux_voice_assistant
+ctypes /usr/lib/linux-voice-assistant/bin/python libmpv.so.2
+env

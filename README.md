@@ -2,7 +2,7 @@
 
 Linux on the 2016 Echo Dot (model RS03QR, codename "biscuit", MediaTek MT8163),
 built on postmarketOS (renamed Nura in September 2026) with a mainline-based
-7.0-rc6 kernel. It turns the Dot into a local Home Assistant voice satellite, a
+7.3.10 kernel. It turns the Dot into a local Home Assistant voice satellite, a
 Music Assistant speaker and a Bluetooth speaker, with a web settings page. No
 Amazon account and no cloud service are involved.
 
@@ -18,20 +18,20 @@ or its affiliates.
 | Feature | Status | Notes |
 |---|---|---|
 | Wi-Fi | Yes | 2.4 and 5 GHz. First setup through a hotspot the Echo opens itself |
-| Bluetooth speaker (A2DP) | Yes | Phones and computers play to the Echo |
+| Bluetooth speaker (A2DP) | Yes | Phones and computers play to the Echo. A phone playing over Bluetooth shares one volume with the Echo: its slider and the Echo's buttons move each other |
 | Bluetooth casting | Yes | The Echo plays through another Bluetooth speaker |
 | Bluetooth calls (HFP) | Partial | Hands-free calls through a paired phone, with echo cancellation and suppression. Works; call audio quality is still being tuned |
-| Home Assistant Bluetooth proxy | Yes | Over the ESPHome API, port 6054. Off by default, because scanning costs about half the 2.4 GHz Wi-Fi throughput; switch it on in the settings page's Home Assistant section |
-| Speaker | Yes | Speaker correction, multiband limiter, volume ceiling at the stock level. The correction curve is imported from your own Echo; without it the speaker plays flat |
+| Home Assistant Bluetooth proxy | Yes | Over the ESPHome API, port 6054. Off by default, because scanning costs about half the 2.4 GHz Wi-Fi throughput; switch it on in the settings page's Home Assistant section. While it is on, Home Assistant finds it by itself, and its device page links to the Echo's settings page; while it is off, the Echo does not advertise it |
+| Speaker | Yes | Speaker correction, multiband limiter, volume ceiling at the stock level. The correction curve is imported from your own Echo; without it the speaker plays flat. `idle_release_s` in `/etc/biscuit/mbcl.conf` (default 10) sets how many seconds the speaker amplifier stays on after the last sound; 0 keeps it on |
 | Headphone jack | Yes | Output only, with plug detection |
-| Microphones and voice assistant | Yes | Optional app. All 7 microphones, a beamforming and echo-cancelling front end, on-device wake word (microWakeWord; "Alexa" by default, others selectable), Home Assistant Assist through linux-voice-assistant (ESPHome API, port 6053), timers, ducking of music while you speak |
+| Microphones and voice assistant | Yes | Optional app. All 7 microphones, a beamforming and echo-cancelling front end, on-device wake word (microWakeWord; "Okay Nabu" by default, others selectable), Home Assistant Assist through linux-voice-assistant (ESPHome API, port 6053, optionally encrypted with a key made on the settings page), timers, ducking of music while you speak |
 | Music Assistant speaker | Yes | Optional app. Sendspin player |
 | Light ring | Yes | 12 RGB LEDs: activity patterns, talker direction, volume, timers, generated ambient effects, and your own Echo's stock animations if you import them |
 | Buttons and mute | Yes | Action, volume up/down and microphone mute with its red LED |
 | Ambient light sensor | Yes | Automatic ring brightness; illuminance sensor in Home Assistant |
 | Settings page | Yes | `http://<name>.local:8080`: Wi-Fi, Bluetooth, sound, microphones, ring, apps, updates, USB, date and time |
 | Home Assistant entities | Yes | With the voice app: device settings (volume, ring, microphones, sounds and more) appear as entities through the ESPHome integration and stay in sync both ways |
-| Updates | Yes | Signed package feed; kernel and boot updates installed from the settings page |
+| Updates | Yes | Signed package feed; kernel and boot updates installed from the settings page. With the voice app, Home Assistant shows the Echo's updates and can ask for a check |
 | Time | Yes | chrony, plus Home Assistant's clock as a fallback source |
 | USB | Yes | Charging only by default. Network (RNDIS), microphone and speaker (USB Audio Class 2) can each be switched on |
 | Crash capture | Yes | Kernel logs survive a crash and reset (ramoops) |
@@ -49,9 +49,11 @@ or its affiliates.
   Echo gets the time from the network or from Home Assistant. Until then,
   anything that checks certificates (HTTPS, the package feed) fails. The
   hardware clock is unreliable; the kernel resets impossible dates to 2010.
-- **The kernel is a release-candidate fork.** It is `bengris32/linux-mtk` at
-  7.0-rc6 plus 109 patches, with MediaTek's out-of-tree vendor Wi-Fi driver. It
-  still carries some diagnostic patches.
+- **The kernel is a fork.** It is Linux 7.3.10 with the MT8163 support of
+  `bengris32/linux-mtk` moved onto it, plus 100 patches of this project and
+  MediaTek's out-of-tree vendor Wi-Fi driver. It still carries a few diagnostic
+  patches. Fixes from newer kernels reach the Echo only with a new release of
+  this project.
 - **The setup hotspot is an open network,** and the settings page is plain HTTP
   (no TLS). SSH logins are refused from the setup network and the settings page
   is stopped during setup, but the setup network is not firewalled: on a device
@@ -60,9 +62,10 @@ or its affiliates.
   See [SECURITY.md](SECURITY.md).
 - **Pulling the power can lose the last few seconds of logs.** Log files then
   contain runs of NUL bytes.
-- **Going back to Fire OS has not been tested end to end.** The stock-restore
-  zip puts back the stock partition table and this Echo's partitions, but a full
-  restore followed by a Fire OS 6 boot has not been verified on a device yet.
+- **Going back to Fire OS has not been tested on an Echo.** The stock-restore
+  zip (version 3) has been run, and cut at each of its writes, only against a
+  stand-in disk on a computer; a full restore followed by a Fire OS 6 boot has
+  not been verified on a device yet.
 - **Few units tested.** It has been developed on two Echos. One of them has
   been installed the way the guide describes, from a factory-fresh unit.
 
@@ -132,16 +135,16 @@ the ambient ring effects. [PROVENANCE.md](PROVENANCE.md) lists them.
 | Path | What it is |
 |---|---|
 | `device/testing/device-amazon-biscuit/` | The device package: services, audio DSP, settings page, setup, and the optional apps as subpackages |
-| `device/testing/linux-amazon-biscuit/` | The kernel package: upstream source pin, 109 patches (the device tree is built by them), the MT6625L Wi-Fi driver, the kernel configuration |
-| `base-pmaports/` | The three patches to upstream pmaports this port is built on |
+| `device/testing/linux-amazon-biscuit/` | The kernel package: the pinned base source, 100 patches (the device tree is built by them), the MT6625L Wi-Fi driver and three changes to it, the kernel configuration |
+| `base-pmaports/` | The two patches to upstream pmaports this port is built on |
 | `installer/` | The TWRP zips' source, their build script and tools, and the installation guide |
 | `tools/` | Developer tools; see [tools/README.md](tools/README.md) |
 | `docs/HARDWARE.md` | What is inside the Echo and how each part is supported |
 
 The kernel is also published as a git tree:
-[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-r247),
-branch `biscuit-r247`, where the device tree is readable as one file and the
-Wi-Fi driver's changes are separate commits on top of Amazon's original
+[`liamtw22/linux-mtk`](https://github.com/liamtw22/linux-mtk/tree/biscuit-7.3.10),
+branch `biscuit-7.3.10`, where the device tree is readable as one file and the
+port of the Wi-Fi driver is a separate commit on top of Amazon's original
 files.
 
 ## Building
@@ -149,10 +152,21 @@ files.
 See [BUILDING.md](BUILDING.md): the pmaports base, the kernel, the packages, the
 image and the zips, from scratch.
 
+`tools/ci/build.sh` builds a release unattended (pmbootstrap 3.13.1, pinned by
+commit), `tools/ci/image-clean.sh` and `tools/ci/image-check.sh` clean and
+check its image, and `tools/ci/feed.sh` prepares its feed up to the signature;
+[BUILDING.md](BUILDING.md) has the details.
+
+A nightly canary (`tools/canary/`, `.github/workflows/canary.yml`) updates the
+first and the newest release image against Alpine edge in an emulated chroot
+and fails when something an Echo needs no longer holds. It runs from v1.1 on;
+its first run is against the first v1.1 candidate.
+
 ## Reporting problems
 
 Open an issue on this repository. Include the build number (the settings
-page's About section shows it as Device software) and, for an install problem,
+page shows the release as Version, in About and on Updates; the build number is
+on Updates, under "Build, kernel and boot image") and, for an install problem,
 the `.txt` and `.log` files the zip left in TWRP's `/tmp`. For security
 problems, see [SECURITY.md](SECURITY.md).
 
@@ -191,6 +205,7 @@ This builds on the work of many people:
 - **Settings page:** TweetNaCl-js.
 
 Contributors: jonasradke (diagnosis and fixes for the update path in v1.0.1,
-issue #1).
+issue #1; many of v1.1's changes, named in [CHANGELOG.md](CHANGELOG.md)) and the
+TECHO5 Dot project (HuskerMinion; two Wi-Fi driver fixes in v1.1).
 
 Maintained by liamtw22 and contributors.

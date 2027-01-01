@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:12 +0000
+Subject: [PATCH] mt8163 stp power on dlm
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0082-mt8163-stp-power-on-dlm.patch (kernel r243)
+---
+ drivers/bluetooth/hci_mt8163_stp.c | 40 ++++++++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_mt8163_stp.c b/drivers/bluetooth/hci_mt8163_stp.c
+index 5e8d56ef7..4d54681d0 100644
+--- a/drivers/bluetooth/hci_mt8163_stp.c
++++ b/drivers/bluetooth/hci_mt8163_stp.c
+@@ -92,6 +92,23 @@ static const u8 wmt_patch_address_cmd[] = {
+ };
+ static const u8 wmt_patch_address_evt[] =
+ 	{ 0x02, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01 };
++static const u8 wmt_power_dlm_cmd1[] = {
++	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
++	0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x0f, 0x00, 0x00,
++};
++static const u8 wmt_power_dlm_cmd2[] = {
++	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
++	0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00,
++	0xf0, 0x00, 0x00, 0x00,
++};
++static const u8 wmt_power_dlm_cmd3[] = {
++	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
++	0x60, 0x00, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00,
++	0x08, 0x00, 0x00, 0x00,
++};
++static const u8 wmt_power_dlm_evt[] =
++	{ 0x02, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x01 };
+ static const u8 wmt_set_mcu_clk_enable_cmd[] = {
+ 	0x01, 0x08, 0x10, 0x00, 0x01, 0x01, 0x00, 0x01,
+ 	0x34, 0x03, 0x00, 0x80, 0x00, 0x00, 0x01, 0x00,
+@@ -853,6 +870,29 @@ static int mt8163_stp_bootstrap(struct mt8163_stp *stp)
+ 	if (ret)
+ 		return dev_err_probe(stp->dev, ret, "framed WMT STP query failed\n");
+ 
++	/* Stock powers the MT8163 DLM patch destination before download. */
++	ret = mt8163_stp_wmt_xfer(stp, wmt_power_dlm_cmd1,
++				  sizeof(wmt_power_dlm_cmd1), wmt_power_dlm_evt,
++				  sizeof(wmt_power_dlm_evt));
++	if (ret)
++		return dev_err_probe(stp->dev, ret,
++				     "WMT DLM power command 1/3 failed\n");
++	dev_warn(stp->dev, "WMT DLM power command 1/3 acknowledged\n");
++	ret = mt8163_stp_wmt_xfer(stp, wmt_power_dlm_cmd2,
++				  sizeof(wmt_power_dlm_cmd2), wmt_power_dlm_evt,
++				  sizeof(wmt_power_dlm_evt));
++	if (ret)
++		return dev_err_probe(stp->dev, ret,
++				     "WMT DLM power command 2/3 failed\n");
++	dev_warn(stp->dev, "WMT DLM power command 2/3 acknowledged\n");
++	ret = mt8163_stp_wmt_xfer(stp, wmt_power_dlm_cmd3,
++				  sizeof(wmt_power_dlm_cmd3), wmt_power_dlm_evt,
++				  sizeof(wmt_power_dlm_evt));
++	if (ret)
++		return dev_err_probe(stp->dev, ret,
++				     "WMT DLM power command 3/3 failed\n");
++	dev_warn(stp->dev, "WMT DLM power command 3/3 acknowledged\n");
++
+ 	/* Stock raises the MT8163 connectivity MCU clock for patch download. */
+ 	ret = mt8163_stp_wmt_xfer(stp, wmt_set_mcu_clk_enable_cmd,
+ 				  sizeof(wmt_set_mcu_clk_enable_cmd),

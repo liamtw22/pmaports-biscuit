@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:35 +0000
+Subject: [PATCH] tlv320 vendor 48k post hwparams
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0037-tlv320-vendor-48k-post-hwparams.patch (kernel r243)
+---
+ sound/soc/codecs/tlv320aic32x4.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/sound/soc/codecs/tlv320aic32x4.c b/sound/soc/codecs/tlv320aic32x4.c
+index 1695441a1..5560c8bed 100644
+--- a/sound/soc/codecs/tlv320aic32x4.c
++++ b/sound/soc/codecs/tlv320aic32x4.c
+@@ -831,6 +831,33 @@ static int aic32x4_hw_params(struct snd_pcm_substream *substream,
+ 			     params_channels(params),
+ 			     params_physical_width(params));
+ 
++	/*
++	 * Biscuit vendor TLV320AIC32x4 recipe for 9.6 MHz MCLK / 48 kHz.
++	 * Apply after the generic clock chooser, which otherwise overwrites it.
++	 */
++	if (params_rate(params) == 48000) {
++		snd_soc_component_write(component, 0x04, 0x03);
++		snd_soc_component_write(component, 0x05, 0xd1);
++		snd_soc_component_write(component, 0x06, 0x30);
++		snd_soc_component_write(component, 0x07, 0x00);
++		snd_soc_component_write(component, 0x08, 0x00);
++		snd_soc_component_write(component, 0x0b, 0x85);
++		snd_soc_component_write(component, 0x0c, 0x83);
++		snd_soc_component_write(component, 0x0d, 0x00);
++		snd_soc_component_write(component, 0x0e, 0x80);
++		snd_soc_component_write(component, 0x12, 0x85);
++		snd_soc_component_write(component, 0x13, 0x83);
++		snd_soc_component_write(component, 0x14, 0x80);
++		snd_soc_component_write(component, 0x1e, 0x81);
++		snd_soc_component_write(component, 0x44, 0x0f);
++		/* stock codec state, captured live from FireOS during playback */
++		snd_soc_component_write(component, 0x3c, 0x02);
++		snd_soc_component_write(component, 0x3f, 0xd6);
++		snd_soc_component_write(component, 0x40, 0x08);
++		dev_info(component->dev,
++			 "BISCUIT: enforced vendor TLV320 9.6MHz/48k recipe\n");
++	}
++
+ 	switch (params_physical_width(params)) {
+ 	case 16:
+ 		iface1_reg |= (AIC32X4_WORD_LEN_16BITS << AIC32X4_IFACE1_DATALEN_SHIFT);

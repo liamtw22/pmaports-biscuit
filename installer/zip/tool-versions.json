@@ -1,28 +1,28 @@
 {
  "backup": {
-  "content": "23015340fcfc36c4744927da3a69bb0de7fbe1de19838aeb562d9d37196285f2",
+  "content": "d18837683ccd82d34bc617032a08e40d00bb36a8e3d73b7e80ae2f421481490e",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "6e587a50c7541ddaff005ad0159a56de716fbe1edd47ee7036af91a6fe4022ce 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
+   "NOTICE": "9f5e3b31da53fe266e956ab5270530b97a8e47f654128c58693d5230ab1060b9 644",
    "assets.list": "6af3ab5c43a8a1ffc9eac78a02d224f3ee4fe5b1693c2acc09eba6702eb797b1 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "62db89a6237a4bbec6430c1d936e74e9c3cafde4cace32a0e87cf47f1971e994",
-  "version": 2
+  "sha256": "29110fbffc4f8ee05607cefb34e0c894de912ef03f678e44bdae9dc2db0b1e2f",
+  "version": 3
  },
  "boot-repair": {
-  "content": "87b775f33026f8b63d5e061e1c7df41c34b12d7b51b68b85850bc09a917951ae",
+  "content": "c375595135a64063eeaca4493f547c9e957d0fc3788e4148c94de409c1c64d38",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "76de277061055f97d892bb993f091c03066372d6e658344cae0892ea363bd8d2 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
+   "NOTICE": "9f5e3b31da53fe266e956ab5270530b97a8e47f654128c58693d5230ab1060b9 644",
    "NOTICE.rootfs-reader": "d474ae03fcc808a184cd930c24c476d32adb9da53c8273f8b47d5c10dd6e8f60 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
@@ -40,37 +40,38 @@
    "rfs/lib/libss.so.2": "d9039be3fe2568eab689028f067b1ad35cf9cff8151f67d809b6678b0d37517a 644",
    "rfs/lib/libuuid.so.1": "34dc6260176d3eb690f21302264463565b300857051082d988954d335e1d0b5c 644"
   },
-  "sha256": "7aecd6d06d9ccfe584ba5bcb2dd02e6e348f01388320d733279431d1fd38d32a",
-  "version": 1
+  "sha256": "1c670486d50db5600168e62e343b3d8f4019408a9cb6ce388c4929fa987b428e",
+  "version": 2
  },
  "restore": {
-  "content": "1c88da1caf4f2adfa4c3ff1c3f5625719c3cac55d02b036a129ce23c7d37af22",
+  "content": "5b6317f76a46b86bfc5f934bdae4c596f628ae96d4261e3204a5612caf90af70",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
    "META-INF/com/google/android/update-binary": "3f4c6cf21a52b3905bf3d6025738f950b01bf42fa754dc84319ae3e59a0274b4 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
+   "NOTICE": "9f5e3b31da53fe266e956ab5270530b97a8e47f654128c58693d5230ab1060b9 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "8db9c4fe16e538276066e812caf7a22c11e6de44cb059055a28b0768c2a02827",
-  "version": 2
+  "sha256": "d8f9fa311701b8998fb120fee6d261fb9ea7a2908c8d6c5dc25c158bd47a4053",
+  "version": 3
  },
  "stock-restore": {
-  "content": "07ed2e466d1a4bd86750d3ae9439fb883fca9094a216bfc50766ce3d52d48b54",
+  "content": "c8a584bf065d1ba1ef9d91f5fd1dacd8a83df25d3373f6a263d78b6eac8472ae",
   "members": {
    "COPYING.GPL-2.0": "edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6 644",
    "LICENSE": "e20299dabe11e42307e0b7a239c3dcaa3f173fbb2f57604c11a86e1bf66c5272 644",
-   "META-INF/com/google/android/update-binary": "31fb791f1c194cf9426f6964649ea19ee3803b72c003af60d774f0a549df717a 755",
+   "META-INF/com/google/android/update-binary": "a46341a1673fad2d216f9e20f460490e73250b4f1f80814131ba43e266f521c2 755",
    "META-INF/com/google/android/updater-script": "6266ed44b8f8402f77a97eb6b001779eed443be18b7d7440601bba295ae837f3 644",
-   "NOTICE": "09dbecec86831f2e19f95688500f7af9d574e54a8335800b4e279ec963654f35 644",
+   "NOTICE": "9f5e3b31da53fe266e956ab5270530b97a8e47f654128c58693d5230ab1060b9 644",
    "bin/biscuit-tool": "c6629126eb279fa5360ab3fb5a10a48c219149f590bfadb51ddedaff27790997 755",
    "bin/busybox": "a364319202fcbf94904916afb5e11e7dc5e210b480696716a8b7ea387af20581 755",
+   "common/disk-safe.sh": "9b8a1880916ce97eb2db79fa4f598caa01240ccdfd479dbd40716faa653af64a 644",
    "common/functions.sh": "778cc5acefc8d52b9f290f07b0ad60b5a8316b83b3ab3122e216f24681d94f9f 644"
   },
-  "sha256": "a9e242eb337975732d252800c17ed86039ed49bdfa34271d00f8477fd98d63b3",
-  "version": 2
+  "sha256": "6918aa10b2142404257ba3632e58440692c46001f4c79dbcf6e1c090fbd2bdfd",
+  "version": 3
  }
 }

@@ -261,6 +261,101 @@ class SignIn(unittest.TestCase):
                              "Too many attempts. Wait a few minutes.")
 
 
+class SignedOutBody(unittest.TestCase):
+    """A signed-out POST with a body gets the whole refusal, not a reset; so
+    does a sign-in that is throttled (429)."""
+
+    def setUp(self):
+        self.s = settings()
+        self.ran = []
+        for name, value in (("_run_fixed", lambda *a, **k: self.ran.append(a) or (0, b"")),
+                            ("unseal", lambda body, addr: body)):
+            patcher = mock.patch.object(self.s, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(self.s.Handler, "log_message", lambda *a: None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self.srv = Server(("127.0.0.1", 0), self.s.Handler)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def post(self, body, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20)
+        try:
+            conn.request("POST", "/api/antenna", body,
+                         dict({"Content-Type": "application/json", "Connection": "close"},
+                              **(headers or {})))
+            r = conn.getresponse()
+            return r.status, r.getheader("Set-Cookie"), r.read()
+        finally:
+            conn.close()
+
+    def test_body_is_read_and_the_401_arrives(self):
+        body = json.dumps({"action": "set", "choice": "b", "pad": "x" * 60000})
+        for _ in range(12):
+            status, cookie, data = self.post(body)
+            self.assertEqual(status, 401)
+            self.assertEqual(json.loads(data), {"error": "not authenticated"})
+            self.assertIsNone(cookie)
+        self.assertEqual(self.ran, [])
+
+    def test_body_does_not_spoil_the_next_request(self):
+        """On one kept-open connection the body is not read as the next request."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20)
+        try:
+            for _ in range(3):
+                conn.request("POST", "/api/antenna", json.dumps({"action": "set", "pad": "x" * 5000}),
+                             {"Content-Type": "application/json"})
+                r = conn.getresponse()
+                self.assertEqual((r.status, json.loads(r.read())),
+                                 (401, {"error": "not authenticated"}))
+        finally:
+            conn.close()
+        self.assertEqual(self.ran, [])
+
+    def test_throttled_sign_in_reads_its_body(self):
+        """A throttled POST /login answers 429 before checking anything, and
+        on a kept-open connection its body must not be read as the next
+        request (which answered 400 and ended the connection)."""
+        body = json.dumps({"username": "user", "password": "x" * 5000})
+        with mock.patch.object(self.s, "throttled", return_value=True):
+            conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=20)
+            try:
+                for _ in range(3):
+                    conn.request("POST", "/login", body, {"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    data = r.read()
+                    self.assertEqual(r.status, 429, data[:80])
+                    self.assertEqual(json.loads(data), {"error": "too many attempts; wait a few minutes"})
+            finally:
+                conn.close()
+        self.assertEqual(self.ran, [])
+
+    def test_larger_or_bad_length_still_answers(self):
+        for length in ("70000", "-1", "abc"):
+            sock = socket.create_connection(("127.0.0.1", self.srv.server_address[1]), timeout=20)
+            try:
+                sock.sendall(("POST /api/antenna HTTP/1.1\r\nHost: x\r\nConnection: close\r\n"
+                              "Content-Length: %s\r\n\r\n{}" % length).encode())
+                got = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    got += chunk
+            finally:
+                sock.close()
+            self.assertTrue(got.startswith(b"HTTP/1.1 401"), got[:40])
+        self.assertEqual(self.ran, [])
+
+
 class Length(unittest.TestCase):
     """New passwords need 10 characters, on the server and in the page."""
 

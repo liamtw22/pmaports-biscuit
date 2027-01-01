@@ -24,16 +24,24 @@ description="Home Assistant voice satellite over the ESPHome native API"
 #   biscuit_speaker the shared output, so TTS goes through the speaker
 #                   correction, compressor and limiter like every other source.
 #
-# WAKE WORD: 'alexa' by default, which is apt for the hardware. Others shipped:
-# okay_nabu, hey_jarvis, hey_mycroft, hey_luna, hey_morgan, okay_computer,
-# hey_home_assistant, choo_choo_homie. Set WAKE_MODEL in conf.d to change it.
+# WAKE WORD: 'okay_nabu' (Okay Nabu) by default from v1.1; 'alexa' before. An
+# Echo updated with Alexa as its only stored wake word moves to the default
+# once (apply_wake_default_v11 in lva-src/__main__.py, marker
+# /opt/persist/voice-wake-default-v11). Others shipped: alexa, hey_jarvis,
+# hey_mycroft, hey_luna, hey_morgan, okay_computer, hey_home_assistant,
+# choo_choo_homie. Set WAKE_MODEL in conf.d to change it; WAKE_MODEL=alexa
+# keeps Alexa, and the one-time move then changes nothing.
+# They are in site-packages/wakewords/internal/microwakeword (LVA v2.0.0's
+# layout, #591); the words Home Assistant sends are kept in
+# wakewords/downloaded/microwakeword, and start_pre carries over the ones an
+# earlier version kept in site-packages/local/external_wake_words.
 #
 # THE TFLITE DEPENDENCY - do not let this regress:
 #
 #   pymicro-wakeword and pyopen-wakeword each ship a bundled
 #   libtensorflowlite_c.so built for x86-64 GLIBC, and 2.x has no wheels on PyPI
 #   at all, so the ARM path is broken upstream. Both packages' copies are
-#   symlinked to /usr/lib/biscuit-tflite/libtensorflowlite_c.so - TensorFlow Lite 2.17.0 built
+#   symlinked to /usr/lib/biscuit-tflite/libtensorflowlite_c.so - TensorFlow Lite 2.22.0 built
 #   for aarch64 musl in the pmbootstrap aarch64 buildroot. Reinstalling either
 #   package via pip WILL restore the x86-64 blob and break wake word loading
 #   with "Error loading shared library ld-linux-x86-64.so.2".
@@ -42,18 +50,44 @@ description="Home Assistant voice satellite over the ESPHome native API"
 # so the assistant runs without it. biscuit-dsp already does that processing.
 
 : ${VA_NAME:=$(hostname)}
-: ${WAKE_MODEL:=alexa}
+: ${WAKE_MODEL:=okay_nabu}
 : ${VA_PORT:=6053}
 # Explicit, so the assistant never has to guess its interface or address.
 : ${VA_IFACE:=wlan0}
 # The interface the API answers on (default: the one it listens on); "any"
-# answers on every interface, as before v1.0.1.
+# answers on every interface and every address of the Echo (the USB link's
+# too), while mDNS still announces the Wi-Fi address. Until v1.1 "any" still
+# listened on the Wi-Fi address only.
 : ${VA_BIND_IFACE:=${VA_IFACE}}
-case "$VA_BIND_IFACE" in any) _va_bind="" ;; *) _va_bind="--bind-interface ${VA_BIND_IFACE}" ;; esac
+case "$VA_BIND_IFACE" in any) _va_bind="--listen-all-addresses" ;; *) _va_bind="--bind-interface ${VA_BIND_IFACE}" ;; esac
 # Extra options for the assistant, for example --debug while diagnosing. Set
 # it in /etc/conf.d/biscuit-voice-assistant; empty by default.
 : ${VA_EXTRA_ARGS:=}
 : ${VA_HOME:=/usr/lib/linux-voice-assistant}
+# A voice run that has had no step from Home Assistant for this many seconds
+# is ended, so the wake word works again (a ringing timer or a reply still
+# playing is never ended). 0 turns it off; set it in conf.d.
+: ${VA_RUN_STALL_S:=120}
+# THE ENCRYPTED CONNECTION to Home Assistant (N-1). The settings page's
+# "Create key" writes /opt/persist/encryption.key (the base64 text of 32
+# random bytes and a line end, mode 0600) and restarts this service; its
+# "Require encryption" writes /opt/persist/voice-require-encryption. With a
+# key the API also serves encrypted (Noise) clients that have it, beside plain
+# ones, and only encrypted ones when that is required. Without a key (the
+# default) nothing changes. The assistant only reads the key: nothing here or
+# in an update makes one. "Remove key" on the page is the off switch.
+# The Require flag means nothing without a key: with no key file, or an empty
+# one, no option is passed and plain clients are served (the page never leaves
+# the flag without the key, and its network reset removes both). A key
+# file that is there but broken, with the flag, refuses every client (the
+# assistant logs an ERROR line at start).
+_va_enc=""
+if [ -s /opt/persist/encryption.key ]; then
+	_va_enc="--enable-encryption --encryption-key-file /opt/persist/encryption.key"
+	if [ -e /opt/persist/voice-require-encryption ] || [ -L /opt/persist/voice-require-encryption ]; then
+		_va_enc="$_va_enc --require-encryption"
+	fi
+fi
 
 # Invoked through env(1): OpenRC does not reliably pass an exported environment
 # to a supervised process, and without XDG_RUNTIME_DIR PortAudio cannot see the
@@ -107,15 +141,32 @@ command="/usr/bin/biscuit-voice-assistant-wait.sh"
 # Stock opens the command stream while its wake acknowledgement is playing.
 # Our processed chain contains the local playback reference and AEC, so do the
 # same instead of dropping the beginning of commands spoken after "Alexa".
+#
+# Three options of LVA (v2.0.0, still in v2.2.1) are given explicitly, so that
+# a later change of upstream's defaults cannot move them silently:
+#   --enable-sendspin-bridge 0   the bridge controls a Sendspin player through
+#                                its control socket; this device's player has
+#                                none, so the bridge would only poll PulseAudio.
+#   --enable-remote-unmute 1     Home Assistant may mute and unmute the
+#                                microphones, as before; the hardware mute
+#                                stays the only truth (the va-leds agent).
+#   --refractory-seconds 2       after an accepted wake word, further
+#                                detections are blocked for 2 s (v1.0's value;
+#                                upstream's default is 0, off).
+# --voice-pipeline (v2.2.1) is NOT given: the select "Voice pipeline" in Home
+# Assistant chooses, the choice is stored in the preferences, and an option
+# here would overwrite that choice at every start.
 # The TFLite runtime for the wake-word models is an aarch64 MUSL build that
 # lives inside pymicro_wakeword; libtensorflowlite_c.so needs
 # libtensorflow-lite.so beside it and carries no RPATH, so without this the
 # loader cannot resolve it and every wake word fails with a bare
 # "Error loading shared lib". Scoped to this service rather than
 # /etc/ld-musl-aarch64.path so nothing else on the system sees these.
-_LVA_TFLITE=/usr/lib/biscuit-tflite:/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/pymicro_wakeword/lib
+_LVA_TFLITE=/usr/lib/biscuit-tflite:/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/pymicro_wakeword/lib
+# The assistant's site-packages, where its wake words are (start_pre).
+_LVA_SP=/usr/lib/linux-voice-assistant/lib/python3.15/site-packages
 
-command_args="${VA_IFACE} /usr/bin/env LD_LIBRARY_PATH=${_LVA_TFLITE} XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse ${VA_HOME}/bin/python -m linux_voice_assistant --name '${VA_NAME}' --audio-input-command /usr/bin/biscuit-mic-direct.sh --audio-output-device pulse/biscuit_speaker --music-output-device pulse/biscuit_speaker --wake-model ${WAKE_MODEL} --port ${VA_PORT} --network-interface ${VA_IFACE} --preferences-file /opt/persist/voice-assistant-prefs.json --processed-mic-profile biscuit-stock-afe-r106-direct --wake-input-agc --listen-during-wake-sound ${_va_bind} ${VA_EXTRA_ARGS} ${VA_SOUNDS}"
+command_args="${VA_IFACE} /usr/bin/env LD_LIBRARY_PATH=${_LVA_TFLITE} XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse ${VA_HOME}/bin/python -m linux_voice_assistant --name '${VA_NAME}' --audio-input-command /usr/bin/biscuit-mic-direct.sh --audio-output-device pulse/biscuit_speaker --music-output-device pulse/biscuit_speaker --wake-model ${WAKE_MODEL} --port ${VA_PORT} --network-interface ${VA_IFACE} --preferences-file /opt/persist/voice-assistant-prefs.json --processed-mic-profile biscuit-stock-afe-r106-direct --wake-input-agc --listen-during-wake-sound --enable-sendspin-bridge 0 --enable-remote-unmute 1 --refractory-seconds 2 --run-stall-seconds ${VA_RUN_STALL_S} ${_va_bind} ${_va_enc} ${VA_EXTRA_ARGS} ${VA_SOUNDS}"
 supervisor="supervise-daemon"
 # Respawn forever. The command is a low-cost network wait wrapper until wlan0
 # has an IPv4 address, then it execs LVA. If connectivity is later lost and
@@ -151,6 +202,34 @@ start_pre() {
 	# Readable by root and the wheel group (the owner's account) only.
 	checkpath -f -m 0640 -o root:wheel /var/log/biscuit-voice-assistant.log
 	checkpath -d -m 0755 -o root:root /opt/persist 2>/dev/null || true
+
+	# The update from LVA v1.x (v1.0.x of this port) to v2.0.0. Both steps run
+	# at every start, cost nothing once done, never wait and never fail the
+	# start.
+	#
+	# (1) v1.x kept the wake words Home Assistant sent as <id>.json and
+	# <id>.tflite in site-packages/local/external_wake_words; v2.0.0 reads them
+	# from wakewords/downloaded/microwakeword (#591). Copy them there, never
+	# over a file that is already there, so a word HA sent before keeps working.
+	if [ -d "$_LVA_SP/local/external_wake_words" ]; then
+		for _f in "$_LVA_SP"/local/external_wake_words/*.json \
+			"$_LVA_SP"/local/external_wake_words/*.tflite; do
+			[ -f "$_f" ] || continue
+			# Test, then copy: the -n option of cp is missing in older BusyBox versions.
+			_dest=$_LVA_SP/wakewords/downloaded/microwakeword/${_f##*/}
+			[ -e "$_dest" ] || [ -L "$_dest" ] || cp "$_f" "$_dest" 2>/dev/null || true
+		done
+	fi
+	# (2) v2.0.0 migrates the preferences file once and records it in
+	# "applied_migrations". Before that first run, keep one copy of the v1.x
+	# file as voice-assistant-prefs.json.v1, for a reflash back to v1.0.x; it is
+	# never replaced.
+	if [ -f /opt/persist/voice-assistant-prefs.json ] \
+		&& [ ! -e /opt/persist/voice-assistant-prefs.json.v1 ] \
+		&& [ ! -L /opt/persist/voice-assistant-prefs.json.v1 ] \
+		&& ! grep -q '"applied_migrations"' /opt/persist/voice-assistant-prefs.json 2>/dev/null; then
+		cp -p /opt/persist/voice-assistant-prefs.json /opt/persist/voice-assistant-prefs.json.v1 2>/dev/null || true
+	fi
 
 	# biscuit-pipewire returns once pipewire is up, but pipewire-pulse takes a
 	# moment longer to accept connections. Bounded wait - never block boot.

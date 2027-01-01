@@ -1,29 +1,93 @@
 # Pinned contents of biscuit-sendspin-venv.tar.gz, recovered from the shipped
-# venv's dist-info on 2026-09-20. Every one of these came from PyPI; the
-# sendspin package itself does NOT appear here because it is installed from
-# git, see build-sendspin-venv.sh.
+# venv's dist-info on 2026-09-20, changed for sendspin 9.1.0 on 2026-11-22
+# (aiosendspin and the three added distributions below) and moved to the newest
+# releases the player allows later the same day (v1.1 "fully up to date"), and
+# again on 2026-12-18 (v1.1 takes the newest of everything): av, cryptography,
+# markdown-it-py and qrcode moved, multidict left the venv.
+# Every one of these comes from PyPI; the sendspin package itself does NOT
+# appear here because it is installed from git, see build-sendspin-venv.sh.
+#
+# THE RULE FOR THE PINS: each is the newest release on PyPI that the declared
+# requirements of sendspin-cli 9.1.0 (aiosendspin[server]~=10.2.2,
+# aiosendspin-mpris~=2.1.1, av>=15, pillow>=10, qrcode>=8.0, rich>=13,
+# textual-image>=0.13, ...), of aiosendspin 10.2.2 and of everything below them
+# allow, as measured on 2026-12-18. sendspin-cli 9.1.0 (2026-10-27) is still
+# its newest release. Two are held back by the player's own bounds, and say
+# so: aiosendspin (14.0.0 exists, of 2026-12-14; 10.2.2 is the newest 10.2.x)
+# and aiosendspin-mpris (3.1.0 exists; 2.1.1 is the newest 2.1.x). sendspin-cli's
+# unreleased main asks aiosendspin~=12.0.0 and aiosendspin-mpris~=3.0.0, so even
+# its next release would not allow aiosendspin 14. The patches and the ring
+# module are written for sendspin 9.1.0 and aiosendspin 10.2.2, so those two
+# do not move.
+# aiosendspin[server] needs av, numpy and pillow: av is pinned below, numpy
+# comes from the system (py3-numpy), and pillow is pinned below.
 #
 # av is listed for the version pin only. It MUST be installed --no-binary,
 # because the wheel bundles its own FFmpeg including libx264 and libx265.
+# av 19.1.0 (2026-12-12) is built against Alpine's current FFmpeg (ffmpeg-dev,
+# FFmpeg 9.1 on 2026-12-18: libavcodec.so.63 and siblings); its binary wheels
+# bundle FFmpeg 9.1 (its changelog). 19.0.2 (FFmpeg 9.0) was the pin from
+# 2026-11-22, and 18.1.0 (FFmpeg 8) before. 19.1.0 adds features and
+# deprecates reading codec settings through a stream (stream.cctx instead);
+# aiosendspin 10.2.2 uses codec contexts directly (the recipe's checks). The
+# recipe installs it with --no-binary av BEFORE this file, so the line here
+# only has to agree. Building it fetches Cython and setuptools into pip's
+# isolated build environment (neither ends up in the venv).
 aiosendspin-mpris==2.1.1
-aiosendspin==6.0.5
-av==18.1.0
+aiosendspin==10.2.2
+av==19.1.0
+# Added by aiosendspin 10 (its pyproject: cpace>=0.1.0, cryptography>=42,
+# noiseprotocol>=0.3.1). sendspin 9.1.0's own uv.lock resolves cpace 0.1.0,
+# cryptography 50.0.1 and noiseprotocol 0.3.1, and the first rebuilt venv
+# (22 November 2026, Python 3.14.10 in the aarch64 build chroot) held exactly
+# those; cryptography moved to 50.0.2 then and to 51.0.1 on 2026-12-18, the
+# newest release (no upper bound anywhere above it; 51.0 drops nothing
+# aiosendspin, cpace or noiseprotocol use), which has the same wheel file
+# cp311-abi3-musllinux_1_2_aarch64 on PyPI (compiled, Rust; not built here; it
+# carries its own libgcc_s in cryptography.libs, so no new so: library is
+# needed) and cffi>=2.0.0 is met by the cffi pin below. cpace and noiseprotocol
+# are pure Python (noiseprotocol installs the module `noise`).
+cpace==0.1.0
+cryptography==51.0.1
+noiseprotocol==0.3.1
+# multidict is NOT in the venv any more (2026-12-18). It was there from
+# 22 November only because Alpine's aiohttp 3.14.3 declared multidict<7.0 while
+# Alpine ships multidict 7.2.1, so pip put 6.9.1 into the venv. Alpine's
+# py3-aiohttp is 3.14.5 now, which declares multidict<8.0, so the system's
+# py3-multidict (a dependency of py3-aiohttp) satisfies it and `pip check`
+# passes without a copy here: multidict comes from the system like aiohttp.
+# The pins from here on were held from the 6.0.5 build until 22 November 2026
+# and are now the newest releases (a line says where one is unchanged because
+# it already is the newest). Moved on 2026-12-18: markdown-it-py 4.3.0 ->
+# 4.4.0 (rich asks >=2.2.0) and qrcode 8.2 -> 8.3.1 (the player asks >=8.0;
+# its only dependencies are extras). Floors of the new code: mashumaro>=3.14,
+# orjson>=3.10.0, pillow>=11.0.0 (the server extra). mashumaro 3.23 asks
+# typing_extensions>=4.14.0 (Alpine's py3-typing-extensions is 4.16.0).
+# zeroconf (0.154.0), numpy
+# (2.5.5), aiohttp (3.14.5), multidict (7.2.1) and typing_extensions (4.16.0, which mashumaro
+# imports) come from the system site-packages (py3-zeroconf, py3-numpy,
+# py3-aiohttp, py3-typing-extensions: installed by the recipe's apk add and
+# named in the subpackage's depends=; py3-multidict comes with py3-aiohttp) and
+# are NOT in the venv. The only other
+# distribution in the venv is pip (the newest at build time), which is not pinned
+# here. setuptools, wheel and packaging are not in the venv: the recipe does
+# not install them and refuses to pack a venv that holds one.
 cffi==2.1.1
 dbus-next==0.2.3
-markdown-it-py==4.2.0
-mashumaro==3.22
+markdown-it-py==4.4.0
+mashumaro==3.23
 mdurl==0.1.2
 mpris-api==1.3.0
-orjson==3.12.0
-pillow==12.3.0
+orjson==3.13.0
+pillow==13.0.0
 pulsectl-asyncio==1.3.2
 pulsectl==24.12.0
-pycparser==3.0
+pycparser==3.12
 Pygments==2.21.0
-qrcode==8.2
+qrcode==8.3.1
 readchar==4.2.2
 rich==15.0.0
 sounddevice==0.5.6
-textual-image==0.13.2
+textual-image==0.14.4
 tunit==1.7.2
 Unidecode==1.4.0

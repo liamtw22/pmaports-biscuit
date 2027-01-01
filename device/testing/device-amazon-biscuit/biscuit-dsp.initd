@@ -30,6 +30,9 @@ respawn_max=0
 
 depend() {
 	need localmount
+	# The Level is derived from /opt/persist/level_db in start_pre: the store
+	# must be mounted, and a pending reset applied, before that is read.
+	after biscuit-persist
 	before bluealsa
 }
 
@@ -49,13 +52,17 @@ start_pre() {
 		return 1
 	fi
 	checkpath -d -m 0755 /run/biscuit-dsp
-	# The EQ the settings page shows is /opt/persist/eq.json; the files this
-	# reads are on the root filesystem and do not follow it through a reset or
-	# a reflash on their own. Re-derive them before starting. Never fatal: a
-	# failure here leaves the previous EQ, which is still a working one.
+	# The EQ the settings page shows is /opt/persist/eq.json, and the speaker's
+	# Level is /opt/persist/level_db; the files this reads are on the root
+	# filesystem and do not follow them through a reset or a reflash on their
+	# own. Re-derive them before starting (the Level file is removed when
+	# nothing is stored). Never fatal: a failure here leaves the previous
+	# files, which are still a working set. Bounded in time as well: a hang
+	# here would hold back every service OpenRC starts after this one, and the
+	# voice service needs this one, so "local" and Wi-Fi with it.
 	if [ -r /usr/bin/biscuit_eq.py ]; then
-		python3 /usr/bin/biscuit_eq.py --apply || \
-			ewarn "could not re-apply the EQ from /opt/persist/eq.json"
+		timeout 20 python3 /usr/bin/biscuit_eq.py --apply || \
+			ewarn "could not re-apply the EQ and Level from /opt/persist"
 	fi
 	return 0
 }

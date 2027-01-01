@@ -2,8 +2,9 @@ Ask Music Assistant for the visualiser and colour roles.
 
 The daemon hardcodes [Roles.PLAYER], so the ring could never be driven from
 the music: Music Assistant supports visualizer@v1 and color@v1 and grants both
-the moment they are requested, but nothing was asking. Verified against a live
-server, which replied
+the moment they are requested, but nothing was asking. Verified (on
+aiosendspin 6.0.5, the player this replaces) against a live server, which
+replied
 
   active_roles=['player@v1','controller@v1','color@v1','visualizer@v1','metadata@v1']
 
@@ -12,40 +13,52 @@ count requested here) and VISUALIZATION_BEAT.
 
 The roles have to go on the PLAYER rather than a client of our own. A
 standalone VISUALIZER+COLOR client is legal and the server grants it both
-roles, but it never receives a stream/start, so _current_visualizer_config
-stays None and every frame is dropped before the callback. Measured: the
+roles, but it never receives a stream/start, so no visualizer stream config
+is ever current and every frame is dropped before the callback. Measured: the
 standalone client received colour and zero frames; the player received all
 three feeds.
 
 n_disp_bins is 12 because the ring has twelve segments, so the server does the
 band mapping and the device does not have to. Everything else here follows
-sendspin's own reference client in sendspin/tui/app.py: all six types, a
-65536 buffer, and a mel scale from 20 Hz to 20 kHz. METADATA and CONTROLLER are requested unconditionally, not only when
-MPRIS works: there is no session bus here, so the upstream condition meant
-the server was never asked for its metadata or controller state at all.
+sendspin's own reference client in sendspin/tui/app.py: a 65536 buffer and a
+mel scale from 20 Hz to 20 kHz. METADATA and CONTROLLER are requested
+unconditionally, not only when MPRIS works: there is no session bus here, so
+the upstream condition meant the server was never asked for its metadata or
+controller state at all.
 
-We had asked for four
-types, which is why f_peak and pitch never arrived - the server was not
-withholding them.
+Sendspin 1.0 (aiosendspin 10, sendspin-cli 9): the hello's visualizer support
+object carries only buffer_capacity; the types, the frame rate and the
+spectrum are the visualizer object of client/state, which the client class
+takes as visualizer_state (it raises if types, rate_max or spectrum are put
+in the support object). The role stays "visualizer@v1". The five types left on
+the v1 wire are requested; "pitch" (binary type 21, which the spec now
+reserves) is not: the server sends it only to a hello that carries the old
+stream configuration and the client class no longer parses it.
+
+Since 9.1.0 the daemon makes ONE client and reuses it for every connection
+(it used to make one per incoming connection), so the visualiser is attached
+once, where that client is made in server-initiated mode. The client-initiated
+mode is attached by sendspin-client-visualizer.diff.
 
 Everything else lives in biscuit_sendspin_viz, which this only calls, so that
 the vendored application carries as little of ours as possible.
 
 --- a/sendspin/daemon/daemon.py
 +++ b/sendspin/daemon/daemon.py
-@@ -12,6 +12,11 @@
- 
+@@ -12,6 +12,12 @@
  from aiohttp import ClientError, web
- from aiosendspin.client import ClientListener, SendspinClient
+ from aiosendspin.client import ClientListener, PairingSupport, SendspinClient
+ from aiosendspin.models.core import ServerCommandPayload
 +from aiosendspin.models.visualizer import (
 +    ClientHelloVisualizerSpectrum,
 +    ClientHelloVisualizerSupport,
++    VisualizerStatePayload,
 +)
 +import biscuit_sendspin_viz
- from aiosendspin.models.core import GroupUpdateServerPayload, ServerCommandPayload
  from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
+ from aiosendspin.noise.driver import HandshakeAbortedError
  from aiosendspin_mpris import MPRIS_AVAILABLE, SendspinMpris
-@@ -85,9 +90,13 @@
+@@ -80,9 +86,13 @@
      def _create_client(self) -> SendspinClient:
          """Create a new SendspinClient instance."""
          assert self._audio_handler is not None
@@ -62,15 +75,21 @@ the vendored application carries as little of ours as possible.
  
          supported_formats = detect_supported_audio_formats(self._args.audio_device)
          if self._args.preferred_format is not None:
-@@ -102,6 +111,15 @@
+@@ -99,6 +109,21 @@
                  manufacturer=self._args.manufacturer,
                  product_name=self._args.product_name,
              ),
-+            visualizer_support=ClientHelloVisualizerSupport(
-+                buffer_capacity=65536,
++            # Sendspin 1.0 (aiosendspin 10): the hello says only how much
++            # the client can buffer; what to stream (types, rate, spectrum)
++            # is the client/state visualizer object, below. The client
++            # class refuses a hello that carries both.
++            visualizer_support=ClientHelloVisualizerSupport(buffer_capacity=65536),
++            visualizer_state=VisualizerStatePayload(
++                # The five types the v1 wire carries; the reserved
++                # type 21 (pitch) is no longer sent to a client/state
++                # client, and the client class no longer parses it.
++                types=["loudness", "spectrum", "beat", "peak", "f_peak"],
 +                rate_max=30,
-+                types=["loudness", "spectrum", "beat", "peak",
-+                       "f_peak", "pitch"],
 +                spectrum=ClientHelloVisualizerSpectrum(
 +                    n_disp_bins=12, scale="mel", f_min=20, f_max=20000
 +                ),
@@ -78,11 +97,11 @@ the vendored application carries as little of ours as possible.
              player_support=ClientHelloPlayerSupport(
                  supported_formats=supported_formats,
                  buffer_capacity=32_000_000,
-@@ -304,6 +322,7 @@
-             # Per spec: always complete the handshake before deciding which
-             # server to keep.
-             client = self._create_client()
-+            biscuit_sendspin_viz.attach(client)
+@@ -220,6 +245,7 @@
  
-             try:
-                 await client.attach_websocket(ws)
+         await self._seed_last_playback_server()
+         client = self._create_client()
++        biscuit_sendspin_viz.attach(client)
+         self._attach_client(client)
+         client.add_disconnect_listener(self._on_disconnect)
+ 

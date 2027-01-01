@@ -4,7 +4,8 @@
 # window open, trust given only to bonds new since the window opened, trust read
 # from BlueZ's store) and pair-session.sh (the list of bonds that exist when a
 # window opens, the marker written before pairing opens, the window's trust
-# loop). Not packaged.
+# loop, the answer when a known phone pairs again), and the line of BlueZ's
+# main.conf that makes it ask (biscuit-btid.initd). Not packaged.
 #
 #     busybox sh tools/tests/test-btaudio-window.sh
 #     dash tools/tests/test-btaudio-window.sh dash
@@ -286,6 +287,7 @@ rewrite() { # IN OUT
 		-e 's#/var/lib/bluetooth#${FX}/store#g' \
 		-e 's#/opt/persist#${FX}/persist#g' \
 		-e 's#/usr/bin/biscuit-#${FX}/bin/biscuit-#g' \
+		-e "s#/usr/libexec/biscuit-btlog-filter.awk#$PKG/biscuit-btlog-filter.awk#g" \
 		-e 's#/sys/class/bluetooth/hci0#${FX}/hci0#g' \
 		-e 's#\([ =]\)/etc/#\1${FX}/etc/#g' \
 		-e 's#^PATH=.*#PATH=$FXPATH#' \
@@ -433,6 +435,19 @@ check "1: pairable is no after the first pass" eq "$(snap 1 pairable)" no
 check "1: pairable is no after the second pass" eq "$(snap 2 pairable)" no
 check "1: nothing was logged about pairing being open" [ "$(logn 'pairing was open')" = 0 ]
 
+newcase "1b a log from before the filter is cleaned at start"
+printf '%s\n' \
+	'12:00:00 agent registered' \
+	'[PHONENAMEMARK]> [CHG] Player Track: SONGTITLEMARK' \
+	'[NEW] Device AA:BB:CC:DD:EE:FF PHONENAMEMARK' \
+	'[CHG] Device AA:BB:CC:DD:EE:FF Connected: yes' > "$LOGF"
+echo 2 > "$FAKE/ticks_max"
+runbt "$T/btaudio.sh"
+check "1b: our own line stayed" haslog '12:00:00 agent registered'
+check "1b: the phone's name is gone from the log" sh -c "! grep -q PHONENAMEMARK '$LOGF'"
+check "1b: the title is gone from the log" sh -c "! grep -q SONGTITLEMARK '$LOGF'"
+check "1b: a state line stayed, without the name" haslog '[CHG] Device AA:BB:CC:DD:EE:FF Connected: yes'
+
 newcase "2 re-opening with no window"
 echo 7 > "$FAKE/ticks_max"
 for p in 1 2 3 4 6; do hook $p "echo yes > \"\$FAKE/pairable\""; done
@@ -538,6 +553,23 @@ check "9: the bond is there (pass 2)" in_snap 2 paired "$A_NEW"
 check "9: it is not trusted without the list" nocall "trust $A_NEW"
 check "9: nor kept as trusted on any pass" not_in_snap 3 trusted "$A_NEW"
 
+# The phone's volume is the Echo's volume (biscuit-btvolume carries it), so
+# bluealsa-aplay must touch no mixer and scale nothing. The other options of the
+# start line stay as they are.
+newcase "10 the bluealsa-aplay start line"
+echo 2 > "$FAKE/ticks_max"
+rm -f "$FAKE/running.bluealsa-aplay"
+# start-stop-daemon is also a busybox applet that a busybox shell runs ahead of
+# the fake (a name with a hyphen cannot be a shell function): call the fake by
+# its path, in a copy, and change nothing else.
+sed 's#^\([[:space:]]*\)start-stop-daemon #\1"$FXBIN"/start-stop-daemon #' "$T/btaudio.sh" > "$T/btaudio-ssd.sh"
+grep -q '"$FXBIN"/start-stop-daemon --start' "$T/btaudio-ssd.sh" || { echo "start-stop-daemon rewrite missing" >&2; exit 2; }
+runbt "$T/btaudio-ssd.sh"
+SSD=$(grep 'FAKE start-stop-daemon' "$FAKE/other.log" 2>/dev/null | head -n 1)
+check "10: bluealsa-aplay was started once" eq "$(grep -c 'FAKE start-stop-daemon.*bluealsa-aplay' "$FAKE/other.log" 2>/dev/null)" 1
+check "10: the start line carries --volume=none" sh -c 'case "$1" in *" --pcm=default --volume=none") exit 0 ;; esac; exit 1' sh "$SSD"
+check "10: no software volume and no mixer control" sh -c 'case "$1" in *--volume=software*|*--mixer-control*|*--mixer-name*) exit 1 ;; esac; exit 0' sh "$SSD"
+
 # --- pair-session.sh --------------------------------------------------------------
 
 newps() { # NAME
@@ -632,6 +664,114 @@ check "P7: the old untrusted bond is not trusted" nocall "trust $A_OLD"
 check "P7: the loop ended and closed pairing" sh -c "
 	[ -f '$FAKE/watcher_done' ] && [ ! -e '$FX/run/biscuit-pairing' ] &&
 	[ \"\$(cat '$FAKE/pairable')\" = no ]"
+
+newps "P8 a known phone removed and paired again in the same window"
+bt_add "$A_PHONE" "Phone" yes
+bt_add "$A_OLD" "Old" no
+hook 2 "bt_remove $A_PHONE"
+hook 4 "bt_add $A_PHONE 'Phone' no; cp \"\$FX/run/biscuit-pairing.before\" \"\$FAKE/before.4\""
+runps
+check "P8: the new bond is trusted" grep -q "^trust $A_PHONE " "$FAKE/calls"
+check "P8: the removed bond had left the list, the other had not" sh -c "
+	! grep -qxF '$A_PHONE' '$FAKE/before.4' && grep -qxF '$A_OLD' '$FAKE/before.4'"
+check "P8: the old untrusted bond, there all along, is still not trusted" nocall "trust $A_OLD"
+check "P8: the window ended and closed" sh -c "
+	[ -f '$FAKE/watcher_done' ] && [ ! -e '$FX/run/biscuit-pairing.before' ] && [ \"\$(cat '$FAKE/pairable')\" = no ]"
+
+newps "P9 bluetoothctl gives no list for a moment while the window is open"
+bt_add "$A_OLD" "Old" no
+hook 2 ": > \"\$FAKE/devices_fail\""
+hook 4 "rm -f \"\$FAKE/devices_fail\""
+runps
+check "P9: the old untrusted bond stays an earlier one" nocall "trust $A_OLD"
+
+# BlueZ's question about a known phone that pairs again, as the filter writes it
+# to the window's log.
+PSLOG="\"\$FX/var/log/biscuit-pair-session.log\""
+newps "P10 a known phone that forgot the Echo pairs again: the question is answered"
+bt_add "$A_PHONE" "Phone" yes
+hook 3 "echo 'Request authorization' >> $PSLOG"
+runps
+check "P10: answered yes, once, with the window open" sh -c "
+	[ \"\$(grep -c '^yes ' '$FAKE/stdin.log')\" = 1 ] && grep -q '^yes | marker=yes' '$FAKE/stdin.log'"
+check "P10: the window's agent was made the default, after the marker and before pairing opened" sh -c "
+	awk '/^default-agent \\| marker=yes/ { d = NR } /^pairable on/ { p = NR } END { exit !(d && p && d < p) }' '$FAKE/stdin.log'"
+check "P10: the bond is kept and trusted" sh -c "[ -e '$FAKE/paired/$A_PHONE' ] && grep -qx Trusted=true '$FX/store/$ADAPTER/$A_PHONE/info'"
+check "P10: the window ended and closed" sh -c "
+	[ -f '$FAKE/watcher_done' ] && [ ! -e '$FX/run/biscuit-pairing' ] && [ \"\$(cat '$FAKE/pairable')\" = no ]"
+
+newps "P11 asked twice (the first try failed)"
+hook 2 "echo 'Request authorization' >> $PSLOG"
+hook 5 "echo 'Request authorization' >> $PSLOG"
+runps
+check "P11: answered twice" eq "$(grep -c '^yes ' "$FAKE/stdin.log")" 2
+
+newps "P12 no question, or another one"
+hook 2 "echo 'Request confirmation' >> $PSLOG; echo '[agent] Authorize service' >> $PSLOG; echo 'x Request authorization' >> $PSLOG"
+runps
+check "P12: nothing is answered" eq "$(grep -c '^yes ' "$FAKE/stdin.log")" 0
+
+newps "P13 asked when the window has just been closed"
+hook 3 "rm -f \"\$FX/run/biscuit-pairing\"; echo 'Request authorization' >> $PSLOG"
+runps
+check "P13: not answered" eq "$(grep -c '^yes ' "$FAKE/stdin.log")" 0
+check "P13: the loop ended" [ -f "$FAKE/watcher_done" ]
+
+newps "P14 asked with nobody left to read the answer"
+hook 3 "rm -f \"\$FX/run/biscuit-pair/btpipe\"; echo 'Request authorization' >> $PSLOG"
+runps
+check "P14: the window still ended and closed" sh -c "
+	[ -f '$FAKE/watcher_done' ] && [ ! -e '$FX/run/biscuit-pairing' ] && [ \"\$(cat '$FAKE/pairable')\" = no ]"
+check "P14: no ordinary file was made in the pipe's place" [ ! -e "$FX/run/biscuit-pair/btpipe" ]
+newps "P14b the same, with the pipe there and no reader"
+hook 3 "rm -f \"\$FX/run/biscuit-pair/btpipe\"; mkfifo \"\$FX/run/biscuit-pair/btpipe\"; echo 'Request authorization' >> $PSLOG"
+runps
+check "P14b: the window still ended and closed" sh -c "
+	[ -f '$FAKE/watcher_done' ] && [ ! -e '$FX/run/biscuit-pairing' ] && [ \"\$(cat '$FAKE/pairable')\" = no ]"
+
+check "P15: every bluetoothctl of the window's loop has a time limit" sh -c "
+	awk '/^setsid sh -c/ { on = 1 } on' '$PAIRSESSION' | grep -v '^[[:space:]]*#' | grep bluetoothctl > '$T/loop.txt'
+	[ \"\$(wc -l < '$T/loop.txt')\" = 4 ] && ! grep -vq 'timeout 10 bluetoothctl' '$T/loop.txt'"
+
+# --- biscuit-btid.initd: BlueZ is told to ask, and is started again when it dies --
+
+C=$T/main.conf
+RC_C=$T/confd-bluetooth
+btid() { # start() on $C and $RC_C
+	sed -e "s#^CONF=.*#CONF=$C#" -e "s#^RCCONF=.*#RCCONF=$RC_C#" "$PKG/biscuit-btid.initd" > "$T/btid.sh"
+	env PATH="$BBPATH$PATH" $JOB_SH -c 'ebegin() { :; }; eend() { return "$1"; }; ewarn() { echo "WARN $*"; }
+		. "$1"; start' sh "$T/btid.sh"
+}
+general() { sed -n '/^\[General\]/,/^\[BR\]/p' "$C"; }
+STOCK='[General]\n#Name = BlueZ\n# DeviceID text\n#DeviceID = bluetooth:1234:5678:abcd\n# Defaults to "never"\n#JustWorksRepairing = never\n[BR]\n#PageScanType=\n[AdvMon]\n#RSSISamplingPeriod=0xFF\n'
+printf "$STOCK" > "$C"
+btid
+check "I1: the stock file: asked, not refused" eq "$(general | grep -c '^JustWorksRepairing = confirm$')" 1
+check "I1: and the device identity as before" eq "$(general | grep -c '^DeviceID = bluetooth:0171:0110:0100$')" 1
+check "I1: every other line is as it was" eq "$(grep -v -e '^JustWorksRepairing' -e '^DeviceID' "$C")" \
+	"$(printf "$STOCK" | grep -v -e '^#JustWorksRepairing' -e '^#DeviceID')"
+cp "$C" "$C.1"
+btid
+check "I2: a second start changes nothing" cmp -s "$C" "$C.1"
+printf "$STOCK" | sed 's/^#JustWorksRepairing.*/JustWorksRepairing = never/' > "$C"
+btid
+check "I3: a value the owner has set stays" eq "$(grep '^JustWorksRepairing' "$C")" "JustWorksRepairing = never"
+printf "$STOCK" | grep -v JustWorksRepairing > "$C"
+btid
+check "I4: a file without the line gets it, in [General]" eq "$(general | grep -c '^JustWorksRepairing = confirm$')" 1
+check "I4: once" eq "$(grep -c JustWorksRepairing "$C")" 1
+printf '[General]\n#JustWorksRepairing = never\nDeviceID = bluetooth:0171:0110:0100\n[BR]\n' > "$C"
+btid
+check "I5: an Echo that had the identity already gets it too" eq "$(general | grep -c '^JustWorksRepairing = confirm$')" 1
+SUPER="supervisor=supervise-daemon respawn_delay=2 respawn_max=10 respawn_period=600 "
+check "I6: the service file has the supervisor, once after all these starts" eq "$(grep -v '^#' "$RC_C" | tr '\n' ' ')" "$SUPER"
+check "I6: it is a file a shell can read" $JOB_SH -n "$RC_C"
+printf 'rc_ulimit="-c 0"\n' > "$RC_C"
+btid
+check "I7: other lines of the owner's stay, ours are added" eq "$(grep -v '^#' "$RC_C" | tr '\n' ' ')" "rc_ulimit=\"-c 0\" $SUPER"
+printf 'supervisor=""\n' > "$RC_C"
+btid
+check "I8: a supervisor line the owner has set stays, alone" eq "$(cat "$RC_C")" 'supervisor=""'
 
 echo
 if [ "$fails" -eq 0 ]; then

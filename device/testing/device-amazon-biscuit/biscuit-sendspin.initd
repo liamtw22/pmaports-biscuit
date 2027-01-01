@@ -23,6 +23,8 @@ description="Sendspin audio target - makes the Echo a Music Assistant speaker"
 #     stream - which meant the volume ring never lit and there were two
 #     attenuations in series. --hook-set-volume now routes it to
 #     biscuit-audio instead, so there is one device volume again.
+#     --hook-volume-state carries it back: a change on the buttons or
+#     from Home Assistant is reported, so Music Assistant follows it.
 #
 #   "MPRIS not available: DBus address error"
 #     No session bus for a headless daemon. Affects metadata reporting only,
@@ -65,10 +67,20 @@ export PULSE_RUNTIME_PATH=/run/pipewire/pulse
 # its radio with Bluetooth and a busy channel with every other client, so half
 # the bitrate is margin against the stalls that freeze the visualiser and then
 # stop the music. 48 kHz is the chain's rate, so the device never resamples.
-# Set SENDSPIN_AUDIO_FORMAT="" in /etc/conf.d/biscuit-sendspin to go back to
-# sendspin's own preference; the daemon refuses to start on a format the
-# output cannot take, and this one was validated against it on Device 1.
-: ${SENDSPIN_AUDIO_FORMAT=flac:48000:16:2}
+# One channel (mono) is the default since v1.1: the Echo has one speaker, so
+# the second channel is airtime for nothing (mono sends one channel).
+# The stream choice. A hand-set SENDSPIN_AUDIO_FORMAT in
+# /etc/conf.d/biscuit-sendspin wins over everything and is used as written; set
+# it to "" to go back to sendspin's own preference. Otherwise the first line of
+# /opt/persist/sendspin/audio-format picks one (see start_pre):
+#   mono    flac:48000:16:1   (the default, also with no file)
+#   stereo  flac:48000:16:2
+#   player  flac:48000:24:2   (what sendspin asks for first)
+# The daemon refuses to start on a format the output cannot take. Stereo and
+# player were validated against it on Device 1; mono has not been measured on a
+# device yet (the first sitting of v1.1 does it).
+_fmt_hand=${SENDSPIN_AUDIO_FORMAT+set}
+: ${SENDSPIN_AUDIO_FORMAT=flac:48000:16:1}
 # CONNECT OUT to Music Assistant rather than wait for it to connect in (2.31).
 # Listening leaves recovery to Music Assistant: after a Wi-Fi stall on
 # 2026-09-27 it made no successful attempt for nearly eight hours, through six
@@ -88,9 +100,11 @@ export PULSE_RUNTIME_PATH=/run/pipewire/pulse
 # "No output device matching 'default'" - PortAudio cannot see the PipeWire
 # nodes at all, so the device list comes back empty. Verified by hand: with
 # these two variables set, both "default" and "pipewire" open cleanly.
+# PYTHONDONTWRITEBYTECODE=1: the package ships compiled files (checked-hash);
+# without this the daemon would write more into a read-only or full root.
 command="/usr/bin/env"
 
-command_args="XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse /usr/lib/sendspin/bin/sendspin daemon --name ${SENDSPIN_NAME} --audio-device ${SENDSPIN_AUDIO_DEVICE} --log-level ${SENDSPIN_LOG_LEVEL}${SENDSPIN_AUDIO_FORMAT:+ --audio-format ${SENDSPIN_AUDIO_FORMAT}} --settings-dir /opt/persist/sendspin --hook-set-volume /usr/bin/biscuit-sendspin-volume --hook-start '/usr/bin/biscuit-sendspin-stream start' --hook-stop '/usr/bin/biscuit-sendspin-stream stop' --manufacturer '${SENDSPIN_MANUFACTURER}' --product-name '${SENDSPIN_PRODUCT}'"
+command_args="XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse PYTHONDONTWRITEBYTECODE=1 /usr/lib/sendspin/bin/sendspin daemon --name ${SENDSPIN_NAME} --audio-device ${SENDSPIN_AUDIO_DEVICE} --log-level ${SENDSPIN_LOG_LEVEL} --settings-dir /opt/persist/sendspin --hook-set-volume /usr/bin/biscuit-sendspin-volume --hook-volume-state /run/biscuit-audio/volume --hook-start '/usr/bin/biscuit-sendspin-stream start' --hook-stop '/usr/bin/biscuit-sendspin-stream stop' --manufacturer '${SENDSPIN_MANUFACTURER}' --product-name '${SENDSPIN_PRODUCT}'"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
 output_log="/var/log/sendspin.log"
@@ -110,6 +124,45 @@ depend() {
 	after avahi-daemon biscuit-persist local
 }
 
+# ws://HOST:PORT/PATH and nothing else: HOST in [A-Za-z0-9._-] (no IPv6, no
+# user part), PORT 1-65535 without a leading zero, PATH starting with / in
+# [A-Za-z0-9._/-]; 255 bytes at most. Case patterns and a numeric test only:
+# the text is never evaluated. Returns 0 for a plain URL, 1 for anything else
+# (including an empty one).
+_sendspin_url_ok() {
+	case "$1" in
+	ws://*[!A-Za-z0-9:/._-]*) return 1 ;;
+	ws://?*) ;;
+	*) return 1 ;;
+	esac
+	[ ${#1} -le 255 ] || return 1
+	_u_rest=${1#ws://}
+	case "$_u_rest" in
+	*/*) ;;
+	*) return 1 ;;
+	esac
+	_u_hp=${_u_rest%%/*}
+	_u_path=/${_u_rest#*/}
+	case "$_u_hp" in
+	*:*) ;;
+	*) return 1 ;;
+	esac
+	_u_host=${_u_hp%:*}
+	_u_port=${_u_hp##*:}
+	case "$_u_host" in
+	""|*[!A-Za-z0-9._-]*) return 1 ;;
+	esac
+	case "$_u_path" in
+	*:*) return 1 ;;
+	esac
+	case "$_u_port" in
+	""|0*|*[!0-9]*) return 1 ;;
+	esac
+	[ ${#_u_port} -le 5 ] || return 1
+	[ "$_u_port" -le 65535 ] || return 1
+	return 0
+}
+
 start_pre() {
 	# Settings live on the persistent store so the speaker keeps its identity
 	# across an update flash, like Wi-Fi and the device name.
@@ -127,30 +180,62 @@ start_pre() {
 	done
 	[ -S /run/pipewire/pulse/native ] || ewarn "pipewire-pulse socket not ready after ${i}s; continuing"
 
+	# The stream format (N-2). The command line gets one of three fixed words
+	# or the hand-set value, never text from the file.
+	_fmt=$SENDSPIN_AUDIO_FORMAT
+	if [ -z "$_fmt_hand" ] && [ -f /opt/persist/sendspin/audio-format ]; then
+		# First line only, at most 32 bytes: every byte that is not a
+		# lower-case letter (a CR, a NUL, a quote) becomes "?" before the
+		# comparison, so nothing but the three words can match.
+		_w=$(head -c 300 /opt/persist/sendspin/audio-format 2>/dev/null \
+			| head -n 1 | head -c 33 | tr -c 'a-z\n' '?')
+		case "$_w" in
+		mono) _fmt=flac:48000:16:1 ;;
+		stereo) _fmt=flac:48000:16:2 ;;
+		player) _fmt=flac:48000:24:2 ;;
+		*) ewarn "ignoring an unreadable audio format choice; using mono" ;;
+		esac
+	fi
+	[ -n "$_fmt" ] && command_args="$command_args --audio-format $_fmt"
+
 	# Which server to connect to (see SENDSPIN_SERVER_URL above). The URL is
 	# published under /run for the watchdog, which counts this connection.
 	known=/opt/persist/sendspin/server-url
 	url=
 	case "$SENDSPIN_SERVER_URL" in
 	auto)
-		url=$(/usr/bin/biscuit-sendspin-server /opt/persist/sendspin 5 2>/dev/null)
-		if [ -n "$url" ]; then
-			[ "$url" = "$(cat "$known" 2>/dev/null)" ] || echo "$url" > "$known"
-		else
-			url=$(cat "$known" 2>/dev/null)
-			[ -n "$url" ] && ewarn "Music Assistant did not answer over mDNS; using the last one found"
+		# A server typed in by hand (N-3) replaces the search and leaves
+		# server-url alone. First line only; a bad file is ignored, the
+		# search goes on.
+		_m=
+		if [ -f /opt/persist/sendspin/server-url.manual ]; then
+			_m=$(head -c 300 /opt/persist/sendspin/server-url.manual 2>/dev/null \
+				| head -n 1 | head -c 257 | tr -c 'A-Za-z0-9:/._\n-' '?')
+			if _sendspin_url_ok "$_m"; then
+				url=$_m
+			else
+				ewarn "ignoring a malformed typed server address"
+			fi
+		fi
+		if [ -z "$url" ]; then
+			url=$(/usr/bin/biscuit-sendspin-server /opt/persist/sendspin 5 2>/dev/null)
+			if [ -n "$url" ]; then
+				[ "$url" = "$(cat "$known" 2>/dev/null)" ] || echo "$url" > "$known"
+			else
+				url=$(cat "$known" 2>/dev/null)
+				[ -n "$url" ] && ewarn "Music Assistant did not answer over mDNS; using the last one found"
+			fi
 		fi
 		;;
 	"") ;;
 	*) url=$SENDSPIN_SERVER_URL ;;
 	esac
-	# It reaches the command line, and mDNS supplies the path: accept only a
-	# plain ws://host:port/path.
-	case "$url" in
-	ws://*[!A-Za-z0-9:/._-]*) ewarn "ignoring a malformed server URL"; url= ;;
-	ws://?*:[0-9]*/*) ;;
-	*) url= ;;
-	esac
+	# It reaches the command line, and mDNS or a file supplies it: accept only
+	# a plain ws://host:port/path.
+	if ! _sendspin_url_ok "$url"; then
+		[ -n "$url" ] && ewarn "ignoring a malformed server URL"
+		url=
+	fi
 	checkpath -d -m 0755 -o root:root /run/biscuit-sendspin
 	if [ -n "$url" ]; then
 		command_args="$command_args --url $url"

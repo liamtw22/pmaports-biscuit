@@ -45,6 +45,13 @@ chmod 700 "$PAIR_DIR"
 #
 # /var/log matches every other service here, and the directory always exists.
 LOG=/var/log/biscuit-pair-session.log
+# What bluetoothctl prints holds the other side's words: a phone's name, and
+# the title, artist and album of what it plays. The log gets only the lines
+# the filter builds out of its own words (the status of a device, its address,
+# the question an agent asks); without the filter nothing is written, never
+# the raw output. biscuit-btaudio.sh does the same for its agent session.
+BTLOG_FILTER=/usr/libexec/biscuit-btlog-filter.awk
+btlog() { if [ -r "$BTLOG_FILTER" ]; then exec awk -f "$BTLOG_FILTER"; else exec cat > /dev/null; fi; }
 PEER="$1"
 CAP="${2:-NoInputNoOutput}"
 
@@ -86,7 +93,7 @@ earcon() { /usr/bin/biscuit-earcon "$1" >/dev/null 2>&1 || true; }
 # The sound that goes with the animation, resolved from the same
 # activity->sound table. Silent no-op and always true, so audio can
 # never be the thing that fails a boot, a Wi-Fi bring-up or a setup.
-trap 'ring "stop $PAIR_ANIM"; rm -f /run/biscuit-pairing /run/biscuit-pairing.before; bluetoothctl discoverable off >/dev/null 2>&1; bluetoothctl pairable off >/dev/null 2>&1' INT TERM
+trap 'ring "stop $PAIR_ANIM"; rm -f /run/biscuit-pairing /run/biscuit-pairing.before; timeout 10 bluetoothctl discoverable off >/dev/null 2>&1; timeout 10 bluetoothctl pairable off >/dev/null 2>&1' INT TERM
 
 pkill -f pair-window.sh 2>/dev/null || true
 pkill bluetoothctl 2>/dev/null || true
@@ -99,7 +106,9 @@ nohup sh -c "sleep 3600 > $PIPE" >/dev/null 2>&1 &
 # Readable by root and the wheel group only. (A > redirection keeps an existing
 # file's mode.)
 { touch "$LOG"; chmod 640 "$LOG"; chgrp wheel "$LOG"; } 2>/dev/null || true
-nohup bluetoothctl --agent "$CAP" < "$PIPE" > "$LOG" 2>&1 &
+# One window's log, as before: the output used to be redirected with ">".
+: > "$LOG" 2>/dev/null || true
+nohup bluetoothctl --agent "$CAP" < "$PIPE" 2>&1 | btlog >> "$LOG" &
 sleep 2
 
 # Bonds that exist before the window opens. Only bonds made in it are
@@ -127,6 +136,9 @@ rm -f /run/biscuit-pairing.paired
 
 {
 	printf 'power on\n'
+	# BlueZ asks the default agent, which has to be this one: its question is
+	# answered below, and biscuit-btaudio's never is.
+	printf 'default-agent\n'
 	# No system-alias here. This used to force "Echo-Dot-PMOS" every time a
 	# window opened, overwriting the device name and any Bluetooth name the
 	# owner had set; the name is biscuit-btaudio's and the owner's to decide.
@@ -163,17 +175,49 @@ earcon bt_pairing
 # process group, so an ssh invocation of this script hangs for the full three
 # minutes instead of returning. And `declare -f` to export the function is
 # bash-only; this runs under ash.
+#
+# Every bluetoothctl in it has a time limit: with bluetoothd gone (it can crash)
+# bluetoothctl waits for it for ever, and the window, its animation and its
+# marker stayed until the Echo was restarted.
+export PIPE LOG
 setsid sh -c '
 	i=0
+	asked=0
 	while [ "$i" -lt "$WINDOW_S" ]; do
+		# A phone that forgot the Echo, while the Echo still has its bond, pairs
+		# again as a known device. BlueZ refuses that by default (the phone says
+		# "incorrect PIN or passkey"); with JustWorksRepairing = confirm, which
+		# biscuit-btid sets, it asks the agent. The answer is yes while the
+		# window is open, as for any other phone, and nobody answers outside it,
+		# which BlueZ takes as a no. "<>": opening the pipe only to write waits
+		# for ever if bluetoothctl is gone, and the window would never close.
+		n=$(grep -cx "Request authorization" "$LOG" 2>/dev/null)
+		if [ "${n:-0}" -gt "$asked" ] && [ -p "$PIPE" ] && [ -e /run/biscuit-pairing ]; then
+			asked=$n
+			echo yes 1<>"$PIPE"
+			[ -p /run/biscuit-ring/control ] &&
+				echo "stop $PAIR_ANIM" > /run/biscuit-ring/control 2>/dev/null
+		fi
 		# The window was closed early (the marker went), or the list of the
 		# bonds made before it is gone: nothing more is trusted.
 		[ -e /run/biscuit-pairing ] && before=$(cat /run/biscuit-pairing.before 2>/dev/null) || break
-		for addr in $(bluetoothctl devices Paired 2>/dev/null | awk "\$1 == \"Device\" { print \$2 }" |
+		# A bond removed while the window is open (Remove on the settings
+		# page) is no longer an earlier one: the same phone paired again in
+		# this window is a new bond. It stayed on the list, so it was never
+		# trusted, and biscuit-btaudio removed it once the window had closed:
+		# the phone dropped a few minutes after pairing. Read from the store
+		# BlueZ deletes on a remove, not from a list bluetoothctl could fail
+		# to give, which would make every earlier bond a new one.
+		for addr in $before; do
+			ls /var/lib/bluetooth/*/"$addr"/info >/dev/null 2>&1 && continue
+			before=$(printf "%s\n" "$before" | grep -vxF "$addr")
+			printf "%s\n" "$before" > /run/biscuit-pairing.before
+		done
+		for addr in $(timeout 10 bluetoothctl devices Paired 2>/dev/null | awk "\$1 == \"Device\" { print \$2 }" |
 				grep -E "^([0-9A-F]{2}:){5}[0-9A-F]{2}\$"); do
 			printf "%s\n" "$before" | grep -qxF "$addr" && continue
 			grep -qsx "Trusted=true" /var/lib/bluetooth/*/"$addr"/info && continue
-			bluetoothctl trust "$addr" >/dev/null 2>&1
+			timeout 10 bluetoothctl trust "$addr" >/dev/null 2>&1
 			# Paired: the window has done its job, retire the animation
 			# and let btconnect take over.
 			[ -p /run/biscuit-ring/control ] &&
@@ -190,8 +234,8 @@ setsid sh -c '
 	# Marker first: biscuit-btaudio only re-asserts discoverability
 	# while it exists, so clearing the adapter first would race it.
 	rm -f /run/biscuit-pairing /run/biscuit-pairing.before
-	bluetoothctl discoverable off >/dev/null 2>&1
-	bluetoothctl pairable off >/dev/null 2>&1
+	timeout 10 bluetoothctl discoverable off >/dev/null 2>&1
+	timeout 10 bluetoothctl pairable off >/dev/null 2>&1
 ' </dev/null >/dev/null 2>&1 &
 
 echo "session up with agent $CAP (discoverable and auto-trusting for ${WINDOW_S}s)"

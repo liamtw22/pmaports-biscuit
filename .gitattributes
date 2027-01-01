@@ -1,0 +1,16 @@
+# The kernel package's files are read byte for byte: patch(1) applies the
+# patches to LF kernel sources, abuild sources the APKBUILD with sh, and every
+# file is checked against sha512sums. A CRLF checkout (Git for Windows sets
+# core.autocrlf=true by default) would break all three, so no line-ending
+# conversion here, whatever the clone's settings.
+device/testing/linux-amazon-biscuit/** -text
+
+# The developer tools and their tests run under sh and python3 on Linux and in
+# WSL: a CR at a line end breaks them (dash reads "set -eu\r"), so they are
+# stored and checked out with LF only, also where Git for Windows converts line
+# ends. installer/, its tests included, is byte-exact already by its own
+# .gitattributes.
+tools/**/*.sh text eol=lf
+tools/**/*.py text eol=lf
+tools/ci/** text eol=lf
+.github/workflows/*.yml text eol=lf

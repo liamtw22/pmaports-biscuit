@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:33 +0000
+Subject: [PATCH] mt8163 biscuit mfp2 amp unmute
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0034-mt8163-biscuit-mfp2-amp-unmute.patch (kernel r243)
+---
+ sound/soc/mediatek/mt8163/mt8163-biscuit.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/sound/soc/mediatek/mt8163/mt8163-biscuit.c b/sound/soc/mediatek/mt8163/mt8163-biscuit.c
+index 0588fa980..f18b6faf2 100644
+--- a/sound/soc/mediatek/mt8163/mt8163-biscuit.c
++++ b/sound/soc/mediatek/mt8163/mt8163-biscuit.c
+@@ -15,6 +15,9 @@
+ #include <linux/platform_device.h>
+ #include <sound/soc.h>
+ 
++#define MT8163_BISCUIT_AIC32X4_DOUTCTL          0x35
++#define MT8163_BISCUIT_AIC32X4_MFP2_GPIO_UNMUTE 0x04
++
+ struct mt8163_biscuit_priv {
+ 	struct gpio_desc *speaker_amp;
+ 	struct gpio_desc *dacmux;
+@@ -79,6 +82,22 @@ static int mt8163_biscuit_be_startup(struct snd_pcm_substream *substream)
+ 	struct mt8163_biscuit_priv *priv = snd_soc_card_get_drvdata(rtd->card);
+ 
+ 	mt8163_biscuit_speaker_amp(priv, true);
++
++	/*
++	 * EVT routes the external amplifier mute through TLV320 MFP2.
++	 * Vendor audio programs DOUTCTL=0x04: GPIO output enabled, low = unmute.
++	 */
++	{
++		int ret = snd_soc_component_write(
++			snd_soc_rtd_to_codec(rtd, 0)->component,
++			MT8163_BISCUIT_AIC32X4_DOUTCTL,
++			MT8163_BISCUIT_AIC32X4_MFP2_GPIO_UNMUTE);
++
++		if (ret < 0)
++			dev_warn(rtd->card->dev, "MFP2 amplifier unmute failed: %d\n", ret);
++		else
++			dev_info(rtd->card->dev, "MFP2 amplifier unmuted\n");
++	}
+ 	return 0;
+ }
+ 

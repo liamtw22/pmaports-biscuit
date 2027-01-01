@@ -46,7 +46,7 @@ import sys
 
 RATE = 16000
 LVA = "/usr/lib/linux-voice-assistant"
-SITE = LVA + "/lib/python3.14/site-packages"
+SITE = LVA + "/lib/python3.15/site-packages"
 TFLITE_LIB = "/usr/lib/biscuit-tflite/libtensorflowlite_c.so"
 TFLITE_DIR = "/usr/lib/biscuit-tflite"
 MODELS = SITE + "/pymicro_wakeword/models"
@@ -263,7 +263,7 @@ def run_chain(profile, raw_bytes):
         cmd += [CAL_FLAG[profile], CAL]
     env = dict(os.environ)
     # musl fixes the search path at process start, and libtensorflowlite_c.so
-    # needs libfarmhash, libcpuinfo, libpthreadpool and several libabsl_* from
+    # needs libfarmhash, libcpuinfo and several libabsl_* from
     # the same directory, none of which carry a SONAME. Without this the DNN
     # gate silently does not load and the chain quietly runs the energy VAD -
     # a different, separately qualified chain wearing the same name.
@@ -384,7 +384,7 @@ def ensure_tflite_path():
     """Re-exec with LD_LIBRARY_PATH set, because musl will not read it later.
 
     libtensorflowlite_c.so needs libtensorflow-lite.so, libfarmhash, libcpuinfo,
-    libpthreadpool, libfft2d_* and several libabsl_* from the same directory,
+    libfft2d_* and several libabsl_* from the same directory,
     none of which carry a SONAME or sit on the default search path. musl fixes
     that path when the process starts, so os.environ is too late and ctypes
     fails at the first model load - after the chains have already been run.

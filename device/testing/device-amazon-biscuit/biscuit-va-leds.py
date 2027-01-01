@@ -24,6 +24,12 @@ WHAT THIS REGISTERS, AND HOW HA STAYS RIGHT
   answered the same way with what was really stored, so a refusal reverts in
   HA and a side effect shows.
 
+  The Echo's own software is an update entity too (CS14, see "HOME
+  ASSISTANT'S UPDATE ENTITY" below): its state is the settings server's file,
+  which watch_update() reads every 5 s. Its Install starts nothing: it is
+  answered with "install this from the settings page". Its refresh asks
+  the settings server for a check.
+
 TWO SOURCES WANT THE RING, AND THIS IS THE PRECEDENCE
 -----------------------------------------------------
   activity  the assistant's pipeline states play their activity animations -
@@ -66,6 +72,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import biscuit_services as services
 import sys
@@ -104,6 +111,12 @@ MUTE_LED_FILE = "/opt/persist/mute-led"
 MUTE_LED_MODES = ["High", "Low", "Auto", "Off"]
 LED_MAP_FILE = "/opt/persist/led-map.json"
 DUCK_FILE = "/opt/persist/duck.json"
+# The assistant events that duck other audio (Ring.event). One place, so a later
+# change to what starts a duck is one line. Only wake_word_accepted: with the
+# wake word check Home Assistant may reject a wake word, and music that was
+# ducked for a rejected wake would dip for nothing. The assistant sends it for
+# every kind of run (wake word, button, continued conversation).
+DUCK_EVENTS = ("wake_word_accepted",)
 MIC_ENV = "/opt/persist/mic.env"
 
 # The ambient light sensor.
@@ -142,6 +155,18 @@ KEY_ASSISTANT = 583
 # single press, shorter makes a triple press hard to land.
 LONG_PRESS_S = 0.7
 MULTI_PRESS_S = 0.45
+# A hold is reported to Home Assistant as two events, long_press_start when it
+# passes LONG_PRESS_S and long_press_end when the button comes up, so an
+# automation can act for as long as it is held. An end is sent on the
+# release, when the watcher stops, or this long after the start if no release
+# was seen (a lost event must not leave Home Assistant holding forever). When
+# the link to the assistant drops while a hold is open, the watcher's end
+# cannot go out; it is owed (_hold_end_owed) and sent once at the start of the
+# next connection (send_owed_hold_end). Home Assistant gets it if it is
+# connected to the assistant then; after a restart of the assistant it usually
+# is not yet (it is let in only after registrations_done). A stop of this
+# service sends none: the agent has no SIGTERM handler, so no finally runs.
+LONG_END_S = 30.0
 
 # Deadlines are compared with a tolerance because they are reached by ADDING
 # floats: waking at last_release + 0.45 and testing `now - last_release >= 0.45`
@@ -765,7 +790,12 @@ DEFAULT_MAP = {
     "tts_speaking":       {"effect": "Solid",           "colours": [[0, 255, 255]]},
     "tts_finished":       {"effect": "Drain Out",       "colours": _CY_ON_BLUE, "lifetime": 1},
     "pipeline_error":     {"effect": "Breathe",         "colours": [[255, 17, 0], [0, 0, 0]], "lifetime": 2},
-    "timer_ticking":      {"effect": "Breathe",         "colours": [[0, 153, 255], [0, 0, 0]]},
+    # Held for as long as a timer counts down - after a run the assistant sends
+    # timer_ticking again (peripheral_api.py, v1.1) - so it is quiet: a steady
+    # dim blue, #003366, under the assistant's turn and gone when the timer
+    # rings or is cancelled. It was a full-brightness Breathe, seen only for the
+    # moment between Home Assistant starting a timer and the spoken reply.
+    "timer_ticking":      {"effect": "Solid",           "colours": [[0, 51, 102]]},
     "timer_ringing":      {"effect": "Blink",           "colours": _LTBLUE},
 
     # No lifetime: it loops until zz-boot-done retires it, because "still
@@ -1491,6 +1521,26 @@ def save_eq(s):
     return eq_store.save(s)
 
 
+# This speaker's level against the others in a group (biscuit-dsp LEVEL_CONF):
+# an attenuation applied with the volume taper, so the players can all sit on
+# the same volume number - which Music Assistant's group volume needs to move
+# them by the same amount - while each room still has its own loudness.
+#
+# The value lives in /opt/persist/level_db, which survives a reflash and which
+# "Reset settings" erases; biscuit_eq writes it (atomically) and derives
+# /etc/biscuit/level.conf, the file the DSP reads, from it. The range here is
+# the control's, 0 to -30 dB; the DSP's own clamp is wider.
+LEVEL_DB_MIN, LEVEL_DB_MAX = eq_store.LEVEL_DB_MIN, eq_store.LEVEL_DB_MAX
+
+
+def load_level_db():
+    return eq_store.load_level_db()
+
+
+def save_level_db(db):
+    return eq_store.save_level_db(db)
+
+
 def load_earcon_set():
     try:
         with open(EARCON_SET_FILE) as f:
@@ -1603,6 +1653,10 @@ PIPELINE_ACTIVITIES = {
     "tts_finished", "pipeline_error", "timer_ticking", "timer_ringing",
 }
 IDLE_EVENTS = {"idle", "disconnected"}
+# Events that end a run for the ring like idle does. wake_word_rejected is
+# followed by idle; it is handled on its own so the ring clears and the music
+# is lifted without waiting for that second event.
+CLEAR_EVENTS = IDLE_EVENTS | {"wake_word_rejected"}
 
 
 def pactl(*args, **kw):
@@ -1887,18 +1941,36 @@ class Gestures:
 
     A long press fires on the way DOWN, once the hold threshold passes, and then
     suppresses the release that follows - otherwise every hold would also
-    register as a single press when the user let go.
+    register as a single press when the user let go. The hold's end is
+    "long_end": from the release that follows, from tick() LONG_END_S after the
+    start when no release came, or from the next press if the release was lost.
+    A hold first seen by release() (the press lasted past the threshold but
+    tick() had not run) is "long_whole": its start and its end at once.
+    end_owed() says whether a start has had no end yet.
     """
 
-    def __init__(self, long_s=LONG_PRESS_S, multi_s=MULTI_PRESS_S):
+    def __init__(self, long_s=LONG_PRESS_S, multi_s=MULTI_PRESS_S, long_end_s=LONG_END_S):
         self.long_s = long_s
         self.multi_s = multi_s
+        self.long_end_s = long_end_s
         self.count = 0
         self.pressed_at = None
         self.last_release = None
         self.suppress_release = False
+        self.held_since = None      # when a "long" went out with no "long_end" yet
+
+    def end_owed(self):
+        return self.held_since is not None
 
     def press(self, now):
+        if self.suppress_release:
+            # The release of a hold was never seen; this press shows the
+            # button came up.
+            self.suppress_release = False
+            if self.held_since is not None:
+                self.held_since = None
+                self.pressed_at = now
+                return "long_end"
         self.pressed_at = now
         return None
 
@@ -1907,22 +1979,31 @@ class Gestures:
         self.pressed_at = None
         if self.suppress_release:
             self.suppress_release = False
+            if self.held_since is not None:
+                self.held_since = None
+                return "long_end"
             return None
         if held >= self.long_s - GESTURE_EPS:
             self.count = 0
-            return "long"
+            return "long_whole"
         self.count += 1
         self.last_release = now
         return None
 
     def tick(self, now):
-        """Called between events. Emits a long press while still held, and
+        """Called between events. Emits a long press while still held, the end
+        of a hold whose release has not come LONG_END_S after its start, and
         settles a multi-press once its window has closed."""
         if self.pressed_at is not None and now - self.pressed_at >= self.long_s - GESTURE_EPS:
             self.pressed_at = None
             self.suppress_release = True
+            self.held_since = now
             self.count = 0
             return "long"
+        if self.held_since is not None and now - self.held_since >= self.long_end_s - GESTURE_EPS:
+            # The release still to come is swallowed (suppress_release stays).
+            self.held_since = None
+            return "long_end"
         if self.count and self.last_release is not None \
                 and now - self.last_release >= self.multi_s - GESTURE_EPS:
             n = min(self.count, 3)
@@ -1938,6 +2019,8 @@ class Gestures:
             waits.append(self.long_s - (now - self.pressed_at))
         if self.count and self.last_release is not None:
             waits.append(self.multi_s - (now - self.last_release))
+        if self.held_since is not None:
+            waits.append(self.long_end_s - (now - self.held_since))
         if not waits:
             return None
         # Never return 0: a zero timeout on a deadline that has not quite
@@ -1998,6 +2081,58 @@ async def watch_action_button(ws):
     finally:
         loop.remove_reader(fd)
         os.close(fd)
+        # A hold still open when the watcher stops gets its end; bounded, the
+        # connection may be gone. When it is gone (run() closes the link before
+        # it cancels this task) the end stays owed and send_owed_hold_end()
+        # sends it at the start of the next connection.
+        if g.end_owed():
+            try:
+                await asyncio.wait_for(fire_gesture(ws, "long_end"), 2)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("could not end the hold: %s", err)
+
+
+# The peripheral API command that reports each gesture to Home Assistant (event
+# types single_press, double_press, triple_press, long_press_start and
+# long_press_end of the button event entity).
+GESTURE_COMMANDS = {
+    "single": "button_single_press",
+    "double": "button_double_press",
+    "triple": "button_triple_press",
+    "long": "button_long_press_start",
+}
+LONG_END_COMMAND = "button_long_press_end"
+
+# A hold whose start reached the assistant and whose end has not: set when the
+# start is sent, cleared when an end is. Process-wide, not per connection, so
+# that an end lost with the link (the watcher's finally sends into a closed
+# connection) is sent once when the next connection starts. Lost when this
+# service stops: there is no SIGTERM handler.
+_hold_end_owed = False
+
+
+async def _report_gesture(ws, command):
+    """Send one command to the assistant; True when it was sent."""
+    try:
+        await ws.send(json.dumps({"command": command}))
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("could not report the gesture: %s", err)
+        return False
+    return True
+
+
+async def _report_hold_end(ws):
+    global _hold_end_owed
+    if await _report_gesture(ws, LONG_END_COMMAND):
+        _hold_end_owed = False
+
+
+async def send_owed_hold_end(ws):
+    """At the start of a connection, before any gesture: the end of a hold whose start went out
+    on an earlier connection and whose end was lost with it. Sent once."""
+    if _hold_end_owed:
+        _LOGGER.info("action button: ending a hold that was open when the link dropped")
+        await _report_hold_end(ws)
 
 
 async def fire_gesture(ws, gesture):
@@ -2005,14 +2140,28 @@ async def fire_gesture(ws, gesture):
 
     Both, always. Reporting is what lets an automation react to a gesture whose
     local action is "Nothing", and doing it first means Home Assistant sees the
-    press even if the local action fails.
+    press even if the local action fails. "long" reports the start of a hold;
+    "long_end" reports only its end (no local action); "long_whole" is a hold
+    seen only at its release: "long", then its end at once.
     """
+    global _hold_end_owed
+    if gesture == "long_end":
+        _LOGGER.info("action button: long press ended")
+        await _report_hold_end(ws)
+        return
+    whole = gesture == "long_whole"
+    if whole:
+        gesture = "long"
     _LOGGER.info("action button: %s press", gesture)
-    try:
-        await ws.send(json.dumps({"command": "button_%s_press" % gesture}))
-    except Exception as err:  # noqa: BLE001
-        _LOGGER.debug("could not report the gesture: %s", err)
+    if await _report_gesture(ws, GESTURE_COMMANDS[gesture]) and gesture == "long":
+        _hold_end_owed = True
+    await _local_action(ws, gesture)
+    if whole:
+        await _report_hold_end(ws)
 
+
+async def _local_action(ws, gesture):
+    """The action chosen for the gesture on the settings page (buttons.json)."""
     action = BUTTON_ACTIONS.get(load_buttons().get(gesture))
     if not action:
         return
@@ -2232,9 +2381,13 @@ class Ducker:
 
     def __init__(self):
         self.saved = {}          # sink-input id -> volume percent to restore
+        self.ducked = {}         # sink-input id -> volume percent it was ducked to
         self.cfg = load_duck()
         self._mtime = duck_mtime()
         self._ducked_at = 0.0
+        # Set from the event loop by a wake word or listening, read by a fade in
+        # its worker thread: stop raising the music, the user is talking again.
+        self.abort_fade = threading.Event()
         self._recover()
 
     def expired(self, now=None):
@@ -2264,7 +2417,7 @@ class Ducker:
         if self.saved:
             _LOGGER.warning("found %d stream(s) left ducked by a previous run; "
                             "restoring", len(self.saved))
-            self.restore()
+            self.restore(fade=False)
 
     def refresh(self):
         mt = duck_mtime()
@@ -2350,6 +2503,12 @@ class Ducker:
                         except ValueError:
                             pass
                         break
+                else:
+                    # A Volume line with no percent at all (for example
+                    # "Volume: (invalid)"): the stream has no channel volumes,
+                    # the same case as a 0% reading, so it is read as unity.
+                    # The duck saves 100 for it and restore() sets 100% back.
+                    vol = 100
             elif line.startswith("application.process.id"):
                 pid = line.split("=", 1)[1].strip().strip('"')
             elif line.startswith("application.name") or line.startswith("node.name"):
@@ -2360,8 +2519,19 @@ class Ducker:
 
     def duck(self):
         self.refresh()
-        if not self.cfg["enabled"] or self.saved:
-            return                      # disabled, or already ducked
+        # Cleared here, not when a fade starts: a wake word that lands just
+        # before its restore begins must still stop that restore.
+        self.abort_fade.clear()
+        if self.saved:
+            # Still holding: either the duck was never lifted, or a fade back up
+            # was cut short by this wake word. Put the music back down to where
+            # it was ducked to rather than leave it wherever the fade stopped.
+            for sid, target in self.ducked.items():
+                pactl("set-sink-input-volume", sid, "%d%%" % target)
+            self._ducked_at = time.monotonic()
+            return
+        if not self.cfg["enabled"]:
+            return
         skip = self.assistant_pids()
         level = self.cfg["level"]
         for sid, vol, pid, app in self.streams():
@@ -2369,6 +2539,16 @@ class Ducker:
                 continue
             if any(name in app for name in self.FEEDBACK_PLAYERS):
                 continue
+            if vol == 0:
+                # 0% here means "never set", not silent. With stream restore off
+                # (52-biscuit-no-stream-restore.conf) nothing gives a stream
+                # opened through the PipeWire ALSA plugin - sendspin, aplay - any
+                # channel volumes, it plays at unity, and pactl reports the empty
+                # list as 0%. Taken at face value the check below skipped it as
+                # already ducked, so music was never turned down at all. A stream
+                # is only ever deliberately quiet on this device while we hold
+                # it ducked, so unity is the right thing to save and restore.
+                vol = 100
             if vol <= level:
                 # Already at or below the ducked level. Either this is a duck of
                 # ours that was never lifted, or the stream is deliberately
@@ -2384,22 +2564,66 @@ class Ducker:
                 continue                # nothing to gain
             if pactl("set-sink-input-volume", sid, "%d%%" % target).returncode == 0:
                 self.saved[sid] = vol
+                self.ducked[sid] = target
         if self.saved:
             self._ducked_at = time.monotonic()
             self._persist()
             _LOGGER.info("ducked %d stream(s) to %d%% of their volume",
                          len(self.saved), level)
 
-    def restore(self):
+    # The music fades back up rather than jumping: from 40% to 100% in one
+    # step is a 24 dB jump, heard as the music slamming back in. The fade is
+    # FADE_STEPS steps over about FADE_S. Each step is one pactl per stream,
+    # run side by side, then a wait on abort_fade for one step interval, so the
+    # worker sleeps between steps and a new duck stops the fade at once. The
+    # last step sets exactly the saved levels.
+    FADE_S = 1.5
+    FADE_STEPS = 8
+
+    @staticmethod
+    def _set_all(volumes):
+        procs = []
+        env = dict(os.environ, XDG_RUNTIME_DIR="/run/pipewire")
+        for sid, vol in volumes.items():
+            try:
+                procs.append(subprocess.Popen(
+                    ("pactl", "set-sink-input-volume", sid, "%d%%" % vol),
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            except OSError:
+                pass
+        for p in procs:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+
+    def restore(self, fade=True):
         if not self.saved:
             return
         # No liveness check: setting the volume of a stream that has already
         # gone just fails harmlessly, and enumerating to find out cost more than
         # the failed calls do.
-        for sid, vol in self.saved.items():
-            pactl("set-sink-input-volume", sid, "%d%%" % vol)
+        if fade:
+            steps = max(1, int(self.FADE_STEPS))
+            interval = self.FADE_S / steps
+            for k in range(1, steps):
+                if self.abort_fade.is_set():
+                    break
+                self._set_all({
+                    sid: round(self.ducked.get(sid, vol)
+                               + (vol - self.ducked.get(sid, vol)) * k / steps)
+                    for sid, vol in self.saved.items()})
+                if self.abort_fade.wait(interval):
+                    break
+            if self.abort_fade.is_set():
+                # A new duck mid-fade. Keep holding; the duck() queued
+                # behind this puts the music back down.
+                _LOGGER.info("fade back up interrupted by a new duck")
+                return
+        self._set_all(self.saved)
         _LOGGER.info("restored %d stream(s)", len(self.saved))
         self.saved.clear()
+        self.ducked.clear()
         self._ducked_at = 0.0
         self._persist()
 
@@ -2948,9 +3172,13 @@ class Ring:
         self.ducker = Ducker()
         self._duck_lock = asyncio.Lock()
         self._duck_queued = False
+        self._restore_handle = None
         self.volume = VolumeReconciler()
         # The HA commands that start or stop a service, in order.
         self.jobs = SerialJobs()
+        # Set by Home Assistant's Install on the update entity (CS14);
+        # watch_update() answers it.
+        self.update_install = asyncio.Event()
 
     # ---- low level ----
     def _play(self, animation, lifetime=None):
@@ -3065,6 +3293,25 @@ class Ring:
         self.push_brightness()
         self.apply_ha()
 
+    def update_command(self, data):
+        """Home Assistant's Install or refresh (Check) on the Echo's update
+        entity (CS14). Install starts nothing, here or anywhere:
+        watch_update() sends the state again with INSTALL_HINT first in its
+        notes, at once. Check asks the settings server for a check
+        (request_update_check, in the job queue). Anything else is ignored."""
+        if not isinstance(data, dict) or data.get("object_id") != HA_UPDATE_ID:
+            _LOGGER.debug("ignoring update_command %r", data)
+            return
+        if data.get("command") == "install":
+            _LOGGER.info("update install from Home Assistant: answered with the settings page")
+            self.update_install.set()
+            return
+        if data.get("command") == "check":
+            # Queued: it imports biscuit_system and reads and writes files.
+            self.jobs.submit(request_update_check)
+            return
+        _LOGGER.debug("ignoring update_command %r", data.get("command"))
+
     def light_state(self):
         """The Light Ring as it is, for LVA: the light_state command's data."""
         return {"object_id": "ring", "state": bool(self.ha["on"]),
@@ -3149,6 +3396,9 @@ class Ring:
             return
         if name == "light_command":
             self.light_command(data or {})
+            return
+        if name == "update_command":
+            self.update_command(data or {})
             return
         if name == "switch_command":
             d = data or {}
@@ -3331,6 +3581,21 @@ class Ring:
                 _LOGGER.info("speaker EQ: %s (bass %+.1f mid %+.1f treble %+.1f)",
                              cur["eq_mode"], cur["eq_bass"], cur["eq_mid"],
                              cur["eq_treble"])
+            elif d.get("object_id") == "level_db":
+                try:
+                    want = float(d.get("value", 0))
+                except (TypeError, ValueError):
+                    return
+                if not math.isfinite(want):
+                    return
+                want = max(LEVEL_DB_MIN, min(LEVEL_DB_MAX, want))
+                if abs(load_level_db() - want) >= 0.01:
+                    try:
+                        save_level_db(want)
+                    except OSError as err:
+                        _LOGGER.warning("speaker level not saved: %s", err)
+                    else:
+                        _LOGGER.info("speaker level -> %+.1f dB", want)
             elif d.get("object_id") == "earcon_set":
                 want = str(d.get("value", ""))
                 # Against what HA shows, not the stored name: after a sound was
@@ -3347,14 +3612,29 @@ class Ring:
             # Speaker mute, not microphone mute. The ring must not claim the mic
             # is off, so this is deliberately ignored.
             return
-        if name in IDLE_EVENTS:
+        if name in CLEAR_EVENTS:
             self.activity = None
-            self._duck_async(self.ducker.restore)
+            if name == "disconnected":
+                # Nothing more is coming over this connection: drop any hold
+                # and put the music back at once, in one step.
+                self._cancel_restore()
+                self._duck_async(lambda: self.ducker.restore(fade=False))
+            else:
+                self._restore_unless_held()
             if self.muted:
                 self._play(self.mute_animation())
             else:
                 self._clear()
                 self.apply_ha()
+            return
+        if name == "wake_word_accepted":
+            # No animation of its own: the ring already shows the wake
+            # (wake_word_detected). Acceptance is what starts the duck, and a
+            # muted agent ducks nothing, as for the other activities.
+            if name in DUCK_EVENTS and not self.muted:
+                self._cancel_restore()
+                self.ducker.abort_fade.set()
+                self._duck_async(self.ducker.duck)
             return
         if name not in PIPELINE_ACTIVITIES:
             return
@@ -3383,10 +3663,74 @@ class Ring:
         # tts_finished rather than tts_speaking: the reply is part of the
         # interaction, and raising the music underneath it would talk over the
         # answer the user just asked for.
-        if name == "wake_word_detected":
+        #
+        # wake_word_accepted ducks (handled above, before the ring's own
+        # activities), not wake_word_detected or listening: the wake word
+        # check may still reject the wake, and a rejected wake must not have
+        # dipped the music. The assistant sends it at the start of a button or
+        # continued-conversation run too. A second duck in a run puts the
+        # ducked levels back and saves nothing (Ducker.duck keeps ducked apart
+        # from saved).
+        #
+        # Only a spoken reply holds the duck (_restore_later). A run that ends
+        # with no reply, a false wake for one, lifts it at once
+        # (_restore_unless_held).
+        if name in DUCK_EVENTS:
+            self._cancel_restore()
+            self.ducker.abort_fade.set()
             self._duck_async(self.ducker.duck)
-        elif name in ("tts_finished", "pipeline_error"):
+        elif name == "tts_finished":
+            self._restore_later()
+        elif name == "pipeline_error":
+            self._restore_unless_held()
+
+    # How long the music stays down after the assistant says it has finished.
+    #
+    # tts_finished is mpv's end-of-file, and mpv reaches end-of-file as soon as
+    # the last of the reply is in its 0.8 s audio buffer (libmpv.py), not when
+    # it has been heard - and the PipeWire, loopback and DSP stages add their
+    # own latency after that. Measured on a 2.1 s reply: the music came back
+    # 1.3 s in, 0.8 s before the reply's stream closed, talking over the end of
+    # the answer. The assistant's buffer is upstream's choice and keeps its
+    # earcons gapless, so the wait is here instead.
+    RESTORE_DELAY_S = 1.2
+
+    def _cancel_restore(self):
+        handle, self._restore_handle = self._restore_handle, None
+        if handle is not None:
+            handle.cancel()
+
+    def _restore_unless_held(self):
+        """Lift the duck now, unless a reply's hold is already pending.
+
+        pipeline_error, idle and wake_word_rejected end a run. After a spoken reply the hold armed
+        by tts_finished is left to run out as it is, not cut short and not
+        restarted. With no reply in the run there is nothing to wait for.
+        """
+        if self._restore_handle is not None:
+            return
+        self._duck_async(self.ducker.restore)
+
+    def _restore_later(self):
+        """Lift the duck once the reply has actually been heard.
+
+        An accepted wake word inside the delay cancels it (a follow-up question
+        starts with wake_word_accepted too), so the music stays down instead of
+        having it lifted under the new duck - which would otherwise be a no-op,
+        since the ducker is still holding.
+        """
+        self._cancel_restore()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             self._duck_async(self.ducker.restore)
+            return
+
+        def _fire():
+            self._restore_handle = None
+            self._duck_async(self.ducker.restore)
+
+        self._restore_handle = loop.call_later(self.RESTORE_DELAY_S, _fire)
 
     def _duck_async(self, action):
         """Run a duck/restore in a worker thread, preserving their order.
@@ -3602,6 +3946,9 @@ def build_registrations():
                      EQ_DB_MIN, EQ_DB_MAX, eq["eq_" + name],
                      step=0.5, unit_of_measurement="dB", mode="slider")
              for name, _fc, _q in EQ_BANDS]
+    regs.append(_number("Level", "level_db", "mdi:volume-equal",
+                        LEVEL_DB_MIN, LEVEL_DB_MAX, load_level_db(),
+                        step=0.5, unit_of_measurement="dB", mode="slider"))
     regs.append(_select("Sounds", "earcon_set", "mdi:music-note",
                         EARCON_SETS + [EARCON_CUSTOM], current_earcon_set()))
     if direction_installed():
@@ -3637,6 +3984,9 @@ def build_registrations():
         # automation can react to any gesture even when its local action is
         # "Nothing".
         {"command": "register_button", "data": {}},
+        # The Echo's own software under Home Assistant's Updates (CS14). Its
+        # state is sent apart from this list (update_message), like the jack's.
+        UPDATE_REGISTRATION,
     ]
     regs += [_select("Action button " + label.lower(), "button_" + gesture,
                      "mdi:gesture-tap-button", BUTTON_ACTION_LABELS, buttons[gesture])
@@ -3917,6 +4267,204 @@ class EntitySync:
         return out
 
 
+# HOME ASSISTANT'S UPDATE ENTITY (CS14)
+#
+# The Echo's own software is an update entity on the voice assistant's device
+# in Home Assistant (Settings > Updates), with the release's notes. Its state
+# is the settings server's, not this agent's: biscuit-settings writes
+# biscuit_system.ha_update_state() to HA_UPDATE_FILE (as root, every 5 s when
+# it changed, in one rename, so a reader never sees half a file), and
+# watch_update() reads that file every UPDATE_POLL_S seconds and sends a
+# change only. No file is no state yet (the settings server has not run since
+# boot): Home Assistant then lists the entity without one.
+#
+# Installing stays on the settings page: Home Assistant's connection (port
+# 6053) has no password, and an install there would skip the page's sign-in.
+# Home Assistant's refresh (Check) is passed to biscuit_system's
+# ha_update_command, which leaves the settings server a request (none while a
+# package job runs or within 300 s of the last check); the settings server
+# starts that check as it starts every job.
+HA_UPDATE_FILE = "/run/biscuit-packages/ha-update.json"   # biscuit_system.HA_UPDATE_FILE
+# Home Assistant builds the entity's unique_id from this: never renamed.
+HA_UPDATE_ID = "software_update"                           # biscuit_system.HA_UPDATE_ID
+UPDATE_POLL_S = 5
+# The most of the file read. It holds the notes (at most 65536 bytes,
+# biscuit_system.NOTES_MAX_BYTES) twice, as notes and in release_summary, and
+# JSON escaping at most doubles them: 4 x 65536 plus the short fields fits.
+# Anything longer is not the settings server's and is no state.
+UPDATE_FILE_MAX = 524288
+UPDATE_REGISTRATION = {"command": "register_update", "data": {
+    "object_id": HA_UPDATE_ID, "name": "Software", "device_class": "firmware",
+    "entity_category": "config"}}
+# The file's text fields (biscuit_system.ha_update_state); in_progress is the
+# one other field this reads.
+UPDATE_TEXT_FIELDS = ("current_version", "latest_version", "title", "summary", "notes",
+                      "release_url")
+# Every update_state message stays under this many bytes, as json.dumps sends
+# it. The peripheral transport refuses a message over 16384
+# (lva-src/peripheral_transport.py MAX_MESSAGE) and closes the connection, and
+# a release's notes may be 65536 bytes: so they are cut at a paragraph (a
+# blank line), and the release page is named where they stop.
+UPDATE_MESSAGE_BUDGET = 12000
+# Home Assistant's Install is answered, never obeyed (biscuit_system
+# ha_update_command says why): the state is sent again with this first in its
+# notes, which Home Assistant shows with the update, and nothing starts. The
+# settings server's own sentence (biscuit_system.HA_INSTALL_HINT).
+INSTALL_HINT = "Install this from the Echo's settings page (Settings, Updates)."
+
+
+def read_update_state():
+    """The settings server's update state from HA_UPDATE_FILE, or None when
+    there is no file or it is not one the settings server wrote (not UTF-8
+    JSON of an object, or too long). A text field that is not text reads as
+    ""; in_progress counts only when it is true."""
+    try:
+        with open(HA_UPDATE_FILE, "rb") as f:
+            raw = f.read(UPDATE_FILE_MAX + 1)
+    except OSError:
+        return None
+    if len(raw) > UPDATE_FILE_MAX:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = {key: data[key] if isinstance(data.get(key), str) else "" for key in UPDATE_TEXT_FIELDS}
+    state["in_progress"] = data.get("in_progress") is True
+    return state
+
+
+def _json_size(text):
+    """The bytes `text` takes inside a message as json.dumps sends it: ASCII,
+    with everything else escaped (6 bytes a character, 12 outside the BMP)."""
+    return len(json.dumps(text)) - 2
+
+
+def _cut_text(text, room, whole_lines=False):
+    """The longest start of `text` that takes at most `room` bytes in a
+    message: up to a line break where one fits, else (unless whole_lines)
+    up to a character."""
+    size = end = line_end = 0
+    for index, char in enumerate(text):
+        size += _json_size(char)
+        if size > room:
+            break
+        end = index + 1
+        if char == "\n":
+            line_end = index
+    else:
+        return text
+    return (text[:line_end] if line_end or whole_lines else text[:end]).rstrip()
+
+
+def release_summary(lead, notes, url, room):
+    """What Home Assistant shows as the update's notes, in at most `room`
+    bytes (escaped): the lead (what to do), the release's notes and the
+    release page. When that is too long the notes stop at the last whole
+    paragraph that fits, with the whole lines of the next one that still fit
+    (a long list is one paragraph), and the release page is named as where
+    the rest is. A lead that alone is too long keeps its start."""
+    paragraphs = [lead] + notes.replace("\r\n", "\n").split("\n\n")
+    paragraphs = [p.strip("\n") for p in paragraphs if p.strip()]
+    whole = "\n\n".join(paragraphs + ([url] if url else []))
+    if _json_size(whole) <= room:
+        return whole
+    more = ("More in the release notes: " + url if url
+            else "More on the Echo's settings page (Settings, Updates).")
+    gap = _json_size("\n\n")
+    used = _json_size(more)
+    kept = []
+    for paragraph in paragraphs:
+        size = _json_size(paragraph) + gap
+        if used + size > room:
+            start = _cut_text(paragraph, room - used - gap, whole_lines=bool(kept))
+            if start:
+                kept.append(start)
+            break
+        kept.append(paragraph)
+        used += size
+    text = "\n\n".join(kept + [more])
+    return text if _json_size(text) <= room else _cut_text(whole, room)
+
+
+def update_message(state, install=False):
+    """The update_state command that gives the voice assistant, and so Home
+    Assistant, a state read_update_state() read: under UPDATE_MESSAGE_BUDGET
+    bytes whatever the file holds. release_summary is the file's summary and
+    notes (as biscuit_system joins them) with the release page after them,
+    cut by release_summary(). With install (the answer to Home Assistant's
+    Install) the summary begins INSTALL_HINT, which the settings server's has
+    only while an update waits, and after a failed update's message."""
+    data = {"object_id": HA_UPDATE_ID, "title": state["title"],
+            "current_version": state["current_version"], "latest_version": state["latest_version"],
+            "in_progress": state["in_progress"], "release_url": state["release_url"],
+            "release_summary": ""}
+
+    def room():
+        return UPDATE_MESSAGE_BUDGET - 1 - len(json.dumps({"command": "update_state", "data": data}))
+
+    # Fields the settings server keeps short; a file that does not is cut
+    # rather than sent over the budget.
+    for key in ("release_url", "title", "current_version", "latest_version"):
+        if room() >= 0:
+            break
+        data[key] = "" if key == "release_url" else _cut_text(data[key], 1000)
+    lead = state["summary"]
+    if install:
+        rest = lead.replace(INSTALL_HINT, "").strip()
+        lead = INSTALL_HINT + (" " + rest if rest else "")
+    if room() > 0:
+        data["release_summary"] = release_summary(lead, state["notes"], data["release_url"], room())
+    return {"command": "update_state", "data": data}
+
+
+def request_update_check():
+    """Home Assistant's Check: a check asked of the settings server through
+    biscuit_system.ha_update_command("check"), which returns "check" when it
+    left the request and "" when not now. Imported here, in the job's
+    thread, so the agent starts without biscuit_system and never calls it
+    for anything else."""
+    import biscuit_system
+    asked = biscuit_system.ha_update_command("check")
+    if asked == "check":
+        _LOGGER.info("update check from Home Assistant: asked of the settings server")
+    else:
+        _LOGGER.info("update check from Home Assistant: not now (a package job runs, "
+                     "or the last check is less than five minutes old)")
+    return asked
+
+
+async def watch_update(ws, ring, sent):
+    """Home Assistant follows the settings server's update state: the file is
+    read every UPDATE_POLL_S seconds, off the event loop, and a state that
+    differs from `sent` (what this connection was last given, None for
+    nothing) is sent. A file that goes away changes nothing in Home
+    Assistant. An Install from Home Assistant (ring.update_install) is
+    answered at once, with the state the file has and INSTALL_HINT first in
+    its notes, which stay so until the file changes; with no state yet there
+    is nothing to answer with."""
+    while True:
+        try:
+            await asyncio.wait_for(ring.update_install.wait(), UPDATE_POLL_S)
+        except asyncio.TimeoutError:
+            pass
+        install = ring.update_install.is_set()
+        ring.update_install.clear()
+        now = await asyncio.to_thread(read_update_state)
+        if now is None:
+            if install:
+                _LOGGER.info("no update state to answer Home Assistant's install with yet")
+            continue
+        if install or now != sent:
+            _LOGGER.info("Home Assistant <- update %s -> %s%s", now["current_version"],
+                         now["latest_version"], " (installing)" if now["in_progress"]
+                         else " (install: the settings page)" if install else "")
+            await ws.send(json.dumps(update_message(now, install)))
+            sent = now
+
+
 async def watch_settings(ws, state):
     """Home Assistant follows every file behind its entities, within ~1 s.
 
@@ -4007,7 +4555,15 @@ async def run():
                 if headphones is not None:
                     await ws.send(json.dumps({"command": "binary_sensor_state", "data": {
                         "object_id": "headphones", "value": headphones}}))
+                # The update entity's state, when the settings server has one:
+                # with it, Home Assistant's first look already shows it.
+                update = await asyncio.to_thread(read_update_state)
+                if update is not None:
+                    await ws.send(json.dumps(update_message(update)))
                 await ws.send(json.dumps({"command": "registrations_done"}))
+                # Before the watchers start: a hold left open when the last
+                # link dropped is ended first, once.
+                await send_owed_hold_end(ws)
                 state.sync.reset(registrations,
                                  headphones=_UNSENT if headphones is None else headphones,
                                  stamp=stamp)
@@ -4016,11 +4572,11 @@ async def run():
                     kinds[r["command"]] = kinds.get(r["command"], 0) + 1
                 _LOGGER.info(
                     "registered %d lights, %d numbers/selects, %d switches, "
-                    "%d sensors, %d binary sensors, %d buttons, %d ring effects",
+                    "%d sensors, %d binary sensors, %d buttons, %d updates, %d ring effects",
                     kinds.get("register_light", 0), kinds.get("register_number", 0),
                     kinds.get("register_switch", 0), kinds.get("register_sensor", 0),
                     kinds.get("register_binary_sensor", 0), kinds.get("register_button", 0),
-                    len(ring_effects()))
+                    kinds.get("register_update", 0), len(ring_effects()))
                 tasks = [
                     asyncio.create_task(watch_hardware_mute(ws, state)),
                     asyncio.create_task(watch_ambient_light(ws)),
@@ -4031,6 +4587,7 @@ async def run():
                     asyncio.create_task(watch_wake_direction(state)),
                     asyncio.create_task(watch_mic_profile(ws)),
                     asyncio.create_task(watch_settings(ws, state)),
+                    asyncio.create_task(watch_update(ws, state, update)),
                 ]
                 # Re-assert the ring ceiling on connect. Without this, an agent
                 # that restarts with auto dim OFF leaves no override file, so

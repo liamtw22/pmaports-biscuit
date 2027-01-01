@@ -2,7 +2,7 @@
 #
 # NEW FILE, not present upstream. Written by liamtw22 and contributors,
 # 2026, for this port's fork of OHF-Voice/linux-voice-assistant
-# (based on commit b0c53c41c11e),
+# (based on release v1.1.18, commit b55d36af522c263eeed4e023d6ebf30da47e4710),
 #   https://github.com/OHF-Voice/linux-voice-assistant
 # and licensed under the Apache License 2.0 like the rest of that fork
 # (LICENSES/Apache-2.0.txt).

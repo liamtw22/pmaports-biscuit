@@ -45,6 +45,15 @@ UUIDs that match the filesystems this system is running from, an initramfs
 that inflates and holds an init and the firmware, and a size that fits the
 slot. boot_a is written and read back first; boot_b only if that matched. A
 read-back that does not match restores the previous image at once.
+
+PUT BACK
+
+`rollback` writes boot-previous.img to both slots and then puts back the /boot
+set that image was built from (boot-good, kept by the guard before the
+update), so that the slots' stage 1 meets its own initramfs-extra again. Before
+anything is written it keeps the set the newer image was built from in
+boot-good-newer, which Install (`apply`) puts back first when a Put back
+stands.
 """
 import contextlib
 import fcntl
@@ -85,6 +94,21 @@ UNSAFE = os.path.join(STATE_DIR, "boot-unsafe")     # Restart is refused while i
 BOOT_HELD = os.path.join(STATE_DIR, "boot-held")    # a note: the previous start-up files were kept
 LOCK = os.path.join(STATE_DIR, "boot-update.lock")
 PKG_RUNDIR = "/run/biscuit-packages"
+# The status key install_again, when a Put back put the start-up files back
+# but could not keep the newer ones: Install has nothing to put back then.
+INSTALL_AGAIN_REFUSED = "newer files not saved"
+# Install again writes the kept newer set to /boot with the extra LAST.
+# Until then the slots still hold the put-back image, whose stage 1 reads
+# /boot/initramfs-extra at a start: written first, a power cut after it would
+# start the old stage 1 against the newer stage 2, while status(), which
+# builds from boot.img and initramfs, read the put-back set and called it
+# safe. Written last, every earlier cut leaves the put-back extra in place.
+NEWER_ORDER = ("boot.img", "initramfs", "initramfs-extra")
+MODULES_DIR = "/lib/modules"
+# The kernel's banner. Its release is `uname -r` and the name of the kernel's
+# directory under /lib/modules; it starts with a digit and holds no "/".
+BANNER = re.compile(rb"Linux version ([0-9][0-9A-Za-z._+~-]{0,63}) \(")
+KERNEL_INFLATE_LIMIT = 64 << 20
 
 
 class Refused(Exception):
@@ -558,24 +582,134 @@ def mark_unsafe(reason):
         print("could not mark %s: %s" % (PKG_RUNDIR, err))
 
 
-def rollback_info(want_kernel=None):
+def kernel_release(image):
+    """The release (uname -r) of the kernel in a boot image, read from the
+    banner in the inflated kernel ("Linux version <release> (..."), or None
+    when it cannot be read. Inflates a step at a time and stops at the
+    banner; the release is one path component (no "/")."""
+    try:
+        b = parse_boot(image)
+    except Refused:
+        return None
+    k = image[b["koff"]:b["koff"] + b["ksize"]]
+    if len(k) >= 512 and le32(k, 0) == MTK_MAGIC:
+        k = k[512:]                               # the MediaTek header LK reads
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    tail, seen = b"", 0
+    try:
+        for i in range(0, len(k), 1 << 16):
+            data = k[i:i + (1 << 16)]
+            while data:
+                out = d.decompress(data, 1 << 20)
+                data = d.unconsumed_tail
+                buf = tail + out
+                m = BANNER.search(buf)
+                if m:
+                    return m.group(1).decode("ascii")
+                seen += len(out)
+                if d.eof or seen > KERNEL_INFLATE_LIMIT:
+                    return None
+                tail = buf[-160:]
+    except zlib.error:
+        pass
+    return None
+
+
+def modules_missing(image):
+    """Whether the modules of the kernel in `image` are missing on this root:
+    True when /lib/modules/<its release> has no modules.order (the kernel
+    package's own test for a whole set; its upgrade scripts keep the replaced
+    release's set there), False when it has, None when the release cannot be
+    read from the image."""
+    release = kernel_release(image)
+    if release is None:
+        return None
+    return not os.path.isfile(os.path.join(MODULES_DIR, release, "modules.order"))
+
+
+def rollback_info(want_kernel=None, want_image=None, stood=False):
     """Whether the image kept before the last install can be put back, and
     whether its kernel is not the installed kernel package's. An older
     kernel would then run with the newer package's modules - the Wi-Fi driver
-    among them - which the page warns about."""
-    info = {"available": os.path.exists(PREVIOUS), "kernel_differs": None}
+    among them - which the page warns about. modules_missing says whether
+    the put-back kernel's own modules are on this root (see there).
+
+    want_kernel and want_image are the installed kernel package's kernel
+    section and boot image: what /boot builds. While a Put back that put the
+    start-up files back stands (stood), /boot builds the put-back image
+    itself, so they come from the kept newer set instead (status()), and are
+    None when it was not kept whole: kernel_differs then comes from the last
+    install's record, or is None."""
+    info = {"available": os.path.exists(PREVIOUS), "kernel_differs": None,
+            "modules_missing": None}
     if not want_kernel:
         # Without a build to compare with, what the last install recorded.
         rec = read_record()
         if rec.get("kernel") and rec.get("previous_kernel"):
             info["kernel_differs"] = rec["kernel"] != rec["previous_kernel"]
-    if info["available"] and want_kernel:
+    prev = None
+    if info["available"]:
         try:
             with open(PREVIOUS, "rb") as f:
-                info["kernel_differs"] = sections(f.read())[0] != want_kernel
-        except (OSError, Refused):
+                prev = f.read()
+        except OSError:
             pass
+    if prev is not None and want_kernel:
+        try:
+            info["kernel_differs"] = sections(prev)[0] != want_kernel
+        except Refused:
+            pass
+    if prev is not None:
+        info["modules_missing"] = modules_missing(prev)
+        if info["modules_missing"] is False:
+            # Same release, another build: /lib/modules/<release> holds the
+            # newer build's modules, not the put-back kernel's. While a
+            # restoring Put back stands, a difference that is not known to be
+            # none counts, and so does a newer release that cannot be read
+            # (the record holds kernel sections, not releases).
+            if stood:
+                newer = kernel_release(want_image) if want_image is not None else None
+                if info["kernel_differs"] is not False and newer in (None, kernel_release(prev)):
+                    info["modules_missing"] = None
+            elif (info["kernel_differs"] and want_image is not None
+                    and kernel_release(want_image) == kernel_release(prev)):
+                info["modules_missing"] = None
     return info
+
+
+def record_rolled(rec):
+    """The record's Put back, as a dict (empty when there is none)."""
+    rolled = rec.get("rolled_back")
+    return rolled if isinstance(rolled, dict) else {}
+
+
+def newer_image(rec):
+    """The boot image the kept newer set builds, when it is kept whole for the
+    record's image (newer_set); else None."""
+    if newer_set(rec) is None:
+        return None
+    try:
+        return build(os.path.join(newer_dir(), "boot.img"))[0]
+    except (OSError, Refused):
+        return None
+
+
+def put_back_stands(rec, want_sha, have_sha):
+    """Whether a Put back stands: the slots hold the image it wrote, and /boot
+    still builds the newer image it put back from (its start-up files were
+    left) or, when it put the start-up files back as well, the put-back image
+    itself. A newer kernel since is a new image to install."""
+    rolled = record_rolled(rec)
+    if not rolled or rolled.get("sha256") != have_sha:
+        return False
+    if rolled.get("set_restored"):
+        # /boot was made the put-back image's own set: the Put back stands
+        # while /boot still builds that image. /boot building the newer
+        # image again (an Install again stopped after its files, or /boot
+        # rewritten since) beside the put-back slots is a start that mixes
+        # two sets: not a standing Put back.
+        return want_sha == have_sha
+    return rec.get("sha256") == want_sha
 
 
 def status():
@@ -601,21 +735,33 @@ def status():
         return dict(base, ok=False, error="boot_a does not hold a boot image", differs=None,
                     safe=False, damaged=bool(rec.get("damaged")), rollback=rollback_info())
     hk, hr = sections(have)
-    rolled = rec.get("rolled_back") or {}
     differs = any(o != want for o in olds)
-    # A Put back stands only while /boot still builds the image it put back
-    # from: a newer kernel since is a new image to install.
-    rolled_back = (bool(rolled) and rolled.get("sha256") == sha(have)
-                   and rec.get("sha256") == sha(want))
+    rolled_back = put_back_stands(rec, sha(want), sha(have))
+    # Install while such a Put back stands puts the kept newer set back
+    # first (apply); without it, Install is refused for this reason.
+    install_again = (INSTALL_AGAIN_REFUSED if rolled_back and record_rolled(rec).get("set_restored")
+                     and newer_set(rec) is None else None)
     return dict(base, ok=True, available=sha(want), installed=sha(have),
                 kernel_differs=wk != hk, initramfs_differs=wr != hr,
                 differs=differs, slots_agree=all(o == have for o in olds),
                 damaged=bool(rec.get("damaged")), rolled_back=rolled_back,
+                install_again=install_again,
                 safe=(not differs or rolled_back) and not rec.get("damaged")
                      and not base["unsafe_reason"],
                 size=len(want),
                 built=time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(BOOT_IMG))),
-                rollback=rollback_info(wk))
+                rollback=put_back_info(rec, rolled_back, wk, want))
+
+
+def put_back_info(rec, rolled_back, wk, want):
+    """rollback_info() for status(). While a Put back that put the start-up
+    files back stands, what /boot builds is the put-back image, so the
+    installed kernel package's kernel is the kept newer set's (else the last
+    install's record, else unknown)."""
+    if rolled_back and record_rolled(rec).get("set_restored"):
+        newer = newer_image(rec)
+        return rollback_info(sections(newer)[0] if newer is not None else None, newer, stood=True)
+    return rollback_info(wk, want)
 
 
 def write_slot(slot, image):
@@ -694,9 +840,102 @@ def finish(image, rec, checked=False):
     return 0
 
 
+def newer_set(rec):
+    """The files a Put back kept in boot-good-newer, when they are whole and
+    build exactly the image the last install wrote (never the put-back
+    image); else None."""
+    want = rec.get("sha256")
+    if not want or record_rolled(rec).get("sha256") == want:
+        return None
+    return saved_set_for(newer_dir(), want)
+
+
+def install_again(slots):
+    """Install while a Put back stands that put the start-up files back:
+    /boot then builds the put-back image, so the set the newer image was
+    built from goes back first. Its files, or None when no such Put back
+    stands; Refused when one stands and that set was not kept whole."""
+    rec = read_record()
+    if not record_rolled(rec).get("set_restored"):
+        return None
+    try:
+        have = current(slots[0])
+        want = build()[0]
+        check_boot_set(want)
+    except (OSError, Refused):
+        return None
+    if have is None or not put_back_stands(rec, sha(want), sha(have)):
+        return None
+    files = newer_set(rec)
+    if files is None:
+        raise Refused("%s: the Put back did not keep the start-up files of the newer boot image "
+                      "whole, so it cannot be installed again from here" % INSTALL_AGAIN_REFUSED)
+    return files
+
+
+def newer_part_way(rec):
+    """A Put back that a power cut stopped while it put the previous set back
+    can leave /boot's boot.img building the newer image beside the previous
+    set's extra (written first), which check_boot_set() cannot see: installed
+    so, the next start pairs the newer stage 1 with the previous stage 2.
+    The files of the kept newer set that differ from /boot's, when boot.img
+    builds the record's image and that set is kept whole for it; else None."""
+    want = rec.get("sha256")
+    if not want or read_json(os.path.join(newer_dir(), "manifest.json")).get("slot_sha256") != want:
+        return None                               # the usual case, read cheaply
+    try:
+        if sha(build()[0]) != want:
+            return None
+    except (OSError, Refused):
+        return None
+    files = newer_set(rec)
+    if files is None:
+        return None
+    differ = {}
+    for name in GOOD_FILES:
+        try:
+            with open(os.path.join(BOOT_DIR, name), "rb") as f:
+                same = f.read() == files[name]
+        except OSError:
+            same = False
+        if not same:
+            differ[name] = files[name]
+    return differ or None
+
+
+def put_newer_back(files):
+    """Write the kept newer set (or the files of it given) to /boot in
+    NEWER_ORDER, with termination signals held off."""
+    was_ro = boot_mounted_ro()
+    if was_ro:
+        remount_boot("rw")
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
+    try:
+        for name in NEWER_ORDER:
+            if name in files:
+                write_file(os.path.join(BOOT_DIR, name), files[name])
+    except OSError as err:
+        raise Refused("could not put the newer start-up files back: %s" % err)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+    if was_ro and boot_mounted_ro() is False:
+        remount_boot("ro")
+    print("put back the start-up files of the newer image")
+
+
 def apply():
     slots = boot_slots()
+    again = install_again(slots)
+    if again is None:
+        again = newer_part_way(read_record())
+        if again is not None:
+            print("/boot holds start-up files of a Put back that was stopped: %s of the newer "
+                  "set go back first" % ", ".join(n for n in NEWER_ORDER if n in again))
+    if again is not None:
+        put_newer_back(again)
     image, appended = build()
+    if again is not None and sha(image) != read_record().get("sha256"):
+        raise Refused("the newer start-up files put back do not build the newer image")
     cmd = check(image)
     check_boot_set(image)
     olds = {s: current(s) for s in slots}
@@ -741,6 +980,10 @@ def apply():
             raise
         rc = finish(image, attempt)
         clear_unsafe()
+        if rc == 0:
+            # No Put back stands after an install: the newer set it kept is
+            # not needed any more.
+            drop_good(newer_dir())
         return rc
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
@@ -752,24 +995,122 @@ def rollback():
         image = f.read()
     check(image)
     olds = {s: current(s) for s in slots}
-    if all(o == image for o in olds.values()):
+    in_place = all(o == image for o in olds.values())
+    rec = read_record()
+    if in_place and not part_way_put_back(rec, image):
         print("boot_a already holds the previous image")
-        rec = read_record()
         if rec.get("damaged"):
             return finish(image, rec, checked=True)
         return 0
+    if in_place:
+        # A Put back that a power cut stopped after its slot writes: the rest
+        # of it follows. The newer set it kept first stays as it is.
+        print("both slots hold the previous image already; its start-up files and the record follow")
+    # Put back warns and does not refuse (the page's dialog carries the same
+    # warning before anything is written).
+    if modules_missing(image):
+        print("the previous kernel's modules are not on this Echo: Wi-Fi will not start after the restart")
+    was_ro = boot_mounted_ro()
     held = signal.pthread_sigmask(signal.SIG_BLOCK, HELD)
     try:
+        # 1. The set the newer image was built from, for Install to put back.
+        newer_saved = save_newer(rec)
+        # 2. The slots.
         try:
-            write_all(slots, image, olds)
+            if not in_place:
+                write_all(slots, image, olds)
         except Damaged as err:
             record_damage(image, err)
             raise
+        # 3. The set the previous image was built from, the extra first: from
+        # its first file on, the slots' stage 1 meets its own stage 2.
+        used = []
+        set_restored = restore_good(used)
+        if was_ro and boot_mounted_ro() is False:
+            remount_boot("ro")
+        if set_restored:
+            print("put back the start-up files the previous image was built from (%s)" % sha(image)[:12])
+        elif used:
+            print("the saved start-up files of the previous image could not all be put back")
+        else:
+            print("no saved set; the start-up files in /boot stay as they are")
+        # 4. The record. "sha256" stays the first key: the repair zip reads it
+        # with sed as '"rolled_back": {"sha256"'.
         rec = read_record()
-        rec["rolled_back"] = {"sha256": sha(image), "when": int(time.time())}
+        rec["rolled_back"] = {"sha256": sha(image), "when": int(time.time()),
+                              "set_restored": set_restored, "newer_saved": newer_saved}
         return finish(image, rec)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+def part_way_put_back(rec, image):
+    """Whether the slots' `image` (boot-previous.img) is there from a Put back
+    that stopped before its record: none of it is recorded, and the newer set
+    such a Put back keeps first (step 1) is kept, whole, for the record's
+    image. Only a Put back keeps that set, and an install drops it, so slots
+    that a failed install put back as they were do not count."""
+    want = rec.get("sha256")
+    return (bool(want) and want != sha(image) and record_rolled(rec).get("sha256") != sha(image)
+            and saved_set_for(newer_dir(), want) is not None)
+
+
+def newer_dir():
+    """Where a Put back keeps the /boot set the newer image was built from,
+    for Install to put back (apply)."""
+    return GOOD_DIR + "-newer"
+
+
+def keep_file(src, dst, data):
+    """dst gets src's bytes, data: a hard link where the file system allows
+    it (no space used), else a copy. /boot is its own file system on the Echo,
+    so there it is a copy."""
+    tmp = dst + ".tmp"
+    remove(tmp)
+    try:
+        os.link(src, tmp)
+        os.replace(tmp, dst)
+    except OSError:
+        remove(tmp)
+        write_file(dst, data)
+
+
+def save_newer(rec):
+    """Step 1 of a Put back: keep the /boot set that builds the image the last
+    install wrote (the record's sha256), with a manifest. A set kept whole
+    for that image already is left as it is. True when one is kept."""
+    target = newer_dir()
+    want = rec.get("sha256")
+    if not want:
+        drop_good(target)
+        return False
+    if saved_set_for(target, want) is not None:
+        return True
+    drop_good(target)
+    try:
+        image = build()[0]
+        if sha(image) != want:
+            print("the start-up files in /boot do not build the image the last install wrote; "
+                  "they are not kept for Install")
+            return False
+        check_boot_set(image)
+        os.makedirs(target, exist_ok=True)
+        files = {}
+        for name in GOOD_FILES:
+            src = os.path.join(BOOT_DIR, name)
+            with open(src, "rb") as f:
+                data = f.read()
+            keep_file(src, os.path.join(target, name), data)
+            files[name] = sha(data)
+        write_file(os.path.join(target, "manifest.json"),
+                   json.dumps({"slot_sha256": want, "files": files,
+                               "when": int(time.time())}).encode())
+    except (OSError, Refused) as err:
+        print("could not keep the newer start-up files: %s" % err)
+        drop_good(target)
+        return False
+    print("kept the start-up files of the newer image (%s) for Install" % want[:12])
+    return True
 
 
 def good_dirs():
@@ -783,6 +1124,7 @@ def good_dirs():
 def drop_good(directory):
     for name in GOOD_FILES + ("manifest.json",):
         remove(os.path.join(directory, name))
+        remove(os.path.join(directory, name + ".tmp"))
     try:
         os.rmdir(directory)
     except OSError:
@@ -795,8 +1137,14 @@ def save_good():
     exactly what boot_a holds is kept."""
     st = status()
     if not st.get("ok") or st.get("differs") or st.get("rolled_back"):
-        print("not saving /boot: it is not what the boot partitions hold (%s)"
-              % (st.get("error") or "it differs"))
+        if st.get("ok") and not st.get("differs"):
+            # A Put back that put the start-up files back: boot-good keeps
+            # the put-back image's set (boot-previous.img's), which the
+            # repair zip pairs with it.
+            print("not saving /boot: a Put back stands")
+        else:
+            print("not saving /boot: it is not what the boot partitions hold (%s)"
+                  % (st.get("error") or "it differs"))
         return 0
     have = current(boot_slots()[0])
     rec = read_record()
@@ -831,9 +1179,14 @@ def save_good():
 def saved_set(directory, have):
     """The files of the set saved in `directory`, if it is whole and builds
     exactly `have`; else None."""
+    return saved_set_for(directory, sha(have))
+
+
+def saved_set_for(directory, image_sha):
+    """The same, for the image whose sha256 is image_sha."""
     man = read_json(os.path.join(directory, "manifest.json"))
     try:
-        if not man or man.get("slot_sha256") != sha(have):
+        if not man or man.get("slot_sha256") != image_sha:
             return None
         data = {}
         for name in GOOD_FILES:
@@ -841,16 +1194,17 @@ def saved_set(directory, have):
                 data[name] = f.read()
             if sha(data[name]) != man["files"].get(name):
                 return None
-        if build(os.path.join(directory, "boot.img"))[0] != have:
+        if sha(build(os.path.join(directory, "boot.img"))[0]) != image_sha:
             return None
     except (OSError, Refused, KeyError, TypeError, AttributeError):
         return None
     return data
 
 
-def restore_good():
+def restore_good(used=None):
     """Put a saved /boot set back, if one is exactly what boot_a was built
-    from. True when /boot then builds what the slots hold."""
+    from. True when /boot then builds what the slots hold. `used`, a list,
+    gets the directory of the set found."""
     try:
         have = current(boot_slots()[0])
     except (OSError, Refused):
@@ -863,6 +1217,8 @@ def restore_good():
             break
     else:
         return False
+    if used is not None:
+        used.append(directory)
     if boot_mounted_ro():
         remount_boot("rw")
     try:

@@ -89,6 +89,12 @@ static struct er_writer *render_reference;
 #define NUM_BANDS     4
 #define MAX_USER_EQ   16
 #define GAIN_SLEW_MS  120.0f       /* volume-push ramp */
+/* The volume taper's ramp, separate from the push's. Sharing the push's
+ * 120 ms made every key press take about 0.35 s to be heard in full, so a
+ * quick run of presses always trailed the fingers. The taper moves about
+ * 2 dB per step, and a 20 ms ramp is still far too slow to click; the push
+ * keeps 120 ms because its top step is a 14.6 dB jump. */
+#define VOL_SLEW_MS   20.0f
 #define LOOKAHEAD     192          /* 4 ms: stock has a dedicated 48 kHz MBC buffer */
 /* Stock's libasp exposes LookAhead_ms and HoldTime_ms for MBLimiter but its
  * public MBCL.cfg exposes only threshold and release.  Sixteen milliseconds
@@ -98,14 +104,6 @@ static struct er_writer *render_reference;
 #define BAND_LIM_HOLD_MS 16.0f
 #define COMP_HOLD_MS     16.0f
 #define FULL_LIM_HOLD_MS 16.0f     /* keep a waveform peak, not its cycles */
-/* ~10 s of silence before releasing the codec.
- *
- * Opening the codec powers the external amplifier and closing it powers it
- * down, and each transition is an audible pop, so the release wants to be lazy.
- * Two seconds cycled the amp after every short pause - a gap in a podcast, the
- * space between tracks on some players. Ten seconds covers those while still
- * letting the amp go quiet when the device is genuinely idle, which matters
- * because nothing else protects it thermally. */
 /* A run of digital silence this long resets the dynamics - not the whole chain,
  * which IDLE_PERIODS still does when the codec is released.
  *
@@ -117,7 +115,45 @@ static struct er_writer *render_reference;
  * - and those two are presses with no gap at all, which no silence detector can
  * separate. Going below 10 ms buys nothing. */
 #define DYN_RESET_SAMPLES 480      /* 10 ms */
+/* ...and the bands must also have died away below this (-100 dBFS) before
+ * the reset, see process(). */
+#define DYN_QUIET 1e-5f
+/* ~10 s of silence before releasing the codec: 1875 periods of PERIOD frames.
+ * This is the default of idle_release_s in mbcl.conf (see load_mbcl); 0 there
+ * holds the codec open for good, and the control verb "hold" does the same
+ * until "release".
+ *
+ * Opening the codec powers the external amplifier and closing it powers it
+ * down, and each transition is an audible pop, so the release wants to be lazy.
+ * Two seconds cycled the amp after every short pause - a gap in a podcast, the
+ * space between tracks on some players. Ten seconds covers those while still
+ * letting the amp go quiet when the device is genuinely idle, which matters
+ * because nothing else protects it thermally.
+ *
+ * Holding the codec removes the pop of the amplifier coming back in front of
+ * the first sound after a quiet spell, and adds one at start. Whether stock
+ * cycles its amplifier per sound has not been measured here; the stock files
+ * show a standby of 10 s, the same as this default. */
 #define IDLE_PERIODS  1875
+/* Silent periods after which process() is skipped and zeros are written
+ * straight to the codec: 375 periods = 2 s, longer than the FIR history
+ * (1024 samples), the crossovers' ringing and the dynamics reset above. The
+ * output is bit-identical (tools/tests/dsp/test_dsp.py proves it on clip +
+ * 40 s of zeros + clip); 0 turns the shortcut off, which is how that test
+ * builds its reference. */
+#ifndef SILENCE_SKIP_PERIODS
+#define SILENCE_SKIP_PERIODS 375
+#endif
+/* A held codec is not opened again until this long after its last successful
+ * open, nor until this long after a failed attempt. After a write error or a
+ * failed open a sound waits for it too (see reopen_wait): a codec that fails
+ * on every write would otherwise be opened and closed once per period, with
+ * the amplifier switching each time. A codec that had been open for longer
+ * than this before one write error is opened again at once. After an idle
+ * release a sound does not wait. */
+#ifndef HOLD_RETRY_S
+#define HOLD_RETRY_S  2.0
+#endif
 /* How long a single "call on" holds the codec open without being refreshed.
  *
  * This is a WATCHDOG, not the call length. biscuit-btcall refreshes it every
@@ -147,6 +183,19 @@ static struct er_writer *render_reference;
 #endif
 #define USER_EQ_CONF  "/etc/biscuit/user-eq.conf"
 #define MBCL_CONF     "/etc/biscuit/mbcl.conf"
+/* This speaker's level against others playing the same stream: a plain
+ * attenuation, applied with the volume taper after the limiter, so it
+ * changes loudness and nothing else. "level_db = -6" - 0 dB to -40 dB.
+ *
+ * The file is derived, not the store: the value the owner set lives in
+ * /opt/persist/level_db and biscuit_eq.py --apply writes this file from it at
+ * every start of the service (and removes it when that value is gone), so a
+ * factory reset cannot leave an attenuation behind. The Home Assistant control
+ * offers 0 to -30 dB; the clamp here is wider. Overridable at build time only
+ * so the loader can be tested off the device. */
+#ifndef LEVEL_CONF
+#define LEVEL_CONF    "/etc/biscuit/level.conf"
+#endif
 
 /* Stock's per-volume push, measured from its own EQ files and expressed
  * relative to the <=70 curve (EQ_50.cfg). Editable at
@@ -352,6 +401,7 @@ typedef struct {
 	int   hpos;
 	float push, push_target;     /* linear gain, slewed */
 	float push_slew;
+	float vol_slew;                 /* the taper's, see VOL_SLEW_MS */
 
 	/* user EQ */
 	biquad user_eq[MAX_USER_EQ];
@@ -374,11 +424,15 @@ typedef struct {
 	float    in_gain;
 	float    post_gain;          /* final stock-match loudness trim */
 	float    vol_post, vol_post_target;  /* volume taper, applied after the limiter */
+	float    level_db;           /* LEVEL_CONF, folded into vol_post_target */
 	int      vol_after_lim;
 
 	int volume;
 	int silent_periods;
-	int zero_run, dyn_reset_done;
+	int at_rest;                 /* reset_state() ran and process() has not run since */
+	int idle_release_periods;    /* silent periods before the codec is released; 0: never */
+	int hold;                    /* "hold" verb: keep the codec open until "release" */
+	int zero_run, quiet_run, dyn_reset_done;
 	int wake_request;            /* open the codec before audio arrives */
 	int cast_mute;               /* audio is going to Bluetooth instead */
 	double call_until;           /* monotonic deadline: hold the codec open */
@@ -481,6 +535,32 @@ static void load_curves(engine *e)
 		       EQ_FACTORY_CURVE);
 }
 
+static void load_level(engine *e)
+{
+	float db = 0.0f;
+	FILE *f = fopen(LEVEL_CONF, "r");
+	if (f) {
+		char line[128];
+		float v;
+		while (fgets(line, sizeof line, f))
+			if (sscanf(line, " level_db = %f", &v) == 1)
+				db = v;
+		fclose(f);
+	}
+	/* Finite by the exponent bits, not isfinite() or !(db <= 0): this is
+	 * built with -ffast-math, which lets the compiler assume neither NaN
+	 * nor infinity occurs. */
+	uint32_t bits;
+	memcpy(&bits, &db, sizeof bits);
+	if ((bits & 0x7f800000u) == 0x7f800000u)
+		db = 0.0f;
+	if (db > 0.0f) db = 0.0f;
+	if (db < -40.0f) db = -40.0f;
+	if (db != e->level_db)
+		logmsg("level: %+.1f dB", db);
+	e->level_db = db;
+}
+
 /* user-eq.conf:  peak <freq_hz> <q> <gain_db>   (one per line) */
 static void load_user_eq(engine *e)
 {
@@ -513,6 +593,7 @@ static void load_mbcl(engine *e)
 	float limrel[NUM_BANDS]   = { 200.0f,   1.0f,   1.0f,   1.0f };
 	float full_th = -0.1f, full_rel = 200.0f, in_gain = 0.0f;
 	int   vol_after_lim = 1;
+	float idle_release_s = (float)IDLE_PERIODS * PERIOD / RATE;  /* 10 s */
 	/* Stock gain staging uses a neutral terminal trim.  Keep all available
 	 * headroom at the codec/amplifier instead of compensating with a post-MBCL
 	 * attenuation. */
@@ -536,6 +617,7 @@ static void load_mbcl(engine *e)
 			else if (!strcmp(k, "full_lim_thresh_db")) full_th = v;
 			else if (!strcmp(k, "full_lim_release_ms")) full_rel = v;
 			else if (!strcmp(k, "volume_after_limiter")) vol_after_lim = (int)v;
+			else if (!strcmp(k, "idle_release_s")) idle_release_s = v;
 			else if (!strcmp(k, "push_80_db"))   push_db[1] = v;
 			else if (!strcmp(k, "push_90_db"))   push_db[2] = v;
 			else if (!strcmp(k, "push_100_db"))  push_db[3] = v;
@@ -559,6 +641,23 @@ static void load_mbcl(engine *e)
 	e->in_gain = db_to_lin(in_gain);
 	e->post_gain = db_to_lin(output_trim_db);
 	e->vol_after_lim = vol_after_lim;
+	/* 0 holds the codec; a negative or unreadable value keeps the default;
+	 * a very large one is cut at a day so the product fits an int. Finite by
+	 * the exponent bits, as in load_level(): -ffast-math lets the compiler
+	 * assume there is no NaN or infinity. */
+	uint32_t ibits;
+	memcpy(&ibits, &idle_release_s, sizeof ibits);
+	if ((ibits & 0x7f800000u) == 0x7f800000u)
+		idle_release_s = (float)IDLE_PERIODS * PERIOD / RATE;
+	if (idle_release_s == 0.0f)
+		e->idle_release_periods = 0;
+	else if (idle_release_s > 0.0f) {
+		/* at least one period: a tiny positive value must not mean "hold" */
+		int n = (int)(fminf(idle_release_s, 86400.0f) * RATE / PERIOD + 0.5f);
+		e->idle_release_periods = n > 0 ? n : 1;
+	}
+	else
+		e->idle_release_periods = IDLE_PERIODS;
 	for (int i = 0; i < 3; i++)
 		split_init(e, i, fc[i]);
 	/* Band 1 must traverse the allpass of every crossover above it and
@@ -695,7 +794,7 @@ static void set_volume(engine *e, int vol)
 	float prev_post = e->vol_post_target;
 	float db = push_for_volume(vol, e->vol_after_lim);
 	e->vol_post_target = e->vol_after_lim
-		? db_to_lin(volume_taper_db(vol)) : 1.0f;
+		? db_to_lin(volume_taper_db(vol) + e->level_db) : db_to_lin(e->level_db);
 	if (e->vol_after_lim && vol <= 0)
 		e->vol_post_target = 0.0f;
 	float want = db_to_lin(db);
@@ -763,7 +862,11 @@ static void reset_state(engine *e)
 		e->user_eq[i].z1 = e->user_eq[i].z2 = 0.0f;
 	for (int i = 0; i < 3; i++)
 		e->split[i][0].z1 = e->split[i][0].z2 =
-		e->split[i][1].z1 = e->split[i][1].z2 = 0.0f;
+		e->split[i][1].z1 = e->split[i][1].z2 =
+		e->split_ap[i].z1 = e->split_ap[i].z2 = 0.0f;
+	e->align_b1_mid.z1 = e->align_b1_mid.z2 = 0.0f;
+	e->align_b1_high.z1 = e->align_b1_high.z2 = 0.0f;
+	e->align_b2_high.z1 = e->align_b2_high.z2 = 0.0f;
 	for (int b = 0; b < NUM_BANDS; b++) {
 		e->band[b].env = 0.0f;
 		e->band[b].gain = 1.0f;
@@ -781,20 +884,21 @@ static void reset_state(engine *e)
 	e->full_lim_gain = 1.0f;
 	e->full_lim_env = 0.0f;
 	e->full_lim_hold = 0;
+	e->at_rest = 1;
 }
 
 static void process(engine *e, float *buf, int frames)
 {
+	e->at_rest = 0;
 	for (int n = 0; n < frames; n++) {
+		/* Only counted here; the reset itself waits for the chain to go
+		 * quiet too, inside the MBCL block below. */
 		if (buf[n] == 0.0f) {
 			if (e->zero_run < DYN_RESET_SAMPLES)
 				e->zero_run++;
-			if (e->zero_run >= DYN_RESET_SAMPLES && !e->dyn_reset_done) {
-				reset_dynamics(e);
-				e->dyn_reset_done = 1;
-			}
 		} else {
 			e->zero_run = 0;
+			e->quiet_run = 0;
 			e->dyn_reset_done = 0;
 		}
 		float x = buf[n] * e->in_gain;
@@ -846,6 +950,29 @@ static void process(engine *e, float *buf, int frames)
 					  bq_run(&e->align_b1_mid, lo1));
 			float b2 = bq_run(&e->align_b2_high, lo2);
 			float b3 = lo3;
+
+			/* Reset the dynamics once the input has been zero for
+			 * DYN_RESET_SAMPLES AND the bands have died away, for a
+			 * look-ahead's length so the delay lines hold nothing but
+			 * that quiet. Resetting on the input alone fired 10 ms
+			 * after any sound stopped, while the 1024-tap correction
+			 * and the 115 Hz crossover were still ringing: band 1's
+			 * gain, held far down by its 20:1 compressor, jumped back
+			 * to unity on that tail and the look-ahead lines were
+			 * zeroed mid-signal - a click at the end of every stream,
+			 * however cleanly the stream itself faded. Measured on the
+			 * band inputs, before any gain, so a reset can raise
+			 * nothing above DYN_QUIET. */
+			if (e->zero_run >= DYN_RESET_SAMPLES && !e->dyn_reset_done) {
+				float m = fmaxf(fmaxf(fabsf(b1), fabsf(b2)),
+						fmaxf(fabsf(b3), fabsf(b4)));
+				if (m >= DYN_QUIET)
+					e->quiet_run = 0;
+				else if (++e->quiet_run >= LOOKAHEAD) {
+					reset_dynamics(e);
+					e->dyn_reset_done = 1;
+				}
+			}
 
 			y = mbl_run(&e->band[0], comp_run(&e->band[0], b1))
 			  + mbl_run(&e->band[1], comp_run(&e->band[1], b2))
@@ -912,7 +1039,7 @@ static void process(engine *e, float *buf, int frames)
 			 * volume - measured about 2 dB of crest factor on mid-level
 			 * content. Set volume_after_limiter = 0 to get the old
 			 * behaviour back. */
-			e->vol_post += (e->vol_post_target - e->vol_post) * e->push_slew;
+			e->vol_post += (e->vol_post_target - e->vol_post) * e->vol_slew;
 			y *= e->vol_post;
 		}
 
@@ -1018,11 +1145,72 @@ static int open_output(snd_pcm_t **out, const char *dev, int verbose)
  * chrony corrects it, so a wall-clock deadline set before the correction would
  * sit decades in the future and pin the amplifier on for the whole uptime.
  */
+#ifdef NOW_HOOK
+/* Test builds only: the harness defines NOW_HOOK as the name of a function
+ * returning the fake time in seconds, so the 2 s rules can be checked without
+ * waiting (tools/tests/dsp/alsa_loop_stub.c). */
+extern double NOW_HOOK(void);
+#endif
 static double now_monotonic(void)
 {
+#ifdef NOW_HOOK
+	return NOW_HOOK();
+#else
 	struct timespec t;
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+#endif
+}
+
+/* The codec may be opened without a sound waiting (held open, or a wake) only
+ * from open_allowed_at(): HOLD_RETRY_S after the last time it was opened, and
+ * HOLD_RETRY_S after the last time an open failed. So a codec that worked and
+ * then hits one write error is opened again at once, and one that fails again
+ * within HOLD_RETRY_S of opening waits for the rest of it: at most one open per
+ * HOLD_RETRY_S however often the writes fail, with the amplifier switching once
+ * each time. After a write error or a failed open, reopen_wait makes a waiting
+ * sound wait for it too; after an idle release it does not, so the first sound
+ * after a quiet spell never waits. */
+static double last_open_at = -1e9;
+static double hold_retry_at;
+static int reopen_wait;
+
+static double open_allowed_at(void)
+{
+	double t = last_open_at + HOLD_RETRY_S;
+	return hold_retry_at > t ? hold_retry_at : t;
+}
+
+static int reopen_blocked(void)
+{
+	return reopen_wait && now_monotonic() < open_allowed_at();
+}
+
+static int try_open_output(snd_pcm_t **out, const char *dev, int verbose)
+{
+	if (open_output(out, dev, verbose) == 0) {
+		last_open_at = now_monotonic();
+		reopen_wait = 0;
+		return 0;
+	}
+	hold_retry_at = now_monotonic() + HOLD_RETRY_S;
+	reopen_wait = 1;
+	return -1;
+}
+
+static void close_output(snd_pcm_t **out, int error)
+{
+	er_writer_reset(render_reference);
+	snd_pcm_close(*out);
+	*out = NULL;
+	if (error)
+		reopen_wait = 1;
+}
+
+/* Is the codec to be kept open whatever the silence? */
+static int codec_held(const engine *e)
+{
+	return e->idle_release_periods == 0 || e->hold;
 }
 
 static void drain_control(engine *e, int fd)
@@ -1048,10 +1236,25 @@ static void drain_control(engine *e, int fd)
 			 * this as the button is handled, so the player's own start-up
 			 * covers the wake. */
 			e->wake_request = 1;
+		} else if (!strncmp(line, "hold", 4)) {
+			/* Keep the codec, and with it the amplifier, open from now
+			 * until "release", whatever the silence; open it at once.
+			 * Not counted against a call's watchdog and not refreshed:
+			 * the caller owns the pairing. */
+			e->hold = 1;
+			e->wake_request = 1;
+			logmsg("hold: the codec stays open");
+		} else if (!strncmp(line, "release", 7)) {
+			/* Undo "hold". The codec then goes at the next silent period
+			 * if idle_release_s says it may (it stays open when
+			 * mbcl.conf says 0, and while a call is held). */
+			e->hold = 0;
+			logmsg("release: the codec follows idle_release_s again");
 		} else if (!strncmp(line, "reload", 6)) {
 			load_curves(e);
 			load_user_eq(e);
 			load_mbcl(e);
+			load_level(e);
 			set_volume(e, e->volume);
 			logmsg("reloaded");
 		} else if (!strncmp(line, "bypass ", 7)) {
@@ -1151,9 +1354,11 @@ int main(int argc, char **argv)
 	e->push = e->push_target = 1.0f;
 	e->vol_post = e->vol_post_target = 1.0f;
 	e->push_slew = 1.0f - expf(-1.0f / (RATE * (GAIN_SLEW_MS / 1000.0f)));
+	e->vol_slew = 1.0f - expf(-1.0f / (RATE * (VOL_SLEW_MS / 1000.0f)));
 	load_curves(e);
 	load_user_eq(e);
 	load_mbcl(e);
+	load_level(e);
 	set_volume(e, e->volume);
 	e->push = e->push_target;
 	e->vol_post = e->vol_post_target;
@@ -1230,9 +1435,17 @@ int main(int argc, char **argv)
 		if (e->wake_request) {
 			e->wake_request = 0;
 			e->silent_periods = 0;
-			if (!out)
-				open_output(&out, out_dev, verbose);
+			if (!out && !reopen_blocked())
+				try_open_output(&out, out_dev, verbose);
 		}
+
+		/* Held open (idle_release_s = 0 or the "hold" verb): open it now
+		 * rather than at the first sound, so the one pop of the amplifier
+		 * coming up happens at start and not in front of whatever plays
+		 * first. Retried every HOLD_RETRY_S while something else (the
+		 * documented biscuit_direct test) holds the card. */
+		if (!out && codec_held(e) && now_monotonic() >= open_allowed_at())
+			try_open_output(&out, out_dev, verbose);
 
 		snd_pcm_sframes_t got = snd_pcm_readi(in, ibuf, PERIOD);
 		if (got < 0) {
@@ -1285,8 +1498,9 @@ int main(int argc, char **argv)
 			}
 		}
 
+		int skip = 0;
 		if (silent) {
-			if (e->silent_periods < IDLE_PERIODS)
+			if (e->silent_periods < (1 << 30))
 				e->silent_periods++;
 
 			/* Never open the codec just to push silence into it.
@@ -1302,10 +1516,10 @@ int main(int argc, char **argv)
 			if (!out)
 				continue;
 
-			if (e->silent_periods >= IDLE_PERIODS &&
+			if (!codec_held(e) &&
+			    e->silent_periods >= e->idle_release_periods &&
 			    e->call_until <= now_monotonic()) {
-				er_writer_reset(render_reference); snd_pcm_close(out);
-				out = NULL;
+				close_output(&out, 0);
 				reset_state(e);
 				if (verbose)
 					logmsg("idle: codec released");
@@ -1314,7 +1528,31 @@ int main(int argc, char **argv)
 
 			/* Open, and the gap is short: keep feeding it silence so
 			 * the stream does not underrun between tracks. Closing on
-			 * every brief gap would pop far more than it saves. */
+			 * every brief gap would pop far more than it saves.
+			 *
+			 * After SILENCE_SKIP_PERIODS of it the chain holds nothing
+			 * but silence, so the zeros already in ibuf go to the codec
+			 * without process(): the FIR alone is 1024 multiplies a
+			 * sample. The state is cleared once, as at an idle release
+			 * (what 2 s of zeros leave of it is nothing); at_rest says it
+			 * has been, so this also holds when the codec was closed, or
+			 * never opened, while the first 2 s of silence went by and
+			 * process() did not run for them. The two slewed
+			 * gains keep slewing, one multiply a sample, exactly as
+			 * process() does it, so a volume change during the silence
+			 * reaches the next sound as it would have without the
+			 * shortcut, to the last bit. */
+			if (SILENCE_SKIP_PERIODS > 0 &&
+			    e->silent_periods >= SILENCE_SKIP_PERIODS) {
+				if (!e->at_rest)
+					reset_state(e);
+				for (int n = 0; n < got; n++) {
+					e->push += (e->push_target - e->push) * e->push_slew;
+					if (!e->mbcl_bypass)
+						e->vol_post += (e->vol_post_target - e->vol_post) * e->vol_slew;
+				}
+				skip = 1;
+			}
 		} else {
 			e->silent_periods = 0;
 		}
@@ -1322,20 +1560,26 @@ int main(int argc, char **argv)
 		/* Sum to mono. The 3.5 mm jack is fed by the left codec output
 		 * alone, so the right channel would otherwise be lost - the same
 		 * reason asound.conf used to do this with a route table. */
-		for (int n = 0; n < got; n++)
-			mono[n] = (ibuf[n * 2] + ibuf[n * 2 + 1]) * (0.5f / 32768.0f);
+		if (!skip) {
+			for (int n = 0; n < got; n++)
+				mono[n] = (ibuf[n * 2] + ibuf[n * 2 + 1]) * (0.5f / 32768.0f);
 
-		process(e, mono, (int)got);
+			process(e, mono, (int)got);
 
-		for (int n = 0; n < got; n++) {
-			float v = mono[n] * 32767.0f;
-			short s = (short)(v < 0.0f ? v - 0.5f : v + 0.5f);
-			ibuf[n * 2] = s;
-			ibuf[n * 2 + 1] = s;
+			for (int n = 0; n < got; n++) {
+				float v = mono[n] * 32767.0f;
+				short s = (short)(v < 0.0f ? v - 0.5f : v + 0.5f);
+				ibuf[n * 2] = s;
+				ibuf[n * 2 + 1] = s;
+			}
 		}
 
 		if (!out) {
-			open_output(&out, out_dev, verbose);
+			/* After a write error or a failed open the sound waits at
+			 * most HOLD_RETRY_S for the next try; this period is dropped. */
+			if (reopen_blocked())
+				continue;
+			try_open_output(&out, out_dev, verbose);
 			if (!out) {
 				/* Something else holds the codec - most likely a
 				 * deliberate biscuit_direct test. Drop this
@@ -1357,8 +1601,7 @@ int main(int argc, char **argv)
 				continue;
 			}
 			logmsg("write: %s", snd_strerror((int)put));
-			er_writer_reset(render_reference); snd_pcm_close(out);
-			out = NULL;
+			close_output(&out, 1);
 		}
 	}
 

@@ -1,0 +1,493 @@
+#!/bin/sh
+# biscuit-hwreport: print what this Echo is made of and how it boots and
+# updates, as text that can be pasted into a public issue. It only reads; it
+# changes nothing. busybox ash.
+#
+#     biscuit-hwreport
+#
+# Allow-list design: the report prints named fields, never a file or a
+# command's output whole, and opens only the paths named below. Calibration
+# entries are shown as "present, N bytes" and board_id as "present, N
+# characters". Free text (kernel log lines, tool output) also goes through
+# scrub(), which blanks anything shaped like a UUID, a MAC, IPv4 or IPv6
+# address, any run of 24 or more hex digits and any run of exactly 12.
+#
+# Any user can run it. A normal user gets what that user can read, and the
+# lines that need root say so. Root also gets the saved kernel log, the boot
+# image status, the service list and, only while nothing else uses that
+# address, the ID registers of a second-source light sensor at 0x39.
+#
+# BISCUIT_HWREPORT_ROOT (empty by default) is put in front of every path the
+# report reads, for host tests.
+
+set -u
+LC_ALL=C
+export LC_ALL
+R=${BISCUIT_HWREPORT_ROOT:-}
+
+# The host of the project's published package feed (FEED_URL in
+# biscuit-persist.initd). FEED_MATCH is the update job's own test for the
+# feed's line (biscuit-pkgjob.sh).
+FEED_HOST=liamtw22.github.io
+FEED_MATCH=/biscuit-apk/
+# Public mirrors whose repository lines are printed as they are. Upstream
+# postmarketOS moved its mirror to mirror.nura.eco (the old name redirects
+# there): images built with pmbootstrap 3.13 or newer name the new one, Echos
+# installed earlier keep the old one.
+PUBLIC_HOSTS="dl-cdn.alpinelinux.org mirror.postmarketos.org mirror.nura.eco"
+
+ROOT=no
+[ "$(id -u 2>/dev/null)" = 0 ] && ROOT=yes
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# The 12-hex rule matches the character on each side of the run, so one pass
+# leaves every second run of a row whose runs are one character apart (the
+# separator was taken by the run before). The second, identical pass gets
+# those: after the first, no two runs left are one character apart.
+scrub() {
+	sed -E 's/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/<uuid>/g
+		s/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/<mac>/g
+		s/[0-9]{1,3}(\.[0-9]{1,3}){3}/<ipv4>/g
+		s/[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){3,7}/<ipv6>/g
+		s/[0-9A-Fa-f:]*::[0-9A-Fa-f:]*/<ipv6>/g
+		s/[0-9A-Fa-f]{24,}/<hex>/g
+		s/(^|[^0-9A-Fa-f])[0-9A-Fa-f]{12}([^0-9A-Fa-f]|$)/\1<hex>\2/g
+		s/(^|[^0-9A-Fa-f])[0-9A-Fa-f]{12}([^0-9A-Fa-f]|$)/\1<hex>\2/g'
+}
+
+sec() { printf '\n== %s\n' "$1"; }
+
+# rd FILE: the file's text without NULs and newlines, or ? when unreadable.
+rd() {
+	if [ -r "$1" ]; then
+		tr -d '\0\n' < "$1"
+	else
+		printf '?'
+	fi
+}
+
+# size FILE: its size in bytes, or ? when unreadable.
+size() {
+	if [ -r "$1" ]; then
+		wc -c < "$1" | tr -d ' '
+	else
+		printf '?'
+	fi
+}
+
+# drv DEVICE_DIR: the name of the driver bound to a sysfs device, or none.
+drv() {
+	_l=$(readlink "$1/driver" 2>/dev/null) || _l=""
+	if [ -n "$_l" ]; then
+		printf '%s' "${_l##*/}"
+	else
+		printf 'none'
+	fi
+}
+
+# The kernel log: the copy OpenRC saves at boot first (the live buffer has
+# long lost the start of boot on a unit that has been up a while), then the
+# live buffer. The banner line and the boot arguments are never passed on.
+# A line held by both, the same time stamp and text, is the same event, and
+# the kernel log section counts it once.
+dm() {
+	if [ -r "$R/var/log/dmesg" ]; then
+		tr -d '\0' < "$R/var/log/dmesg"
+	fi
+	if have dmesg; then
+		dmesg 2>/dev/null | tr -d '\0'
+	fi
+} 2>/dev/null
+dmsel() {
+	dm | grep -viE 'linux version|command line|ssid'
+}
+
+# als_running: true while a biscuit-als process is alive, or when its pidfile
+# exists but cannot be read, or when any process runs biscuit-als.py (a run by
+# hand has no pidfile).
+als_running() {
+	if have pgrep && pgrep -f 'biscuit-als[.]py' >/dev/null 2>&1; then
+		return 0
+	fi
+	_pf=$R/run/biscuit-als.pid
+	[ -e "$_pf" ] || return 1
+	[ -r "$_pf" ] || return 0
+	_pid=$(tr -cd '0-9' < "$_pf")
+	[ -n "$_pid" ] || return 0
+	[ -d "$R/proc/$_pid" ]
+}
+
+echo "biscuit-hwreport 1 ($(date -u +%Y-%m-%d))"
+cat <<'EOF'
+# This report lists: software versions; the SoC, board and eMMC model codes;
+# the drivers bound to the light sensor, codecs, amplifier and regulator; the
+# Bluetooth controller's version and features; the Wi-Fi regulatory domain,
+# which is the country the Wi-Fi is set for; the Wi-Fi antenna switch's setting
+# and state; firmware and asset names and sizes; partition sizes; how the unit
+# boots and which package repositories it uses; selected kernel log lines.
+# Its named fields hold no serial number, no MAC or IP address, no network,
+# device or host name, no calibration value and no repository user name or
+# password. The kernel log lines are chosen by pattern and have address-shaped
+# text blanked, but they are copied from the log and are not proven clean.
+# Read the whole report before you share it.
+EOF
+if [ "$ROOT" != yes ]; then
+	echo "# Run as a normal user: the lines that say \"needs root\" were not collected."
+	echo "# Run it as root for those."
+fi
+
+sec "software"
+if have apk; then
+	for p in device-amazon-biscuit linux-amazon-biscuit bluez bluez-alsa python3 \
+		apk-tools postmarketos-mkinitfs boot-deploy; do
+		v=$(apk list -I "$p" 2>/dev/null | grep "^$p-[0-9]" | head -n 1 | cut -d' ' -f1)
+		printf '%s\n' "${v:-$p not installed}"
+	done | scrub
+else
+	echo "apk not available"
+fi
+printf 'kernel-release %s machine %s\n' "$(uname -r 2>/dev/null)" "$(uname -m 2>/dev/null)" | scrub
+if [ -r "$R/etc/os-release" ]; then
+	sed -n 's/^PRETTY_NAME=/os /p; s/^VERSION_ID=/os-version /p' "$R/etc/os-release" | tr -d '"' | scrub
+else
+	echo "os-release not readable"
+fi
+
+sec "soc and board"
+printf 'dt-model %s\n' "$(rd "$R/proc/device-tree/model")" | scrub
+if [ -r "$R/proc/device-tree/compatible" ]; then
+	printf 'dt-compatible %s\n' "$(tr '\0' ' ' < "$R/proc/device-tree/compatible")" | scrub
+fi
+if [ -r "$R/proc/cpuinfo" ]; then
+	grep -E '^CPU (implementer|architecture|variant|part|revision)' "$R/proc/cpuinfo" | sort -u | scrub
+fi
+# IDME: the model codes only. Every other key is left unopened.
+I=$R/proc/device-tree/idme
+for k in device_type_id product_name productid productid2 bootmode; do
+	printf 'idme.%s %s\n' "$k" "$(rd "$I/$k/value")"
+done | scrub
+if [ -r "$I/board_id/value" ]; then
+	printf 'idme.board_id present, %s characters (value withheld)\n' \
+		"$(tr -d '\0\n' < "$I/board_id/value" | wc -c | tr -d ' ')"
+else
+	echo "idme.board_id not readable"
+fi
+for k in alscal miccal.0 miccal.1 miccal.2 miccal.3 miccal.4 miccal.5 miccal.6; do
+	[ -e "$I/$k/value" ] &&
+		printf 'idme.%s present, %s bytes (value withheld)\n' "$k" "$(size "$I/$k/value")"
+done
+dmsel | grep -E 'mt6323-regulator.*Chip ID|CONSYS alive, chip id|mandatory WMT firmware version|Machine model' |
+	sed -E 's/^\[ *[0-9.]+\] //' | scrub | sort -u
+
+sec "emmc"
+M=$R/sys/block/mmcblk0/device
+for f in name manfid oemid date fwrev hwrev prv; do
+	printf 'mmc.%s %s\n' "$f" "$(rd "$M/$f")"
+done | scrub
+if [ -r "$R/proc/partitions" ]; then
+	awk '$4 ~ /^mmcblk0(boot[01])?$/ {print "size-kib", $4, $3}' "$R/proc/partitions"
+fi
+
+sec "bound drivers (light sensor, codecs, amplifier, regulator, spi)"
+for d in "$R"/sys/bus/i2c/devices/[0-9]-*; do
+	[ -e "$d/name" ] || continue
+	printf 'i2c %s %s driver=%s\n' "${d##*/}" "$(rd "$d/name")" "$(drv "$d")"
+done | scrub
+for d in "$R"/sys/bus/iio/devices/iio:device*; do
+	[ -e "$d/name" ] || continue
+	printf 'iio %s %s\n' "${d##*/}" "$(rd "$d/name")"
+done | scrub
+for d in "$R"/sys/bus/spi/devices/*; do
+	[ -e "$d" ] || continue
+	printf 'spi %s driver=%s\n' "${d##*/}" "$(drv "$d")"
+done | scrub
+if [ -r "$R/proc/asound/cards" ]; then
+	grep -E '^ *[0-9]+ \[' "$R/proc/asound/cards" | sed -E 's/^ +//; s/^/sound-card /' | scrub
+fi
+
+sec "light sensor part"
+part=""
+if [ -r "$R/var/log/biscuit-als.log" ]; then
+	part=$(sed -n 's/^biscuit-als: \(.*\) (stock settings)$/\1/p' "$R/var/log/biscuit-als.log" | tail -n 1)
+fi
+# biscuit-als reads a register as a write of its address and then a read, so
+# a probe between the two would make it read the ID register as light. The
+# probe therefore runs only when biscuit-als has never logged its start line
+# and is not running. The log spans boots, and an older biscuit-als names no
+# part in that line, so the line is shown as what it is.
+if [ -n "$part" ]; then
+	printf 'als-log-start %s (the last start line in the biscuit-als log, maybe from an earlier boot)\n' "$part" | scrub
+	echo "als-probe not run: biscuit-als has logged a start line"
+elif [ "$ROOT" != yes ]; then
+	echo "als-probe: needs root"
+elif ! have i2cget; then
+	echo "als-probe not run: i2cget not available"
+elif [ -e "$R/sys/bus/i2c/devices/0-0039/driver" ]; then
+	printf 'als-probe not run: driver %s is bound at 0-0039\n' "$(drv "$R/sys/bus/i2c/devices/0-0039")" | scrub
+elif als_running; then
+	echo "als-probe not run: biscuit-als is running"
+else
+	id=$(i2cget -y 0 0x39 0x92 b 2>&1 | head -n 1)
+	printf 'als-probe 0x39 register 0x92 (TSL2540 ID, 0xe4): %s\n' "$id" | scrub
+	if [ "$id" = 0xe4 ]; then
+		rev=$(i2cget -y 0 0x39 0x91 b 2>&1 | head -n 1)
+		printf 'als-probe 0x39 register 0x91 (TSL2540 revision, 0x61): %s\n' "$rev" | scrub
+	fi
+fi
+
+sec "radio"
+if have bluetoothctl; then
+	if have timeout; then
+		bt=$(timeout 10 bluetoothctl show < /dev/null 2>/dev/null)
+	else
+		bt=$(bluetoothctl show < /dev/null 2>/dev/null)
+	fi
+	printf '%s\n' "$bt" |
+		grep -E '^[[:space:]]*(Manufacturer|Version|Roles|SupportedInstances|SupportedSecondaryChannels|SupportedFeatures|MaxAdvLen|MaxScanRspLen):' |
+		sed -E 's/^[[:space:]]+//; s/^/bt /' | scrub
+else
+	echo "bluetoothctl not available"
+fi
+printf 'wlan-driver-module %s\n' "$(ls "$R/sys/module" 2>/dev/null | grep -E 'wlan|mt66|mt76' | tr '\n' ' ')" | scrub
+if have iw; then
+	printf 'regdom %s\n' "$(iw reg get 2>/dev/null | sed -n 's/^country \([A-Z0-9][A-Z0-9]\):.*/\1/p' | head -n 1)"
+else
+	echo "iw not available"
+fi
+# The Wi-Fi antenna switch, from "biscuit-antenna status" only, which
+# requests nothing (this report never runs gpioget or gpioset): the keys
+# below, each value checked, any other key left out.
+ANT=$R/usr/libexec/biscuit-antenna
+if [ ! -x "$ANT" ]; then
+	echo "antenna: biscuit-antenna not available"
+else
+	if have timeout; then
+		ast=$(timeout 10 "$ANT" status < /dev/null 2>/dev/null)
+	else
+		ast=$("$ANT" status < /dev/null 2>/dev/null)
+	fi
+	if [ -z "$ast" ]; then
+		echo "antenna: no answer from biscuit-antenna status"
+	else
+		printf '%s\n' "$ast" | while IFS= read -r l; do
+			k=${l%%=*}
+			v=${l#*=}
+			[ "$k" != "$l" ] || continue
+			case "$k=$v" in
+			setting=a|setting=b|setting=off|setting=auto) ;;
+			setting_file=none|setting_file=empty|setting_file=ok|setting_file=unknown) ;;
+			applied=a|applied=b|applied=off|applied=none) ;;
+			chip=gpiochip[0-9]|chip=gpiochip[0-9][0-9]|chip=gpiochip[0-9][0-9][0-9]) ;;
+			holder=running|holder=ended|holder=none) ;;
+			held=yes|held=no|held=unknown) ;;
+			trial=none|trial=a|trial=b|trial=off) ;;
+			trial_previous=a|trial_previous=b|trial_previous=off|trial_previous=auto) ;;
+			tools=ok|tools=missing) ;;
+			roam_5g=unreadable) ;;
+			# The automatic choice's own record (with the setting auto).
+			auto=none|auto=watching|auto=checking|auto=confirming|auto=stopped|auto=ended) ;;
+			auto_hold=none|auto_hold=wifi|auto_hold=update|auto_hold=call|auto_hold=ring|\
+			auto_hold=sound|auto_hold=traffic|auto_hold=unknown) ;;
+			auto_result=none|auto_result=changed|auto_result=undone|auto_result=no_gain|\
+			auto_result=lost|auto_result=in_use|auto_result=failed) ;;
+			auto_signal=-[1-9][0-9]|auto_signal=-1[01][0-9]) ;;
+			setting=*|setting_file=*|applied=*|chip=*|holder=*|held=*|trial=*|trial_previous=*|tools=*|\
+			auto=*|auto_hold=*|auto_result=*|auto_signal=*)
+				v="(unexpected value withheld)" ;;
+			applied_at=*|trial_left=*|boot_count=*|boot_limit=*|auto_looks=*|auto_changes=*|\
+			auto_lost=*|auto_ago=*|auto_next=*)
+				case "$v" in
+				""|*[!0-9]*) v="(unexpected value withheld)" ;;
+				esac
+				[ "${#v}" -le 10 ] || v="(unexpected value withheld)" ;;
+			roam_5g=*)
+				# Six whole numbers.
+				case "$v" in
+				""|*[!0-9,-]*|*,,*|,*|*,) v="(unexpected value withheld)" ;;
+				esac
+				[ "${#v}" -le 40 ] && [ "$(printf '%s' "$v" | tr -cd , | wc -c | tr -d ' ')" = 5 ] ||
+					v="(unexpected value withheld)" ;;
+			last=)
+				v=none ;;
+			last=*)
+				# One of the helper's own lines: its words and numbers only.
+				ok=yes
+				case "$v" in
+				"antenna: "*) ;;
+				*) ok=no ;;
+				esac
+				[ "${#v}" -le 120 ] || ok=no
+				[ -z "$(printf '%s' "$v" | tr -d 'A-Za-z0-9 (),.:;-')" ] || ok=no
+				if [ "$ok" = yes ]; then
+					for x in $(printf '%s' "$v" | tr '(),.:;' '      '); do
+						case "$x" in
+						antenna|applied|a|b|off|not|selected|unknown|setting|gpio|tools|missing|\
+						pin|controller|found|switch|left|as|gpiodetect|gpioset|gpioget|timed|out|\
+						failed|status|on|trial|empty|default|used|boot|guard|the|last|starts|\
+						ended|within|five|minutes|changed|could|be|recorded|refused|Wi-Fi|change|\
+						is|running|or|waiting|trying|for|s|back|to|unless|kept|no|keep|saved|\
+						undo|without|set|auto|automatic) ;;
+						*[!0-9]*) ok=no ;;
+						esac
+					done
+				fi
+				[ "$ok" = yes ] || v="(unexpected value withheld)" ;;
+			*) continue ;;
+			esac
+			printf 'antenna.%s %s\n' "$k" "$v"
+		done | scrub
+	fi
+fi
+
+sec "firmware (name, size, sha256 prefix)"
+for f in WIFI_RAM_CODE i2s_to_spi_v34.bin mediatek/ROMv2_lm_patch_1_0_hdr.bin \
+	mediatek/ROMv2_lm_patch_1_1_hdr.bin; do
+	p=$R/lib/firmware/$f
+	if [ ! -e "$p" ]; then
+		printf '%s missing\n' "$f"
+	elif [ ! -r "$p" ]; then
+		printf '%s not readable\n' "$f"
+	elif have sha256sum; then
+		printf '%s %s %s\n' "$f" "$(size "$p")" "$(sha256sum < "$p" | cut -c1-16)"
+	else
+		printf '%s %s (sha256sum not available)\n' "$f" "$(size "$p")"
+	fi
+done
+for f in "$R"/opt/persist/biscuit/assets/*/*; do
+	[ -f "$f" ] || continue
+	printf 'asset %s %s\n' "${f#"$R"/opt/persist/biscuit/assets/}" "$(size "$f")"
+done | head -n 60 | scrub
+
+sec "layout"
+if [ -r "$R/proc/partitions" ]; then
+	awk '$4 ~ /^mmcblk0p[0-9]+$/ {printf "%s:%sKiB ", $4, $3} END {print ""}' "$R/proc/partitions"
+fi
+if [ -r "$R/proc/modules" ]; then
+	printf 'modules-loaded %s\n' "$(grep -c . "$R/proc/modules")"
+fi
+
+sec "boot and update"
+if [ "$ROOT" != yes ]; then
+	echo "boot-update-status: needs root"
+elif have biscuit-boot-update; then
+	printf 'boot-update-status %s\n' "$(biscuit-boot-update status 2>&1 | head -n 1)" | scrub
+else
+	echo "boot-update-status: biscuit-boot-update not available"
+fi
+for f in /boot/initramfs /boot/initramfs-extra; do
+	p=$R$f
+	if [ ! -e "$p" ]; then
+		printf '%s missing\n' "$f"
+	elif [ ! -r "$p" ]; then
+		printf '%s: needs root\n' "$f"
+	else
+		m=$(od -An -tx1 -N4 "$p" | tr -d ' \n')
+		case $m in
+		1f8b*) k=gzip ;;
+		28b52ffd) k=zstd ;;
+		*) k=other ;;
+		esac
+		printf '%s starts %s (%s)\n' "$f" "$m" "$k"
+	fi
+done
+for f in /usr/share/deviceinfo/deviceinfo /etc/deviceinfo; do
+	[ -r "$R$f" ] || continue
+	grep -E '^deviceinfo_[a-z_]*compression="?[A-Za-z0-9 _.:-]*"?$' "$R$f" | sed "s|^|$f |" | scrub
+done
+# Repository lines: the project feed on its published host and the public
+# mirrors as written, with any user name and password, query and fragment
+# left out. Every other line by its number in the file and its kind only
+# (https, http, path for a local directory, other): nothing of its host,
+# path, user name, query or fragment.
+if [ -r "$R/etc/apk/repositories" ]; then
+	n=0
+	set -f
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((n + 1))
+		# Split into words (globbing is off).
+		set -- $line
+		[ $# -gt 0 ] || continue
+		case $1 in
+		'#'*) continue ;;
+		esac
+		tag=""
+		case $1 in
+		@*)
+			tag="$1 "
+			shift ;;
+		esac
+		[ $# -gt 0 ] || continue
+		# A query or a fragment is not part of the path, and may hold a token.
+		url=${1%%[?#]*}
+		case $url in
+		*://*)
+			scheme=${url%%://*}
+			rest=${url#*://}
+			auth=${rest%%/*}
+			path=${rest#"$auth"}
+			hostport=${auth##*@}
+			host=$(printf '%s' "${hostport%%:*}" | tr 'A-Z' 'a-z') ;;
+		*)
+			scheme=path
+			path=$url
+			hostport=""
+			host="" ;;
+		esac
+		case $scheme in
+		*[!A-Za-z0-9+.-]* | '') scheme=other ;;
+		esac
+		shown=no
+		if [ -n "$host" ]; then
+			case $url in
+			*"$FEED_MATCH"*) [ "$host" = "$FEED_HOST" ] && shown=yes ;;
+			esac
+			for h in $PUBLIC_HOSTS; do
+				[ "$host" = "$h" ] && shown=yes
+			done
+		fi
+		if [ "$shown" = yes ]; then
+			printf 'repository %s%s://%s%s\n' "$tag" "$scheme" "$hostport" "$path"
+		else
+			case $url in
+			[Hh][Tt][Tt][Pp][Ss]://*) kind=https ;;
+			[Hh][Tt][Tt][Pp]://*) kind=http ;;
+			/*) kind=path ;;
+			*) kind=other ;;
+			esac
+			printf 'other repository line %s (%s)\n' "$n" "$kind"
+		fi
+	done < "$R/etc/apk/repositories" | scrub
+else
+	echo "repositories not readable"
+fi
+if [ -r "$R/etc/apk/world" ]; then
+	grep -E '^[A-Za-z0-9][A-Za-z0-9._+-]*(@[A-Za-z0-9._-]+)?[<>=~]+[A-Za-z0-9._+-]+$' "$R/etc/apk/world" |
+		sed 's/^/world-pin /' | scrub
+else
+	echo "world not readable"
+fi
+if [ "$ROOT" != yes ]; then
+	echo "rc-status: needs root"
+elif have rc-status; then
+	rc-status -a 2>/dev/null |
+		grep -E '^ *(Runlevel: [A-Za-z0-9._-]+|Dynamic Runlevel: [A-Za-z0-9._/ -]+|[A-Za-z0-9._@:-]+ +\[[^]]*\]) *$' |
+		sed -E 's/^ +//; s/ +/ /g; s/^/rc /' | scrub
+else
+	echo "rc-status not available"
+fi
+
+sec "kernel log (selected lines, scrubbed, with counts)"
+if [ ! -e "$R/var/log/dmesg" ]; then
+	echo "/var/log/dmesg missing: only the live buffer is read"
+elif [ ! -r "$R/var/log/dmesg" ]; then
+	echo "/var/log/dmesg: needs root; only the live buffer is read"
+fi
+dmsel |
+	grep -E 'Firmware Bug|socinfo|WMT|mt8163-stp-bt|BT.*(patch|firmware|fail)|dough-fpga|tlv320|tsl25|is31fl|mtk-msdc.*(tuning|fail)|EXT4-fs.*(error|warn)|Oops|BUG:|WARNING:|watchdog|ramoops|pstore|consys|CONSYS' |
+	grep -vE 'STP (TX|RX)|fragment|download address|body=|MCU clock|event length' |
+	sort -u | sed -E 's/^\[ *[0-9.]+\] //' | scrub | sort | uniq -c | sort -rn | head -n 40
+
+echo
+echo "end of report"
+exit 0

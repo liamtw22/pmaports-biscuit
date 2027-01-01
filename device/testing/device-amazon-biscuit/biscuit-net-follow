@@ -7,12 +7,18 @@
 #
 # Why. Since v1.0.1 a change of Wi-Fi network needs no restart of the Echo.
 # These services look at the network once, when they start:
-#   biscuit-voice-assistant  listens on the address wlan0 had at that moment
-#                            and announces that address, so Home Assistant was
-#                            refused, and found nothing, until a restart;
-#   biscuit-btproxy          listens on that address too;
+#   biscuit-btproxy          listens on the address wlan0 had at that moment,
+#                            so Home Assistant was refused until a restart;
 #   biscuit-sendspin         announces itself with the addresses it found, and
 #                            was restarted only by its watchdog, minutes later.
+#
+# NOT biscuit-voice-assistant, which v1.0.1 restarted here. The voice assistant
+# of v1.1 (LVA 2.x) follows the address itself: its network module checks
+# wlan0 after every disconnect of Home Assistant and every 30 s, opens a
+# listener on the new address and moves the mDNS record, with no restart. A
+# restart from here would end a running timer and the music for nothing.
+# tests/test-net-follow.sh checks that the init script still hands the assistant
+# --network-interface and no --host, which that follow depends on.
 #
 # The first address after a start is only noted: the services start with it, or
 # wait for it. The same address again (a lost lease, a short change back) is
@@ -27,7 +33,7 @@ IFACE=wlan0
 RUN=/run/biscuit-net-follow
 LOG=/var/log/wifi-start.log
 SETTLE=5
-SERVICES="biscuit-voice-assistant biscuit-btproxy biscuit-sendspin"
+SERVICES="biscuit-btproxy biscuit-sendspin"
 
 log() {
 	echo "$(date '+%Y-%m-%d %H:%M:%S') net-follow: $*" >> "$LOG" 2>/dev/null

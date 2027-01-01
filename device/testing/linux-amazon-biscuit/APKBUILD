@@ -1,29 +1,55 @@
 # Reference: <https://postmarketos.org/vendorkernel>
-# Kernel: bengris32/linux-mtk (mainline-based MT8163 kernel), branch mt8163/7.0,
-# pinned to commit $_commit below, plus the patches and the MT6625L driver
-# tarball in source=. See NOTICE for where each part comes from.
+# Kernel: Linux 7.3.10 (kernel.org stable) plus bengris32/linux-mtk's MT8163
+# layer, rebased onto it and kept as one tag of the owner's fork (_tag below),
+# plus the patches, the MT6625L driver tarball and the configuration file in
+# source=. See NOTICE for where each part comes from.
 
 maintainer="liamtw22 <31185529+liamtw22@users.noreply.github.com>"
 pkgname=linux-amazon-biscuit
-# pkgver tracks what this source actually builds, which is NOT 6.6.30.
-# bengris32/linux-mtk branch mt8163/7.0 is a 7.0-rc kernel: the built modules
-# install under /lib/modules/7.0.0-rc6 and `uname -r` reports 7.0.0-rc6. The
-# 6.6.30 carried here until 2026-09-04 was simply wrong - harmless while this
-# was a private tree, misleading the moment anyone else installs it.
+# pkgver is the kernel release the source builds: the base is v7.3.10 plus
+# the MT8163 layer, so `uname -r` reports 7.3.10 (r243 reported 7.0.0-rc6,
+# r245 to r248 7.3.4, r249 7.3.5, r250 7.3.7, r251 7.3.9). apk compares the
+# parts as numbers, so 7.3.10 comes after 7.3.9 and this is an upgrade.
 #
-# _rc6 is apk's release-candidate suffix, so this sorts after 6.6.30 (7 > 6)
-# and before a future 7.0.0 release. pkgrel is NOT reset to 0 on this change:
-# r229 had not been built yet, and the project's docs number kernels by pkgrel,
-# so restarting the count would break every reference for no gain.
-pkgver=7.0.0_rc6
-pkgrel=247
-install="$pkgname.pre-install $pkgname.pre-upgrade"
+# pkgrel is NOT reset to 0 on the move to 7.3.x: the project's docs number
+# kernels by pkgrel, so restarting the count would break every reference for no
+# gain. r243 was the last kernel release of this package; 245 (not 244) keeps
+# it above the r244 that another fork of this device has published. 246: the
+# package ships modules.dep and keeps the previous kernel's modules on an
+# upgrade (r245 was built and replayed, never published). 248: a smaller
+# Image, the crash log from the start and K-3b's Wi-Fi fix (r246 was built
+# and replayed, never published). 249: kernel 7.3.5, the same MT8163 layer
+# and the same 100 patches carried over to it (r248 ran on one unit as a test
+# and was never published). 250: kernel 7.3.7 (7.3.6 and 7.3.7 stable
+# releases), the same layer and the same 100 patches, seven of the files
+# regenerated (an index line each; 0100 also a hunk offset). 251: kernel
+# 7.3.9 (7.3.8 and 7.3.9 stable releases; r250 was built and replayed, never
+# published), the same layer and the same 100 patches, one file regenerated
+# (0100: two index lines and its hunk position). 252: kernel 7.3.10 (r251 ran
+# on one unit as a test, never published), the same layer and the same 100
+# patches, one file regenerated (0100: an index line). 253: two faults of the
+# Wi-Fi driver fixed (mt6625l-hotspot-wifi6-phone.diff and
+# mt6625l-group-key-renewal.diff), nothing else changed (r252 ran on one unit
+# as a test, never published). 254: the same kernel with the conflict below
+# (r253 ran on one unit as a test, never published).
+#
+# The package scripts read the kernel release from the version (pkgver, with
+# "_rc" for the kernel's "-rc"); package() stops the build if the two differ.
+pkgver=7.3.10
+pkgrel=254
+install="$pkgname.pre-install $pkgname.pre-upgrade $pkgname.post-upgrade"
 pkgdesc="Amazon Echo Dot (2nd gen) mainline kernel fork"
 arch="aarch64"
 _carch="arm64"
 _flavor="amazon-biscuit"
-url="https://github.com/bengris32/linux-mtk"
+url="https://github.com/liamtw22/linux-mtk"
 license="GPL-2.0-only"
+# This kernel belongs to v1.1 and later. The conflict is for "Update all" on an
+# Echo with v1.0 and an app: v1.0's updater first holds Python at 3.14, which
+# keeps the device packages at v1.0, and apk would then put this kernel under
+# them. With it apk goes to v1.0.1 and its own kernel (both stay on the feed),
+# and the next "Update all" to v1.1. 350 is the first build number of v1.1.
+depends="!device-amazon-biscuit<6-r350"
 makedepends="
 	bash
 	bc
@@ -31,6 +57,7 @@ makedepends="
 	devicepkg-dev
 	findutils
 	flex
+	kmod
 	openssl-dev
 	perl
 "
@@ -43,126 +70,142 @@ options="
 	pmb:cross-native
 "
 
+# The base: v7.3.10 plus bengris32's MT8163 commits, rebased onto 7.3.10 with the
+# changes that make it build by itself (see the commit messages). It is the tag
+# $_tag of liamtw22/linux-mtk, and the source is that tag's tarball attached to
+# the release of the same name, so the bytes stay the same for as long as the
+# release exists (a tarball GitHub generates from a tag is not promised to). The
+# directory inside the tarball is $_repository-$_tag.
+#
+# The patches are the project's own commits on top of that tag, one file per
+# commit, from the branch biscuit-7.3.10 of the same repository:
+#
+#   git format-patch --no-signature --zero-commit --subject-prefix=PATCH \
+#       --no-numbered --abbrev=9 -o OUTDIR $_tag..biscuit-7.3.10~2
+#
+# The last two commits of biscuit-7.3.10 are the MT6625L driver itself
+# (unmodified, then ported; they come last because the driver uses an export
+# that a patch adds); that driver comes as a tarball below and is not in the
+# patches. Applied to the tag they apply with no offset and no fuzz.
 _repository="linux-mtk"
-_commit="20951722df6ae1f6fecbfcea0a7d585118a06f3f"
+_tag="biscuit-base-7.3.10"
 _dtb="mt8163-amazon-biscuit"
+# The time `uname -v` shows: the author date of the last patch (0100), in
+# seconds since 1970. With the fixed user and host in build() it makes the
+# banner the same for every build of the same source.
+_epoch=1790683311
 source="
-	$pkgname-$_commit.tar.gz::https://github.com/bengris32/$_repository/archive/$_commit.tar.gz
+	$pkgname-$_tag.tar.gz::https://github.com/liamtw22/$_repository/releases/download/$_tag/$_repository-$_tag.tar.gz
 	0001-pwrap-mt8163-skip-mt2701-gps-init.patch
 	0002-mt6323-regulator-probe-synchronous.patch
 	0003-mt6323-skip-initial-buck-vsel-query.patch
-	0005-mt8163-biscuit-emmc-regulators-boot-on.patch
-	0006-mt8163-mmc-init-diagnostics.patch
-	0009-mt8163-apmixed-pass-device-to-pll-helper.patch
-	0010-mt8163-psci-cpuon-diagnostics.patch
-	0011-mt8163-psci-enable-ca53-coherency.patch
-	0012-mt8163-psci-power-state-diagnostics.patch
-	0013-mt8163-custom-secondary-cpu-boot.patch
-	0014-mt8163-musb-late-probe-diagnostics.patch
-	0015-mt8163-biscuit-enable-afe-probe.patch
-	0016-mt8163-biscuit-tlv320-codec-probe.patch
-	0017-mt8163-biscuit-tlv320-1v8-supplies.patch
-	0018-mt8163-biscuit-tlv320-reset-active-low.patch
-	0019-mt8163-biscuit-machine-card.patch
-	0020-mt8163-biscuit-aw8736-speaker-amp.patch
-	0021-mt8163-biscuit-i2s1-pinctrl-mclk.patch
-	0022-mt8163-biscuit-enable-cmmclk.patch
-	0023-mt8163-biscuit-cmmclk-diagnostics.patch
-	0024-mt8163-biscuit-camtg-parent-order.patch
-     0025-mt8163-biscuit-seninf-register-readback.patch
-     0026-mt8163-biscuit-isp-power-domain.patch
-     0027-mt8163-biscuit-seninf-mmio-fix.patch
-     0028-mt8163-biscuit-seninf-gates.patch
-     0029-mt8163-biscuit-enable-mmsys.patch
-     0030-mt8163-mmsys-of-match.patch
-     0031-mt8163-mmsys-simple-probe.patch
-     0032-mt8163-biscuit-seninf-top-gate.patch
-     0033-mt8163-biscuit-evt-speaker-routing.patch
-     0034-mt8163-biscuit-mfp2-amp-unmute.patch
-     0036-mt8163-biscuit-vendor-tlv320-48k-clock.patch
-     0037-tlv320-vendor-48k-post-hwparams.patch
-     0039-regmap-enable-debugfs-writes.patch
-     0044-mt6323-biscuit-always-on-rails.patch
-     0045-mt6323-regulator-bind-dt-constraints.patch
-     0047-mt8163-i2s1-con1-ports-and-normal-clock.patch
-     0048-mt8163-i2s1-enable-adda-dl-src.patch
-     0049-mt8163-i2s1-con3-and-24bit-at-start.patch
-     0050-mt8163-biscuit-spi-dough-node.patch
-     0051-misc-dough-fpga-driver.patch
-     0052-tlv320adc3xxx-optional-reset.patch
-     0053-mt8163-biscuit-mic-capture-link.patch
-     0054-tlv320adc3xxx-tdm-slots.patch
-     0055-mt8163-biscuit-mic-tdm-frame.patch
-     0056-misc-mt8163-consys-driver.patch
-     0057-mt8163-biscuit-consys-node.patch
-     0058-mt8163-consys-emi-window.patch
-     0059-misc-mt8163-btif-driver.patch
-     0060-mt8163-biscuit-consys-emi-and-btif.patch
-     0063-mt8163-consys-emi-mpu-region13.patch
-     0064-mt8163-consys-wifi-reset-pins.patch
-     0065-mt8163-btif-dma-client-api.patch
-     0066-mt8163-stp-wmt-hci.patch
-     0067-mt8163-btif-deferred-activation.patch
-     0068-mt8163-btif-write-zero-success.patch
-     0069-mt8163-btif-wmt-transport-trace.patch
-     0070-mt8163-btif-stock-tx-irq-semantics.patch
-     0071-mt8163-btif-core-rx-gate.patch
-     0072-mt8163-consys-stock-power-order.patch
-     0073-mt8163-stp-stock-wmt-hw-check-and-bt-paldo.patch
-     0074-mt8163-consys-clear-shared-emi.patch
-     0075-mt8163-biscuit-consys-fixed-pool.patch
-     0076-mt8163-btif-stock-wake-before-wmt.patch
-     0077-mt8163-stp-mandatory-to-full.patch
-     0078-mt8163-consys-stock-settle-before-btif.patch
-     0079-mt8163-stp-fw-message-rx.patch
-     0080-mt8163-btif-stock-tx-publication.patch
-     0081-mt8163-stp-patch-mcu-clock.patch
-     0082-mt8163-stp-power-on-dlm.patch
-     0083-mt8163-stp-fw-emi-dlm-diagnostics.patch
-     0084-mt8163-stp-patch-address-align.patch
-     0085-mt8163-hci-extfeat-page2-quirk.patch
-     0086-mt8163-stp-rf-calibration.patch
-     0087-mt8163-stp-antenna-select.patch
-     0088-mt8163-stp-wmt-packet-match.patch
-     0089-mt8163-hci-le-event-mask.patch
-     0090-mt8163-stp-tx-backpressure.patch
-	0091-mt8163-biscuit-output-select-jack-and-amp-lifecycle.patch
-	0092-mt8163-biscuit-jack-gpio-desc.patch
-	0093-mt8163-biscuit-hold-codec-output.patch
-	0094-mt8163-biscuit-amp-ordering.patch
-	0095-mt8163-biscuit-buttons.patch
-	0096-mt8163-biscuit-mute-led.patch
-	0097-mt8163-stp-bdaddr-from-idme.patch
-	0098-mt8163-biscuit-enable-thermal.patch
-	0099-mt8163-stp-wifi-func-on.patch
-	0100-mt8163-biscuit-enable-auxadc.patch
-	0101-mt8163-cpu-cooling-cells.patch
-	0102-mt8163-biscuit-wifi-dt-node.patch
-	0103-mt8163-consys-refcount-bt-paldo.patch
-	0104-mt8163-stp-skip-ilm-patch.patch
-	0105-mt8163-stp-wifi-func-runtime.patch
-	0106-mt8163-stp-bringup-retry.patch
-	0107-mt8163-consys-full-assert-dump.patch
-	0109-mt8163-stp-log-rf-calibration-event.patch
-	0110-mt8163-stp-deferred-bringup.patch
-	0111-mt8163-stp-bt-withhold-and-fm-strap.patch
-	0112-mt8163-stp-enable-bt-after-wifi.patch
-	0113-mt8163-stp-wmt-coex-config.patch
-	0114-tlv320adc3xxx-biquad-and-prb.patch
-	0115-tlv320adc3xxx-bclk-without-pll.patch
-	0116-mt8163-biscuit-aw8736-mode3-gain.patch
-	0117-mt8163-rtc-clamp-implausible-time.patch
-	0120-mt8163-biscuit-bluetooth-sco-audio.patch
-	0121-musb-isoc-in-dma-diagnostic.patch
-	0122-dough-capture-timing-diagnostics.patch
-	0123-mt8163-biscuit-ramoops.patch
-	0124-bluetooth-accept-acl-as-peripheral.patch
+	0004-mt8163-biscuit-emmc-regulators-boot-on.patch
+	0005-mt8163-custom-secondary-cpu-boot.patch
+	0006-mt8163-biscuit-enable-afe-probe.patch
+	0007-mt8163-biscuit-tlv320-codec-probe.patch
+	0008-mt8163-biscuit-tlv320-1v8-supplies.patch
+	0009-mt8163-biscuit-tlv320-reset-active-low.patch
+	0010-mt8163-biscuit-machine-card.patch
+	0011-mt8163-biscuit-aw8736-speaker-amp.patch
+	0012-mt8163-biscuit-i2s1-pinctrl-mclk.patch
+	0013-mt8163-biscuit-enable-cmmclk.patch
+	0014-mt8163-biscuit-camtg-parent-order.patch
+	0015-mt8163-biscuit-isp-power-domain.patch
+	0016-mt8163-biscuit-seninf-mmio-fix.patch
+	0017-mt8163-biscuit-seninf-gates.patch
+	0018-mt8163-biscuit-enable-mmsys.patch
+	0019-mt8163-mmsys-of-match.patch
+	0020-mt8163-mmsys-simple-probe.patch
+	0021-mt8163-biscuit-seninf-top-gate.patch
+	0022-mt8163-biscuit-evt-speaker-routing.patch
+	0023-mt8163-biscuit-mfp2-amp-unmute.patch
+	0024-mt8163-biscuit-vendor-tlv320-48k-clock.patch
+	0025-tlv320-vendor-48k-post-hwparams.patch
+	0026-mt6323-biscuit-always-on-rails.patch
+	0027-mt6323-regulator-bind-dt-constraints.patch
+	0028-mt8163-i2s1-con1-ports-and-normal-clock.patch
+	0029-mt8163-i2s1-enable-adda-dl-src.patch
+	0030-mt8163-i2s1-con3-and-24bit-at-start.patch
+	0031-mt8163-biscuit-spi-dough-node.patch
+	0032-misc-dough-fpga-driver.patch
+	0033-tlv320adc3xxx-optional-reset.patch
+	0034-mt8163-biscuit-mic-capture-link.patch
+	0035-tlv320adc3xxx-tdm-slots.patch
+	0036-mt8163-biscuit-mic-tdm-frame.patch
+	0037-misc-mt8163-consys-driver.patch
+	0038-mt8163-biscuit-consys-node.patch
+	0039-mt8163-consys-emi-window.patch
+	0040-misc-mt8163-btif-driver.patch
+	0041-mt8163-biscuit-consys-emi-and-btif.patch
+	0042-Fence-the-connectivity-processor-s-shared-memory.patch
+	0043-Put-the-wireless-band-gap-pins-where-the-block-expec.patch
+	0044-mt8163-btif-dma-client-api.patch
+	0045-mt8163-stp-wmt-hci.patch
+	0046-mt8163-btif-deferred-activation.patch
+	0047-mt8163-btif-write-zero-success.patch
+	0048-mt8163-btif-wmt-transport-trace.patch
+	0049-mt8163-btif-stock-tx-irq-semantics.patch
+	0050-mt8163-btif-core-rx-gate.patch
+	0051-mt8163-consys-stock-power-order.patch
+	0052-mt8163-stp-stock-wmt-hw-check-and-bt-paldo.patch
+	0053-misc-mt8163-consys-clear-stock-shared-EMI-area.patch
+	0054-Fix-the-CONSYS-shared-DRAM-reservation-to-the-stock-.patch
+	0055-mt8163-btif-stock-wake-before-wmt.patch
+	0056-mt8163-stp-mandatory-to-full.patch
+	0057-mt8163-consys-stock-settle-before-btif.patch
+	0058-mt8163-stp-fw-message-rx.patch
+	0059-mt8163-btif-stock-tx-publication.patch
+	0060-mt8163-stp-patch-mcu-clock.patch
+	0061-mt8163-stp-power-on-dlm.patch
+	0062-bluetooth-capture-firmware-assert-EMI-diagnostics.patch
+	0063-bluetooth-strip-patch-header-metadata-from-the-WMT-d.patch
+	0064-bluetooth-mark-local-extended-features-page-2-broken.patch
+	0065-bluetooth-run-the-stock-RF-calibration-script-after-.patch
+	0066-bluetooth-apply-the-stock-antenna-selection-after-RF.patch
+	0067-bluetooth-match-WMT-events-per-frame-instead-of-per-.patch
+	0068-bluetooth-unmask-LE-advertising-reports-the-controll.patch
+	0069-bluetooth-retry-STP-transmits-instead-of-dropping-HC.patch
+	0070-Make-the-speaker-amplifier-follow-output-selection-n.patch
+	0071-Hand-the-already-held-headphone-detect-descriptor-to.patch
+	0072-Hold-the-codec-output-stage-powered-for-the-same-gra.patch
+	0073-Order-the-amplifier-around-the-codec-s-power-transit.patch
+	0074-Wire-the-three-remaining-buttons-Volume-Down-Action-.patch
+	0075-Expose-the-microphone-mute-LED-and-its-brightness-se.patch
+	0076-Program-the-unit-s-real-BD-address-read-from-Amazon-.patch
+	0077-Enable-the-SoC-thermal-sensor-so-something-throttles.patch
+	0078-Wi-Fi-stage-1-ask-the-controller-to-enable-the-WLAN-.patch
+	0079-Enable-the-AUXADC-so-the-sensor-r191-switched-on-can.patch
+	0080-Give-the-CPU-nodes-cooling-cells-so-the-cpu-thermal-.patch
+	0081-Add-the-device-tree-node-the-WLAN-host-interface-bin.patch
+	0082-Refcount-the-CONSYS-BT-PALDO-which-has-two-users.patch
+	0083-mt8163-stp-allow-skipping-the-ILM-patch-download.patch
+	0084-mt8163-stp-expose-WMT-Wi-Fi-function-control-at-runt.patch
+	0085-mt8163-stp-bringup-retry.patch
+	0086-mt8163-consys-full-assert-dump.patch
+	0087-mt8163-stp-log-rf-calibration-event.patch
+	0088-mt8163-stp-deferred-bringup.patch
+	0089-mt8163-stp-bt-withhold-and-fm-strap.patch
+	0090-mt8163-stp-enable-bt-after-wifi.patch
+	0091-mt8163-stp-wmt-coex-config.patch
+	0092-Expose-the-ADC3xxx-biquad-and-processing-block-selec.patch
+	0093-tlv320adc3xxx-take-the-bit-clock-directly-when-it-is.patch
+	0094-Restore-the-AW8736-Mode-3-pulse-train-on-amplifier-e.patch
+	0095-Clamp-an-implausible-RTC-reading-instead-of-passing-.patch
+	0096-mt8163-biscuit-bluetooth-sco-audio.patch
+	0097-musb-gadget-make-isochronous-IN-DMA-switchable-for-U.patch
+	0098-dough-make-the-capture-poll-interval-tunable.patch
+	0099-Give-the-device-persistent-crash-capture.patch
+	0100-Accept-incoming-Bluetooth-connections-as-the-periphe.patch
 	$pkgname.pre-install
 	$pkgname.pre-upgrade
-	mt6625l-wlan-20260823.tar.gz
+	$pkgname.post-upgrade
+	mt6625l-wlan-20261114.tar.gz
 	mt6625l-report-local-disconnect.diff
+	mt6625l-hotspot-wifi6-phone.diff
+	mt6625l-group-key-renewal.diff
+	config-$_flavor.$CARCH
 "
-builddir="$srcdir/$_repository-$_commit"
+builddir="$srcdir/$_repository-$_tag"
 _outdir="out"
 
 prepare() {
@@ -182,17 +225,22 @@ prepare() {
 		"$builddir/sound/soc/codecs/tlv320adc3xxx.c"
 
 	# Wi-Fi: the MT6625L driver, imported as a tarball rather than a patch
-	# because it is 169,459 lines of third-party source. Only the wiring
-	# into its parent directory is ours.
+	# because it is 169,000 lines of third-party source. Only the wiring
+	# into its parent directory is ours. The tarball is the directory
+	# drivers/net/wireless/mediatek/mt6625l of the branch biscuit-7.3.10 (the
+	# driver ported to 7.3; the directory is the same as on biscuit-7.3.4,
+	# biscuit-7.3.5, biscuit-7.3.7 and biscuit-7.3.9),
+	# under the name mt6625l/.
 	mkdir -p "$builddir/drivers/net/wireless/mediatek/mt6625l"
 	cp -r "$srcdir"/mt6625l/* "$builddir/drivers/net/wireless/mediatek/mt6625l/"
 
 	# The driver reports a disconnect that user space asked for, so a change
-	# of network no longer fails until a restart (r247). The tarball stays as
-	# it was; the change is applied here, after the copy, because
-	# default_prepare runs before the driver is in the tree. That is also why
-	# it is a .diff: default_prepare applies only *.patch, *.patch.gz and
-	# *.patch.xz. No fuzz, and the build fails if it does not apply.
+	# of network no longer fails until a restart (r247 on 7.0, r248 on
+	# 7.3.4). The tarball stays as it was; the change is applied here, after
+	# the copy, because default_prepare runs before the driver is in the
+	# tree. That is also why it is a .diff: default_prepare applies only
+	# *.patch, *.patch.gz and *.patch.xz. No fuzz, and the build fails if it
+	# does not apply.
 	(
 		cd "$builddir/drivers/net/wireless/mediatek" &&
 		patch -p1 -F0 -N --no-backup-if-mismatch \
@@ -201,19 +249,54 @@ prepare() {
 	grep -Fq 'module_param(reports_local_disconnect, bool, 0444);' \
 		"$builddir/drivers/net/wireless/mediatek/mt6625l/os/linux/gl_cfg80211.c" ||
 		return 1
+
+	# Two faults of the vendor driver, found by the TECHO5 Dot project (its
+	# kernel patches 0050 and 0049, adapted to this driver), applied the same
+	# way and in this order. A Wi-Fi 6 phone that joined the set-up hotspot
+	# could stop the driver. And after the router renewed its group key, the
+	# chip could drop all broadcast and multicast frames, for minutes or until
+	# the next connect.
+	(
+		cd "$builddir/drivers/net/wireless/mediatek" &&
+		patch -p1 -F0 -N --no-backup-if-mismatch \
+			-i "$srcdir/mt6625l-hotspot-wifi6-phone.diff" &&
+		patch -p1 -F0 -N --no-backup-if-mismatch \
+			-i "$srcdir/mt6625l-group-key-renewal.diff"
+	) || return 1
+	grep -Fq 'ucElemID && rxAssocReqIETable[i].pfnVarifyIE) {' \
+		"$builddir/drivers/net/wireless/mediatek/mt6625l/mgmt/assoc.c" ||
+		return 1
+	grep -Fq 'mtk_cfg80211_gtk_reinstall_stop();' \
+		"$builddir/drivers/net/wireless/mediatek/mt6625l/os/linux/gl_init.c" ||
+		return 1
 	grep -q mt6625l "$builddir/drivers/net/wireless/mediatek/Kconfig" || \
 		echo 'source "drivers/net/wireless/mediatek/mt6625l/Kconfig"' \
 			>> "$builddir/drivers/net/wireless/mediatek/Kconfig"
 	grep -q mt6625l "$builddir/drivers/net/wireless/mediatek/Makefile" || \
 		echo 'obj-$(CONFIG_MT6625L_WLAN) += mt6625l/' \
 			>> "$builddir/drivers/net/wireless/mediatek/Makefile"
-
-	sed -i '/#include <dt-bindings\/clock\/mediatek,mt8163-audsys.h>/a #include <dt-bindings/thermal/thermal.h>' \
-		"$builddir/arch/arm64/boot/dts/mediatek/mt8163.dtsi"
 }
 
 build() {
 	unset LDFLAGS
+
+	# package() has modules_install run the kernel's depmod.sh, which runs
+	# whatever "depmod" comes first in PATH. The build chroot has busybox's
+	# applet under that name unless kmod (in makedepends) replaced it, and
+	# busybox's writes a text modules.dep and none of the other files. Stop
+	# here, before the long compile, if it is not kmod's.
+	depmod --version 2>/dev/null | grep -q '^kmod version' || \
+		die "depmod in the build chroot is not kmod's (kmod is in makedepends)"
+
+	# A banner that does not depend on the machine that built the package.
+	# /proc/version and `uname -v` say who built the kernel, where and when;
+	# without these three the answer is the build host's own name (r243's
+	# said which cloud VM it was). The time is the date of the last commit of
+	# the series, not the date of the build.
+	export KBUILD_BUILD_USER="pmos"
+	export KBUILD_BUILD_HOST="postmarketos"
+	export KBUILD_BUILD_TIMESTAMP="$(date -u -d "@$_epoch")"
+
 	# No vendor firmware is compiled in any more.
 	#
 	# The FPGA bitstream and the two Bluetooth ROM patches used to be copied
@@ -231,7 +314,27 @@ build() {
 	# package's -nonfree-firmware subpackage lists them in
 	# /usr/share/mkinitfs/files so mkinitfs puts the owner's copies in the
 	# cpio.
-	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" defconfig
+	#
+	# The configuration is the file config-amazon-biscuit.aarch64, complete,
+	# not a defconfig plus a list of edits. Up to r243 it was made in this
+	# function (`make defconfig`, then about 130 scripts/config options, then
+	# olddefconfig); that route follows whatever the arm64 defconfig of the
+	# kernel in use says, so a new kernel silently changed the answer to a few
+	# hundred questions (on 7.3.4 it would have switched on the Aspeed SoC
+	# drivers, among others). The file starts from the configuration r243
+	# ran with, answered through olddefconfig on 7.3.4, and then has the
+	# changes of this release; every difference to r243's is justified in
+	# the message of the commit that added it (git log -- the file).
+	#
+	# To change it: copy the file to out/.config in an unpacked source tree,
+	# `make ARCH=arm64 olddefconfig` (twice, the second must change nothing),
+	# change options with scripts/config, `make ARCH=arm64 olddefconfig`
+	# again, and put the result back, then run
+	# `scripts/diffconfig OLD-FILE NEW-FILE` and read it.
+	#
+	# Why some of the options in it are on, kept from the days when they were
+	# edits:
+	#
 	# CONFIG_BT_RFCOMM is why HFP (hands-free calling) never worked, and the
 	# cause took a long time to find because it looks nothing like an audio
 	# problem. HFP carries its AT-command control channel over RFCOMM, which
@@ -271,140 +374,54 @@ build() {
 	# fallback for hosts that handle UAC2 badly, and costs a few KB. Which one
 	# a given host gets is a runtime choice in configfs, so having both means
 	# the decision does not need another 90 minute kernel build to revisit.
-	"$builddir/scripts/config" --file "$builddir/$_outdir/.config" \
-		--enable CONFIG_SYN_COOKIES \
-		--enable CONFIG_BT_RFCOMM \
-		--enable CONFIG_BT_RFCOMM_TTY \
-		--enable CONFIG_SND_SOC_MTK_BTCVSD \
-		--enable CONFIG_USB_CONFIGFS_F_UAC1 \
-		--enable CONFIG_USB_CONFIGFS_F_UAC2 \
-		--disable CONFIG_DRM \
-		--disable CONFIG_PHY_MTK_MIPI_DSI \
-		--disable CONFIG_EFI \
-		--disable CONFIG_ATA \
-		--disable CONFIG_SCSI_UFSHCD \
-		--disable CONFIG_XEN \
-		--disable CONFIG_STRICT_DEVMEM \
-		--disable CONFIG_MEDIA_SUPPORT \
-		--disable CONFIG_INFINIBAND \
-		--disable CONFIG_ARCH_ACTIONS \
-		--disable CONFIG_ARCH_AIROHA \
-		--disable CONFIG_ARCH_SUNXI \
-		--disable CONFIG_ARCH_ALPINE \
-		--disable CONFIG_ARCH_APPLE \
-		--disable CONFIG_ARCH_ARTPEC \
-		--disable CONFIG_ARCH_AXIADO \
-		--disable CONFIG_ARCH_BCM \
-		--disable CONFIG_ARCH_BCM2835 \
-		--disable CONFIG_ARCH_BCM_IPROC \
-		--disable CONFIG_ARCH_BCMBCA \
-		--disable CONFIG_ARCH_BRCMSTB \
-		--disable CONFIG_ARCH_BERLIN \
-		--disable CONFIG_ARCH_BLAIZE \
-		--disable CONFIG_ARCH_BST \
-		--disable CONFIG_ARCH_CIX \
-		--disable CONFIG_ARCH_EXYNOS \
-		--disable CONFIG_ARCH_K3 \
-		--disable CONFIG_ARCH_LG1K \
-		--disable CONFIG_ARCH_HISI \
-		--disable CONFIG_ARCH_KEEMBAY \
-		--disable CONFIG_ARCH_MESON \
-		--disable CONFIG_ARCH_MICROCHIP \
-		--disable CONFIG_ARCH_SPARX5 \
-		--disable CONFIG_ARCH_MVEBU \
-		--disable CONFIG_ARCH_NXP \
-		--disable CONFIG_ARCH_LAYERSCAPE \
-		--disable CONFIG_ARCH_MXC \
-		--disable CONFIG_ARCH_S32 \
-		--disable CONFIG_ARCH_MA35 \
-		--disable CONFIG_ARCH_NPCM \
-		--disable CONFIG_ARCH_QCOM \
-		--disable CONFIG_ARCH_REALTEK \
-		--disable CONFIG_ARCH_RENESAS \
-		--disable CONFIG_ARCH_ROCKCHIP \
-		--disable CONFIG_ARCH_SEATTLE \
-		--disable CONFIG_ARCH_INTEL_SOCFPGA \
-		--disable CONFIG_ARCH_SOPHGO \
-		--disable CONFIG_ARCH_STM32 \
-		--disable CONFIG_ARCH_SYNQUACER \
-		--disable CONFIG_ARCH_TEGRA \
-		--disable CONFIG_ARCH_TESLA_FSD \
-		--disable CONFIG_ARCH_SPRD \
-		--disable CONFIG_ARCH_THUNDER \
-		--disable CONFIG_ARCH_THUNDER2 \
-		--disable CONFIG_ARCH_UNIPHIER \
-		--disable CONFIG_ARCH_VEXPRESS \
-		--disable CONFIG_ARCH_VISCONTI \
-		--disable CONFIG_ARCH_XGENE \
-		--disable CONFIG_ARCH_ZYNQMP \
-		--disable CONFIG_ETHERNET \
-		--disable CONFIG_SCSI_SAS_ATTRS \
-		--disable CONFIG_MEGARAID_SAS \
-		--disable CONFIG_VFIO \
-		--disable CONFIG_IPMI_HANDLER \
-		--disable CONFIG_SND_SOC_QCOM \
-		--disable CONFIG_SND_SOC_TEGRA \
-		--disable CONFIG_SND_SOC_SOF_TOPLEVEL \
-		--enable CONFIG_MTK_PMIC_WRAP \
-		--enable CONFIG_MFD_MT6397 \
-		--enable CONFIG_REGULATOR_MT6323 \
-		--set-val CONFIG_REGULATOR_FIXED_VOLTAGE y \
-		--enable CONFIG_RTC_DRV_MT6397 \
-		--enable CONFIG_SOUND \
-		--enable CONFIG_SND \
-		--enable CONFIG_SND_PCM \
-		--enable CONFIG_SND_SOC \
-		--enable CONFIG_SND_SOC_MT8163 \
-		--set-val CONFIG_SND_SOC_TLV320AIC32X4_I2C y \
-		--enable CONFIG_NOP_USB_XCEIV \
-		--enable CONFIG_USB_MUSB_HDRC \
-		--enable CONFIG_USB_MUSB_GADGET \
-		--disable CONFIG_USB_MUSB_HOST \
-		--enable CONFIG_USB_MUSB_MEDIATEK \
-		--enable CONFIG_USB_INVENTRA_DMA \
-		--enable CONFIG_USB_CONFIGFS \
-		--enable CONFIG_USB_CONFIGFS_RNDIS \
-		--enable CONFIG_USB_CONFIGFS_OS_DESC \
-		--enable CONFIG_ZRAM \
-		--enable CONFIG_SPI \
-		--enable CONFIG_SPI_MT65XX \
-		--enable CONFIG_SPI_SPIDEV \
-		--enable CONFIG_DOUGH_FPGA \
-		--enable CONFIG_SND_SOC_TLV320ADC3XXX \
-		--enable CONFIG_NEW_LEDS \
-		--enable CONFIG_LEDS_CLASS \
-		--enable CONFIG_LEDS_CLASS_MULTICOLOR \
-		--enable CONFIG_LEDS_IS31FL32XX \
-		--enable CONFIG_IIO \
-		--enable CONFIG_TSL2583 \
-		--enable CONFIG_MT8163_CONSYS \
-		--set-val CONFIG_BT y \
-		--set-val CONFIG_BT_HCI_MT8163_STP y \
-		--enable CONFIG_MFD_SYSCON \
-		--enable CONFIG_MT8163_BTIF \
-		--enable CONFIG_RFKILL \
-		--enable CONFIG_CC_OPTIMIZE_FOR_SIZE
+	#
+	# Since r245: nftables is in (CONFIG_NF_TABLES and the inet, ct and reject
+	# parts), for the setup network's firewall; debug info is off
+	# (CONFIG_DEBUG_INFO_NONE), which changes nothing at run time and keeps the
+	# build directory small; and the MediaTek display helpers this headless
+	# board does not use (MTK_MMSYS, MTK_CMDQ, PWM_MTK_DISP, BACKLIGHT_PWM) are
+	# off. IPv6 is built in because 7.1 and later no longer allow it as a
+	# module. CONFIG_ARM64_LSUI is off: it is an ARMv9.6 feature the
+	# Cortex-A53 does not have, and it depends on an assembler probe
+	# (AS_HAS_LSUI), so leaving it on would make the file depend on which
+	# binutils builds the package (the check below would stop on it).
+	#
+	# Since r248: the NFS client and what only it needs (SUNRPC, lockd, the
+	# krb5 crypto, the DNS resolver key type, IP_PNP) are off, and so are the
+	# clock and pin-control drivers of MediaTek SoCs other than the MT8163.
+	# None of that can bind or run on this board, and without it the
+	# unpacked Image is smaller than r243's, the largest this bootloader has
+	# started. AUTHENC, CBC and SHA1 are modules again, as in r243. ramoops
+	# and Reed-Solomon are built in, so the crash log registers at about
+	# 0.1 s instead of when the module loads at about 10 s. The soft- and
+	# hard-lockup detectors are on and only print (no panic), and
+	# PANIC_TIMEOUT=10 restarts the Echo 10 s after a panic until user space
+	# sets kernel.panic itself.
+	mkdir -p "$_outdir"
+	cp "$srcdir/config-$_flavor.$CARCH" "$_outdir/.config"
 	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" olddefconfig
-	"$builddir/scripts/config" --file "$builddir/$_outdir/.config" \
-		--enable CONFIG_LEDS_CLASS_MULTICOLOR \
-		--enable CONFIG_LEDS_IS31FL32XX \
-		--enable CONFIG_MT8163_CONSYS \
-		--enable CONFIG_MT8163_BTIF \
-		--enable CONFIG_RFKILL \
-		--enable CONFIG_REGMAP_MMIO \
-		--enable CONFIG_INPUT_MATRIXKMAP \
-		--enable CONFIG_KEYBOARD_MT6779 \
-		--enable CONFIG_KEYBOARD_MTK_PMIC \
-		--enable CONFIG_MTK_THERMAL \
-		--enable CONFIG_MTK_SOC_THERMAL \
-		--set-val CONFIG_MEDIATEK_MT6577_AUXADC y \
-		--enable CONFIG_CFG80211 \
-		--enable CONFIG_NL80211_TESTMODE \
-		--enable CONFIG_CFG80211_WEXT \
-		--set-val CONFIG_MT6625L_WLAN m
-	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" KCFLAGS="-Wno-error=incompatible-pointer-types" \
+
+	# The file has to be the whole answer: olddefconfig on it may change what
+	# the compiler decides (its name and version, which assembler and linker
+	# features it has, whether GCC plugins are installed) and nothing else.
+	# Anything else means the file is incomplete or the source is not the one
+	# the file was made for, and the build must not quietly continue with an
+	# invented configuration.
+	_drift() {
+		grep -E '^(# )?CONFIG_' "$1" | \
+			grep -Ev '^(# )?CONFIG_(CC_(VERSION_TEXT|IS_|CAN_LINK|HAS_|HAVE_|IMPLICIT_FALLTHROUGH|MS_EXTENSIONS|NO_|OPT_)|GCC_|AS_|LD_|LLD_|CLANG_|RUSTC_|PAHOLE_|TOOLS_SUPPORT_|RANDSTRUCT_(FULL|PERFORMANCE)|KSTACK_ERASE)' | \
+			sort
+	}
+	_drift "$srcdir/config-$_flavor.$CARCH" > "$srcdir/config.wanted"
+	_drift "$_outdir/.config" > "$srcdir/config.built"
+	if ! diff -u "$srcdir/config.wanted" "$srcdir/config.built"; then
+		echo "config-$_flavor.$CARCH is not a fixed point of olddefconfig (differences above)" >&2
+		return 1
+	fi
+
+	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" \
 		KBUILD_BUILD_VERSION="$((pkgrel + 1 ))-postmarketOS"
-	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" KCFLAGS="-Wno-error=incompatible-pointer-types" \
+	make O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" \
 		KBUILD_BUILD_VERSION="$((pkgrel + 1 ))-postmarketOS" \
 		mediatek/$_dtb.dtb
 }
@@ -420,9 +437,32 @@ package() {
 	# Every revision up to r193 was fully built-in so that was enough; r194
 	# is the first with a loadable module (the MT6625L WLAN driver) and it
 	# would otherwise be dropped on the floor.
+	#
+	# modules_install runs depmod against $pkgdir for this release, so the
+	# package carries modules.dep and the other files depmod writes. Up to
+	# r245 it ran with DEPMOD=/bin/true and the package had none: on the
+	# Echo, postmarketos-mkinitfs's trigger runs before kmod's (the only
+	# depmod there) and stopped at "kernel module.dep not found", so no boot
+	# image was built for the new kernel (k245 replay). The kernel's
+	# depmod.sh only warns when depmod or System.map is missing, hence the
+	# checks below.
 	make -C "$builddir" O="$_outdir" ARCH="$_carch" CC="${CC:-gcc}" \
 		INSTALL_MOD_PATH="$pkgdir" INSTALL_MOD_STRIP=1 \
-		DEPMOD=/bin/true modules_install
+		modules_install
+
+	_krel=$(cat "$builddir/$_outdir/include/config/kernel.release")
+	case $pkgver in
+	*_rc*) _vrel=${pkgver%%_rc*}-rc${pkgver#*_rc} ;;
+	*) _vrel=$pkgver ;;
+	esac
+	[ "$_krel" = "$_vrel" ] || \
+		die "kernel release $_krel, but the package scripts read $_vrel from pkgver"
+	[ -s "$pkgdir/lib/modules/$_krel/modules.dep" ] || \
+		die "no modules.dep in lib/modules/$_krel (is depmod, from kmod, in the build chroot?)"
+	grep -q '/wlan_mt6625l\.ko:' "$pkgdir/lib/modules/$_krel/modules.dep" || \
+		die "modules.dep does not name wlan_mt6625l"
+	[ -s "$pkgdir/lib/modules/$_krel/modules.dep.bin" ] || \
+		die "no modules.dep.bin in lib/modules/$_krel (busybox's depmod, not kmod's?)"
 
 	# WLAN firmware is OWNER-IMPORTED and is deliberately not shipped.
 	#
@@ -447,118 +487,113 @@ package() {
 }
 
 sha512sums="
-3023390e33c8cfc665a3c0789aa7db90c848211fb7c369483dcaf54ed1f9ccedd8b9f01babf269bb35709f04ef66bdbcdcfd083a36d155779b62e0531b460a85  linux-amazon-biscuit-20951722df6ae1f6fecbfcea0a7d585118a06f3f.tar.gz
-04ffd4b74036fb1573a5f72b8fc647acded28ba05d98c570795deeb68d3e7cb4fc248e58034ed83ceb9e8d0a4c35ee0505f9a5b50969d1dc8709e7ffa691b28f  0001-pwrap-mt8163-skip-mt2701-gps-init.patch
-06024c0fcee94f17616cfe290f25b5ff777f95c6af551e348f32b92a77a094386b76040c20529303b1a0b6751ccc142bcef652d09e695eff83df2774d11073e1  0002-mt6323-regulator-probe-synchronous.patch
-dc75fe5bc58ed03d4b68e854aefe03159552420058fe615f29e187bb6ab3be8bb3871d96849f69ca59ad08f469ca5d593ba900fbe35fbaf27a5f15b7a0eafb4d  0003-mt6323-skip-initial-buck-vsel-query.patch
-a3a95fe9de413c8eaedccb8034948fb34da1ffe6327f9037c870c9bc586d927cd2c6a4dd628db9bbe207b92d8dbf1e1c210e459b08e6763ce8adf76423fdb360  0005-mt8163-biscuit-emmc-regulators-boot-on.patch
-591afb4ab7b92813ed27dc8f7c62c59cf64e48d75508abc4132a904176a04d33bd4e10a6c6f6f40cd611f4c2a970ebe8eab8323a35220e1689f23c53ea603937  0006-mt8163-mmc-init-diagnostics.patch
-39d47a2e630f45752e1b3828efc597259ebbab20df2409ba90b8c669f862c2f0cd65f462c422b45708aaa187bcbd0c3924bbf1d77ae9ce434ed151a4fc64a4cf  0009-mt8163-apmixed-pass-device-to-pll-helper.patch
-94053c6d540fdab3a83cfabffc9e7ffc50e0440ddb368cdf0d15f701d4808f68d6c704909badf8c50c116ee3ea840f4f77e18c6e3dd5bc32a5a5c8a9e881d6fa  0010-mt8163-psci-cpuon-diagnostics.patch
-6c8fbb3f2775cf14deb9bd843caf94187b0e0912be4e7bc1fce41a008ae6b4835cb82c4334dc91c3196f61684476a367eb1eb809707747fbc3a01ce0d77e68f2  0011-mt8163-psci-enable-ca53-coherency.patch
-3cb7095c30b12174d4932507c21d7f3e2d2a244c387d84d4996efc73a35114da29db9ac96bc988f595d0787afd0f03ddfb9a70015fbe32ea883008cdc19985ea  0012-mt8163-psci-power-state-diagnostics.patch
-fa28119738ce8328f30d2e781158dfe7eae97a8c1955ca5fd8f16bdaf6992eb34cb0eecdc017d7e697146c4c854a74ff9511de96a9f687577015ded7684ea093  0013-mt8163-custom-secondary-cpu-boot.patch
-c390dfea4ed27e8a3befd170de8f4c834067aff44b539132117269c4546e27a69e5ee865ba3b5ea20ce9ae483898e74e2ef120aa14cd0922b26f967db1385655  0014-mt8163-musb-late-probe-diagnostics.patch
-9e7c1c02dfa6832ff843ce4ec0ed023eb7c86e1e4e084050909ea351170a2ad1c23dcc348c405899861f5ac2b730c81bb9d1f71f62ce3cb2e01398bb776e74ac  0015-mt8163-biscuit-enable-afe-probe.patch
-d724a048fb88a0a2b9f1660d34babe42558e18e85cc986fd478ac551da7c5f018bbddfca0b55ffbb67a53b0ec0cdf9e6f1ccdb2bed2f04f82796c8ee7e9f8732  0016-mt8163-biscuit-tlv320-codec-probe.patch
-95a00c287d1261b1f578229cbff85eb784985a29cd3ba4b367db5db36ec85347ad6234d0e044a78e99bc005beab407659be4b18cefbd8b2e928f01ed969e1ef4  0017-mt8163-biscuit-tlv320-1v8-supplies.patch
-d89dff7ed7887cfaebdc17e35b344f9f4b0400ce299f1ad211f7800468594b6d7139703016b90e4eaaed7d18792e92113b63b3b93afa23207d0f32f352e26d53  0018-mt8163-biscuit-tlv320-reset-active-low.patch
-62d6d366127277f9cc5fbbe4a91f38453b0a6ded496364a3aa691bd73f89e3867644dfc0b12ab561c9cc0c4f91e7c9a0d9888844ed37fdc8b4d799a192a0064f  0019-mt8163-biscuit-machine-card.patch
-39a6e79da7a24f00804e8874c9c8241cbbad294d3af54868232895f676dbf5dd41bdc56971df8b6e154f336f47262da0d57aa48da5a19b6cac36555801995223  0020-mt8163-biscuit-aw8736-speaker-amp.patch
-fc03291fce1f15cfdb31af2326783b9569f495e24ce56deca3d2f2c168a34a4b65a80975035ad0c6ecebab29e94ac932d3e0c67bfb84d8617634c16366e8b0b6  0021-mt8163-biscuit-i2s1-pinctrl-mclk.patch
-a2cfde531513c3ed037e852c35e3b3ab753478d4c5d8d3c45530d2da45806332952908db4b8e4a1f8d4198396922a1dbdd2005eb5ca172a59cc1cfc9cda17ecc  0022-mt8163-biscuit-enable-cmmclk.patch
-18091227e433f1990df25aba26b96b4c8ba40e060846924971fc1e7601a3a9a7c5af8f9c1deda3dbbe703abe6fcff018df214b72131bee1efff741f73f2c90c2  0023-mt8163-biscuit-cmmclk-diagnostics.patch
-c5323acee417741e48af1794db509e43f054cd5235879d802240545179bb3b61df24506f5e93514ed90f18015541d66dd323808e8f205fa7c2975fef08ce6c7b  0024-mt8163-biscuit-camtg-parent-order.patch
-89942467126588b7791cc6ebe038eb1c140fa607f14889af35c12cf5b890f27b0c213dc74d09450eaaf9f06607ab0c951f1ac0b221c14d19ea2cf1713ea45afa  0025-mt8163-biscuit-seninf-register-readback.patch
-e8c3d2c09781203d5095d6a3dfe4d703d9cf7b6d2d40c60aa3f90a507eb22a34b9d2b568b31c335b52ca0b79d7d17d49687659a6d99eeb3ed77ec641586f232e  0026-mt8163-biscuit-isp-power-domain.patch
-b5bbb0970e4e195a2496a552ece8706284e684984e785b9337b8d16bd4af969e9b3ceed9f94339aa5413f41d946d54100a95a36b5d92b486735031f317b1e8ff  0027-mt8163-biscuit-seninf-mmio-fix.patch
-abf5c2ebe779ca95c1a1e5dd428ff9d6964f6bae60f9a7c772f187ae62c044207766230a011baac5720ef21adb31fb0794048d51f1912fc48f0a9ecb9b007b9d  0028-mt8163-biscuit-seninf-gates.patch
-9af42680f6767fa9b6bcc386236e5f344ee7326e2eb0d727acea03a957bb89fa67f72e1ab1e6cc6feb5f2fb89e6c0c57c3171e5894c65889e1c6f5497be536fc  0029-mt8163-biscuit-enable-mmsys.patch
-b0826a764c5525f20dc6062de3074e7a0a226b6d3dd3f0b31a6162ff21a55d91733ccc9ca0c443b09c91b5da9412a71194617c43e7f81338a993d83a75d60ac5  0030-mt8163-mmsys-of-match.patch
-4e79d1ff5d063f20308e0ccbf5953890b7e96b175b981b6ef2972e1a22ce6d5399554f6e36e21550117bcad4f36daa0ae7a970eddacd57eadc2215ddf3b50372  0031-mt8163-mmsys-simple-probe.patch
-b34b5b61585b3e6a103b79e646905db3f683e899fa9eb51eebe3b604467ad5e921c22205fccee5385719b8ce069c07fff0f861e8bff9e9319dcba43bffd3c354  0032-mt8163-biscuit-seninf-top-gate.patch
-051540daa5d11d582fd2dc005d1c408d34fb687e92ebcb7d17533aea027e84f025feed9c7488cb45965c84084a30f7b4e26d66de0fb8b11934fe50d8d232b302  0033-mt8163-biscuit-evt-speaker-routing.patch
-38e2e1a65ede81141080ccb19043ee66af5ea8325ab47b5c1507df07719b4bdbbe2533cbca7e2443cc3d22f24e72a67fb54ed88b30b2fcddce0825bda8959a4a  0034-mt8163-biscuit-mfp2-amp-unmute.patch
-c887a04d7e6c86cd1c9d7bfae7db8b7f1b6de1db6f12fe82f3ae6fce3a23565170f69103cda5b42487ebe446590943f10c09d651356301337d98dd9c9b7c5793  0036-mt8163-biscuit-vendor-tlv320-48k-clock.patch
-89e72b218510ff7bdc4e93808c3bac34c1fc47c465be9e12c2ca4846343be634753a02f6c44da64827d63de8e6c207cf296202e99b1f927e47d7ec1c60d036a6  0037-tlv320-vendor-48k-post-hwparams.patch
-2e805eb8c3c4f41ee909a68f5f4fc6497768e5df55df2b5ca1fbea94e99d3fa92cc8b882425c7158f616982246dc4b2676735c3c4121f17e748f49df9b231be0  0039-regmap-enable-debugfs-writes.patch
-1726e00153b6c94e4b5f96ed82ea7429fcc7f83cbfa88ba32e2349581b34b0f12c1a02d2409e6e27869b207dfc50dbf89abd95c0132de6ae7921393210c2d1f2  0044-mt6323-biscuit-always-on-rails.patch
-c464f792cb670c9603e70c963dae56236bfa86d69be5bbb4573c2a0496817ac5bfb20719fe3f779cc1ef4412f5445de9a530d411737583093341e261067fa82a  0045-mt6323-regulator-bind-dt-constraints.patch
-b830b8f9e047bae7373c2d2c4787001190c90a98f4f46f4ec2252bf3d97e9118415256994d96d96b8fc8cd8156e01af40117cb2553a5638293ed7823d8a9e08e  0047-mt8163-i2s1-con1-ports-and-normal-clock.patch
-ee067a15c8311a990025ecc8b60d35a4932bebe151f8a618a42e6544ba6d1b4637d0979a50664f49367f89e0809a96fd6aa77261f549db69feaeb2470ec1311f  0048-mt8163-i2s1-enable-adda-dl-src.patch
-73e9c3d73065e11e24e45432a82466977224f3b072fcf71ee1b92ebddb03578c3881bc47264cb75263c161a40b7430b7d31e0749d71eddd122fb1234c9843486  0049-mt8163-i2s1-con3-and-24bit-at-start.patch
-6b07338c29f3f795493516d5738157e7a440e5c8a344553687305e7e42c004092baff2b8a1f6c2f448d9e9b938b3e20b7eb2f1ff2426b66f52b4f9cff3fbe830  0050-mt8163-biscuit-spi-dough-node.patch
-a473101126d792d2c6e90417247adb45ec77aeaa69061dfd1ad4eb408d1eae1e9d0f731b45cf6331e2abfb861de3a307fe2b6b3a2fdba42c925fef7e609e2499  0051-misc-dough-fpga-driver.patch
-39d2a61b9759c0ad12b9f5400bcd1e240a2486f2be715b9d650cf5f87e55cdc98798742f8973d328e02f7a7404be440b629b08f72ad78863797bc60a4041cf96  0052-tlv320adc3xxx-optional-reset.patch
-1718dfd624cc64159a43d3caf0c0567ddc3df328999be8e33e43684032e73e5913436d1ff3716370989e491cf45e5074a821a1042e7d4896455830749aff1b57  0053-mt8163-biscuit-mic-capture-link.patch
-336a4b2086d2d9e8af32119d1fd49bf0c5a2cb1aa3715bc696bf969fe35200e2dfd4ecec03cec61aeaa3fab758ac826aa43098067634b36e481df4bd1bcfb9a4  0054-tlv320adc3xxx-tdm-slots.patch
-937de1e40ed61503d6b9b942522c9af161c0c21eaa46c80dacff69a3861f56c7c3b8303b16f8b9e5881585dac91f5d69d769857fb5c52269193189ea9536657b  0055-mt8163-biscuit-mic-tdm-frame.patch
-3284296dae05c4b89d0731399f353a8e172a7e04828205018b93418a52a64cbf2300712e3880206e36ef8e163b6934c6f22fbf5787901e0c1296a22b4d41fa28  0056-misc-mt8163-consys-driver.patch
-21009b8276ee7b0a028a967a1f6b6b8d5dd0eebfe1bd635f7d5efabf89be023c0b7cc501f73299758780ba797a23057b5d219535694229d77324fcb2325d2ef8  0057-mt8163-biscuit-consys-node.patch
-366f627849990e1d36401ae9a7d0668303d5dc7500ba40d113e5a05249b980d15dd9b7258526e5c9252127cb12b89b759338fa8544105cd42936aebde5e6ab40  0058-mt8163-consys-emi-window.patch
-db50344e82590829f03fb74e5f6588c4f8180386c0383f6df3bce84e2a9e7657cfcbd0d783e4b34fe0299b3aeb64e1d8c5412007945bdb2e805fd86fd785c9dd  0059-misc-mt8163-btif-driver.patch
-d6e324216396d9ba77962e694040e205be8a4a368849863f669ee3203dd17ecc874b5d3abae68dc084fafe9dcc601694c40991053c8f7a3ba7fda7216d3764ad  0060-mt8163-biscuit-consys-emi-and-btif.patch
-b6f56747316d8a2ab804d2aeac502b7577f33eb5bc6c336b098d49836e4822e723d3bfbf94683d445cf479a62dd57c12c3175f69ae815512c26cc0d7699e9e49  0063-mt8163-consys-emi-mpu-region13.patch
-74d931d0e025043a15ecb3006aab5c54b194efcec6c01bf80b33b0613d0f3f6a16c22725b10aee1a32719c485d2d0d7fb1bb53c2918ae093a33e51c1cbe11d09  0064-mt8163-consys-wifi-reset-pins.patch
-53516781042758dfb9428382e00aacb0ee9716896b0c910b6e9923636f9d4fb723ad3c34c661cada7fe2e075dac059e0e1cae6fe31489f7682c7fd5612dfa76b  0065-mt8163-btif-dma-client-api.patch
-c2f67d52c7524080a7449757c585110f435f4ee2c04cc3667b02de1163e21431e4fa475c30067a4ad2cb304acc3262046e089332999549fa80dcbe041dfa247d  0066-mt8163-stp-wmt-hci.patch
-dddacb914d0c30a364ab86de55b0c5f2aed3096d023a76e424c831856cd4d3b92982bf8e95ab9151dc1cdb34032c14a9f85dd0683558868cee01698d19e3c1d3  0067-mt8163-btif-deferred-activation.patch
-77b111909ca037bc333306751e8c97c692a7f73d5fa1abea522a76e2a5db4b271621261043fd2d83152c97b4b7f19d7057109db4cc730ac099daa176cd6a54e8  0068-mt8163-btif-write-zero-success.patch
-55504555e62d8dd4fac3bc3a543bc63ab8fba150429f4c6dc5a613260b0567126b545d5d41c0b8bbd2f8e7fc49e946bd4b3ce460ea9405804b79e43590e877db  0069-mt8163-btif-wmt-transport-trace.patch
-d4ea5dc52e978876d4b6e15605221d557c2c46e9356dcf8576049ded8d80a8ea4fe7c8d2d059408bdee2c12c8240beafa18687aadf2d9c91e32a00593ee7ed03  0070-mt8163-btif-stock-tx-irq-semantics.patch
-9162d81d3efb7b3840f3d5285b14fd2374b828bcf474de7e0eaa8802cdb56cefe48ac4630c71b911db90c428b0fbe2852c9cef343c98aeb55f11d567c7545305  0071-mt8163-btif-core-rx-gate.patch
-0fae21c0839726e2d8f61bc6be1380d480107df625b439e9f6b2423364bf390014568113bbf193daf80ce5f392b06288d2af6d6d544fa76cd4f4e409da5c87a2  0072-mt8163-consys-stock-power-order.patch
-1fd79d76f8961cf5d4066e5a8d2efaa860afb515cf7c64aa0e2202e6b8fc96b549f1aedcf3115da6575556ac8856ab3e2eb897f6b650ca71f112aa7e29510605  0073-mt8163-stp-stock-wmt-hw-check-and-bt-paldo.patch
-7fb61adb117b4be22e384edf1a070dcfe3be7033d0fb18ba527df2268e1e6ac62a7dd5471ad7475a14c5104f4dca562ad3ab4eaa2d4637f26fdc5226d2942370  0074-mt8163-consys-clear-shared-emi.patch
-1001dc213aa99a780a970b23ac5db79703c0101d9b6bc30e7ffc525f5912a77e19a7e034b143b7f378012174837bd993b3baf7634d0c47ab4e598f0ba858b9ab  0075-mt8163-biscuit-consys-fixed-pool.patch
-190eef31b5d985d7c973ff0b1533edc3bc73a5732633fa21b9ed4463ae9c5d6d895a5ad212231f447353657e641e395ead91c9beaec5a44db6463bc92b0a7920  0076-mt8163-btif-stock-wake-before-wmt.patch
-f9552ac07ce52ff1b435e996a2967c985ec1727e0337dda74c045b288b3d78f20646bfc113e4ed04921f57810d42b39ecdf74903d77c9a8cc7adcbc5add36a1c  0077-mt8163-stp-mandatory-to-full.patch
-58d85671c2567157164c04fc9d10b0fb6781ac133fe3afc0807b48d8ccb29fea60caf67b69e5242aa288aad8c2d8c828def2db94fec6f51fc9229a231bc93a78  0078-mt8163-consys-stock-settle-before-btif.patch
-ffdb23c40da0404147e6ac9ec4c5d4026cfeee9e8a2f87eae0d694941e4aff1a5a08bdaa09aa1c0f82dbbeefc055a6d739491fb666c65320a944b91b0977da69  0079-mt8163-stp-fw-message-rx.patch
-ad5d432b2d59440d45c9133b719f5c5e51d11a4c678f29d8512996c1715fb2c05f9cd06cc690d08a340dcf8e57f3eb170259f25f58a247b1a3a3e931e287b89e  0080-mt8163-btif-stock-tx-publication.patch
-d8d740477fc9959672fa14762434bcb2e4d07238a3a61b390762e602986538d02686a4be51374c7702fedb2d296d08d724297c133e5b703a5dc5a738d46a77c8  0081-mt8163-stp-patch-mcu-clock.patch
-3d5dbc0bd2328b2a5d6cf728d7edcb363e97193dff0cedf6db990214ad7e9eb7f181b54c15ff036bb5a69097b36a6e31f48d727a8ef9315499184445ce44c29d  0082-mt8163-stp-power-on-dlm.patch
-ae999ca09dafa7936a94488cbf7e88c9a271b617243984905f9c324301cc3892ae6a95ade809a2c12adaaae8a9a013070d3184d30fd211c55e0713efb91473e1  0083-mt8163-stp-fw-emi-dlm-diagnostics.patch
-9e6ed986a4bbf41b6219ae83accb672e766a25c6346fc5c779b102495bb728d7831583dea235aaf6e7d8f99a0aad02f6a5bdecf4e64e71508e8e309469685ea0  0084-mt8163-stp-patch-address-align.patch
-da1dbd749f64a34fa97e19757f8c0085e84f98edb692d052008a3b9dcde705145bb5932822e5a8b83965b8a9409d6167d90c444cb6ee67b727537f59eda77f47  0085-mt8163-hci-extfeat-page2-quirk.patch
-878d2b70a72b3833cd324bce8891ad5e6196d0d18cd446ced0efb473c093b1eeebbbb67355d58a30474647456fca43440c3de63ec29e781c09a179ea6239f607  0086-mt8163-stp-rf-calibration.patch
-cee63ca4fa48db0f25c9df0bb42d82b7c5b3153174fab594707e31e9cc1a509d4adff53f70c06e5240355f37d92faeef52109a785f31c7009cd14e03108b78bc  0087-mt8163-stp-antenna-select.patch
-4692adb77a59ca72f7d63ccee4454df5d4bd0a777e6d98a43ada5f78166f7e1ea9cec18c9fc591b0f8684a41297f0a1582e2f2233b3bd00fe25df76acbffd2b0  0088-mt8163-stp-wmt-packet-match.patch
-e6ec052d09d33700d914a8a778cdb98ede4ccd95f361e880a676f5302cdbc79454fd866c466e9e5ed67b0d32f1c1e5208c824ad2401576be62eff3eebe832ad5  0089-mt8163-hci-le-event-mask.patch
-bcdc458179868e4a447c4e1ea3736fc9915c624e5762a78fd7ec1d4411b82d756da24b59197b45ad8b111aeec6de8a8f38c588676e84e7445582d6902c824a3d  0090-mt8163-stp-tx-backpressure.patch
-6066e3e93b6c774876c168112c30785670a6c202a3908645c7d3b451e024cd86253ed4a6d2f2a49b5f6e3ba51a6966a205afa44d6fd74768049341931eab874d  0091-mt8163-biscuit-output-select-jack-and-amp-lifecycle.patch
-2f810beeb0d59b0d86d15a6c605207ef906b0616a6f38739c44922f6451b2f350a4d51ad0b91b781fe4366ed6bdf96c770373ffa6046aebe349ac7cf5af6787d  0092-mt8163-biscuit-jack-gpio-desc.patch
-8fe39f89979de8e96ad74314649fbcc3bf9e341a5433155488ad778282aa53272829c305eac5caf440af6acb3d35619972947705a2ef65583e9230569c5fc676  0093-mt8163-biscuit-hold-codec-output.patch
-5c34360e1da2cb134f0fd22070653d9a890b5931f4aec493c03431eea4bcb86edd83517deeed48330f407d53616cc0e94ac77972acd028bf76e375bf5db778ee  0094-mt8163-biscuit-amp-ordering.patch
-4cd93bf01f97766d79ab489ecb9035670e07019b75195761208f68c97dea6572eca475672cf91fcf6db27bc1e45eb89432bd10fa22c99d7ebb0736cf1cff005b  0095-mt8163-biscuit-buttons.patch
-011908788ea72fd8148128ded5f37a93a37d8d80771860c28c33217276b3a83651d4b71bddb93615805418b0564fe838f142426f40f8f2e5d3586ef3a5b6ac90  0096-mt8163-biscuit-mute-led.patch
-5329a4d5502b5281c40dbb484185b0b9abb50348744b6f43b662c26936250f859abb7156c013edf495e598d1f1f1460d14bd9ceb871490586f9c6d8498930e15  0097-mt8163-stp-bdaddr-from-idme.patch
-1f8f1041a0553d1caf321b07f0789bf1d464e988bf4bfd2a7fb0759452185a6404849c08f2b91a131dda6c7a713a700db24c7e089a445b9f1fcdfeca6c4a051f  0098-mt8163-biscuit-enable-thermal.patch
-1bb8d3c4396d50e2489346decb56d403405183d87c87aa7feadb142a7e1616366fe1ce9e29145ea7d75aa315b3e8bc23fef68ed0d5b295357b93356eec92f210  0099-mt8163-stp-wifi-func-on.patch
-8a8b34d2baa7c2dc237f7a562b864f4b45c7abb601c4d0d7b8a170519644f1a94e7f5668d61d4a89bc49c0cea4c8158a989fdf65617a4587fb987ba859e4ba40  0100-mt8163-biscuit-enable-auxadc.patch
-1fba3b3199358ce14ac8bbd2c195a75eae48dd7e4b5a2de8674e7e9e00eabb2a87fee50dbabca63bfe7d3f3ea32a4f39a47392497ef7a2e8dc20a4eae986cf80  0101-mt8163-cpu-cooling-cells.patch
-fe64b332cab67539985faf9a0d54150cac3a7b8230588886c3761588c01a6487f3e0202d40e0b11c70182d0d5382768771924ea87ebdc77e57b4387cb0bd8956  0102-mt8163-biscuit-wifi-dt-node.patch
-3899e59433437e8c45db10e81cd40cb40d0fd9e709c13853948166cacab372c0a0d51f6e13d51d6c7fdd5af5ff709ecdb1bf063bfa9765a5cf25bb16d8c4272c  0103-mt8163-consys-refcount-bt-paldo.patch
-932c5690fa9d90e1416e634aa988edeb2488071c354802111a3d97d351251a0d8846fe1515c92cd15d031f83d20f7e5a6f442dd4e6c1a66cf3d9ad74f579a53b  0104-mt8163-stp-skip-ilm-patch.patch
-a68e673577fd964925929a4e79a774878493dde72b7cfad4a8f1121c924187b2a3de88ef924fa755d5b78885886560c4b02e78c8decf56a7e0414158f41d9851  0105-mt8163-stp-wifi-func-runtime.patch
-885c1931dc5901113f1d1fcc12c384cdebcdc80ad61e676dca961fcc49df262203470c2909df850bb45df533c6f029af84a0d7b82795fe263a568310bc96a9d8  0106-mt8163-stp-bringup-retry.patch
-a63c4f205b9329de7e6ace511a84e814a2c4b2eef1a1abe105de517335035f4f77733f27e8bf0f3fe7ec446ed34c2a8dc555b79868b5ca788fbfb6a70d5e89a2  0107-mt8163-consys-full-assert-dump.patch
-51538ecd9489215600a463e3faf567a28317f95726f6fdffd6a5191bcbe8864ca565b42030a0c1c7521739ea7b9d2bfa71f90a770b0d68b890875ef10c4010e7  0109-mt8163-stp-log-rf-calibration-event.patch
-3ac819ebd9ba5dac25624f18895852ac990b860361b6491e20b8e2a13a19fc522ac69c7925d05729d4a1451bd4f4df6f950b1e6fc71cd22747566a98f644fd3e  0110-mt8163-stp-deferred-bringup.patch
-92bf9793d2b97f5e55d3404ac52283fe3cc538a767b7b571e8851e7c68f8a76a09d318ece5eb210ac29b3239971fcb4fa16a75c2e22ceb21cfb239a165d2b61a  0111-mt8163-stp-bt-withhold-and-fm-strap.patch
-3e1edbfbb58f80899a6fcc79aa0da1b35d6864d23629d58548249d5d102dca149cd64cea28e220f54a7a3a7ab5f57de2dc8a01296658326311f4deca9ce4be22  0112-mt8163-stp-enable-bt-after-wifi.patch
-184e78b1656e119b089b240bef2ce2185e14a6d96b31bff8f0bc0fad723e2e7cb795726047ee2ff9be5933b98ce0177fa0a03f70742dad5dd6a8c654d3b0c9f1  0113-mt8163-stp-wmt-coex-config.patch
-6a725dcabcb1076c0ea1856691c07272c4108778660b4ab808b410da66a91f13ff92905f3efab139f00979fa78d7af8e6f284b6192f057b46b6bd3ba1c1696a0  0114-tlv320adc3xxx-biquad-and-prb.patch
-a93cba7d032014ffa70c1b81423cb5666cf268f684d77ce4157012e63313114552e3001ee6571c70aec4ca189d26fe56a05a4a5bef5f690f0c0aa56485be084d  0115-tlv320adc3xxx-bclk-without-pll.patch
-d6e746d638179c26e725e19596050f8ceacabe142ead26f974cbb2dcffd384c8320e4b1d061547c4e3f217c18a13f466d54c4d18be1185266a72034f9f925af0  0116-mt8163-biscuit-aw8736-mode3-gain.patch
-ba19d77e7dad7f92cc316c698a43218a8183cd939dff35c7d6a266eb483e11f3c8ac0d94a16b1f2ba92861843c4c0146bd072833aee91fc72453ca7ef664a7e4  0117-mt8163-rtc-clamp-implausible-time.patch
-77efd210bfd7e6c37500df313058832cca13116dc46a6cb79c67282ac5b255346496c4217333d417a8f92b2fd16abe1be346abecbdb3d6a92c3e40211ea51976  0120-mt8163-biscuit-bluetooth-sco-audio.patch
-c9ca1694c05ddb2ed72aff3aa839c0b7bb7607163071bb96362dbee25ba0a3ed416fc2275d5d2111a6362b60be48e2c74cb6ef50334eb5f58daadf3c837050c2  0121-musb-isoc-in-dma-diagnostic.patch
-cb75d8d6f0be8fd83c10743b6ce233f0626476f0cd4f3167b5ff22f16453efb8b40982201382236c522a7b926c47ee4d9889595ebc8d620fa6cebf784c6a882e  0122-dough-capture-timing-diagnostics.patch
-1b8e99591cd91c9a3c262633227ff66c47387797b98afe2837ed907f6fc5955d16565691b06f1ccaf81bb88c66bf064b9763b17b8cf9a8f558d9768420a1074b  0123-mt8163-biscuit-ramoops.patch
-5db6f83aace6ca9281a0c6374c0c03c89cb834de5fa13cfd9c9507c15bd396c204aa91ec227fbd5b2f674278c8921696cdc1c480b852addd1b7b05ebadb03498  0124-bluetooth-accept-acl-as-peripheral.patch
+aef656c657da4aecfea4af6952cc8a8a4c9e12b51b99b05bf8057e851449271142d075d01ec4cc9d2a16970832a38003e3b925d31ad4552a3122b6dfdf5a925a  linux-amazon-biscuit-biscuit-base-7.3.10.tar.gz
+ce1f51d50593747cabcd4329456717f298ca3e5c6c03e5301f93ab364011c8b7c413444a79162d61f27f5ea6cbb6cf3ac669967bfdff3f41e139dfe702da2538  0001-pwrap-mt8163-skip-mt2701-gps-init.patch
+09828646f49078976b116f50a2de08f30321c9f1aba0d3fe73501c18538600e3c55c9baa63a5c0e77a9170029ade5ccee3e1db6fff5d3dc6148d436750ccdb7a  0002-mt6323-regulator-probe-synchronous.patch
+92cfe1a0800338031a068458b401ea9456d6d3005178ebbb2fff67d200b63ac6532b30f100b5907992a52a2e29400c3b8b8688cd7767809c2572399b0816651e  0003-mt6323-skip-initial-buck-vsel-query.patch
+65869ed466ac1e9301a77b92316b2bb3ce482730ec1d393ac005103a11805064264001ae047cdac24588010f91ebfeb29d776f8e768abec85f2f618b486d2be4  0004-mt8163-biscuit-emmc-regulators-boot-on.patch
+98e5b6c12a308e8f7ef5c1afa7ba62b2aae3bcbcecfb8dec7059576d790137e4b4cab5b376161731ccf2933197d669a00791da1fe4fb9e1de7d8d984d5b7c57d  0005-mt8163-custom-secondary-cpu-boot.patch
+e365cc52042a496e2255535f683488570295f831242463cebe5605c4884e906d0cacbeadc967ec9864f1aa3574b90b0f61eeb8f51608133d76fda48c1d5a2a68  0006-mt8163-biscuit-enable-afe-probe.patch
+94c6ebfdcfc695108cfafb4889116b3f8c70520e861d965b7b7a39faf9d86c31c89e116f3176345eeff445228d6acab212418f48ffafc5d10b90f9ad688f8819  0007-mt8163-biscuit-tlv320-codec-probe.patch
+3ea87609e8a1eff4d68a0b3b148b06db3a2474b163393a97145ac579e29f765623feee0013192f3cd88944a8ad5e56ebfe02cb5081378b4a49680ce11224442a  0008-mt8163-biscuit-tlv320-1v8-supplies.patch
+8b73c54d9bbc6180c3f81210944a820d67b5f4f0c3f0a8a8d9f6133aa8e7e2165468bf23d59f4aa21ed1842507729afe4e3f36bbb13f0afae25306e18ff58a41  0009-mt8163-biscuit-tlv320-reset-active-low.patch
+77561549e7465a36a698c3b32be38e37c797bcc666411fb0aaf6f9442559e1f640f6a97ca578f44e1b2cf5ef07cac73bfe4be51e4a7def474c0455a2ba467891  0010-mt8163-biscuit-machine-card.patch
+4c89af86d892df3e84d59626c27a3285869199d6e699d7caa18900a89dab52ef1fb0aba5f0e35c2c2353fcdfdc1ca53bf9655844b2195261a5ed717ceb0ec234  0011-mt8163-biscuit-aw8736-speaker-amp.patch
+b9cb1a0f365720969f1c43a7addb76a2422cc63e0bad4aa65575ae5ebfb42350145f8f18886f1b83d6266e497f60bd155c7ded88244fac97c6c18f1cbec36eca  0012-mt8163-biscuit-i2s1-pinctrl-mclk.patch
+35c65db3ea31ad1cf7f803bd2efc2c92dc2595ad31c9d3987963721fca2a96d135ef9c002f12ccc72995044a0362ab2455d290a82cbee5e79b83f70209124424  0013-mt8163-biscuit-enable-cmmclk.patch
+54a9fe26a3bd4160982e22e2271ace5a99d955950d3f6b7510524e31d85ec6e710c7ca6fdca387719d04165f63af39be3d9b92be0d33b8ca87c96e790a2df12c  0014-mt8163-biscuit-camtg-parent-order.patch
+2c7f799addaa1854d29ff04540193d5331413d2d67078a64edcb2fb4118104924c48a22d591e61f0d6e847d769a751eea96acca3a80587c1219df08c5adf743e  0015-mt8163-biscuit-isp-power-domain.patch
+19d69e2dcb664761f718ea5c35fb40f88bd7d8aed2c940d6fd40fecdada117c55ce7868a73c30d7a9018538258a60de26720f26f6559b1035a132698a50eecdf  0016-mt8163-biscuit-seninf-mmio-fix.patch
+2f0cda3fc330437a1e7b5edf8105111406c201a828f1b0b5cccf49efe573a4b414f5eec76d5cdc12510ac526d4c276d627f944855bc1eeac80ae8178e00266e0  0017-mt8163-biscuit-seninf-gates.patch
+cc823578159d18ef6e1ee54a1f8c3a21fceff4e0f9406b0f4f0c064fd5a99b05e508e3627ec91e2ed749ed9dcf34b29285415640965a3b9abe2f08bb66bde833  0018-mt8163-biscuit-enable-mmsys.patch
+fb9f1f305b9d345884a024da5d2871be480de6490c48abe2e94d43649a4a0730264c49663f7dbdb95b42f85fd08621c9fa9eb099bea9a81f8c47e425f4148484  0019-mt8163-mmsys-of-match.patch
+a65947ad069796b8572c6341a74c58aa5b1eee9f6af9205e54daee52ecb349e8d6eb33fdb753406185c944bc99029814078a6b8e5be62d1b9837029fb34501b4  0020-mt8163-mmsys-simple-probe.patch
+346091f5c0444451e9f2166869c57b27ba0cc8ea8fbedd85d20f00e4b85e1036712b0a30872aba06918c5c020cd878a2ae13f8ff778c4211199a63ab9a6bbc31  0021-mt8163-biscuit-seninf-top-gate.patch
+ae6bbc79acb489b9a8a499a4a7b29174c85236126f8d4a1811a3bc7b41ec528148ecee6249a1b1b6265cb1a1ca90bd89311de0840b867486880f510bf9b88657  0022-mt8163-biscuit-evt-speaker-routing.patch
+677307344cebc2b59b947682edde8830ba5513dd367d7ceb6aa2a9a2f7bee6a9e591accbb87118943ddb2eca8994a41792f1a13cf183a0a89196f16665a805df  0023-mt8163-biscuit-mfp2-amp-unmute.patch
+8e97232b7a8070a45d6e9b811f75f803d291af16c61023658cf57110370c6609511ce9e352d90a869e610bb5ddf6235cb742cc685324340507c50be2933db7a2  0024-mt8163-biscuit-vendor-tlv320-48k-clock.patch
+f7c9e67a899e0a5bdb0dcc04b8965097a9052624fbda8a41bcd5debf8cc2a5d11a82d39285c37750ea9a044237ad0118076d9c6816e141dab7f672cadbc3885b  0025-tlv320-vendor-48k-post-hwparams.patch
+e5e47835fc53e755f32e0e34dcd10034eae1684ced3e4b793c8d071c88e8e74bb1d4a395ebc830018eb307a51a258f9e934163fae491b82c7d455f038484d957  0026-mt6323-biscuit-always-on-rails.patch
+d7123e0bfcb998faedc010dcf9e355c0337c83925ebe57c1194b478c9775a371aaabb52199dff6c946fba65109e7bb1718d65af62658165ae8443a0b38e5e1ce  0027-mt6323-regulator-bind-dt-constraints.patch
+13c8fa39dacc8dce84a7f873d7b55e09db59a1ae1f346ce8df44061887d8732c729fd6c9ee4d1ee0aa5c22436597db3247eded0525d1a92d7934f4f7d5aa5504  0028-mt8163-i2s1-con1-ports-and-normal-clock.patch
+5980f383f1e346357bb584d04e7e1bd6d60ce6e362f5a73f9832becd70dda5ac0bdd33e0faf3e57a12f2789e9403bdfb6be9c7e9400f64f0fc333d247d14084e  0029-mt8163-i2s1-enable-adda-dl-src.patch
+90f809de1dc195f0e8442820aabf426b7ad8b4615305a49734af8bdec3245bb681f7cef093acc93800c3e978d3eed68d8c5134b0a539dcd09963f4772ad4848b  0030-mt8163-i2s1-con3-and-24bit-at-start.patch
+ddaf7d4b2f16637b7a7df560821a663065c69401e770d646d95ff33075be5b2efbfb51e67a6f76cc2b5fa2c255841b672de406fcc963bd29dc55e6ed504f601a  0031-mt8163-biscuit-spi-dough-node.patch
+235467df72d6e07cb9737792e170b1301dce87d601f094022ecd128139bfefcebf2c5d4cc4e86dd0c260c1be1422eb7991470b4d096bfde7228a767d3a857d5c  0032-misc-dough-fpga-driver.patch
+a270eb52887490ef601708290ae4f45199936e674a32cb8cb028b0e845d9fd6827b87bfbd1bdb245a7c5ed052249eab90eeb3c4692c369b42bd08fa66c8de82c  0033-tlv320adc3xxx-optional-reset.patch
+61b6ca80cf0d852700ab857a01dc410a64d65eae138c1cbb7bba7f9bef8190cfcd045cfeada0e4c62a20ed820a926992246c9dde5b6d1d7bbd9dda7a01c59b21  0034-mt8163-biscuit-mic-capture-link.patch
+2a4677cc08bf5ce67db1ebbb61ace90d05dbbfe67072b704e5ba7b250e69c3651f71f9c0f8f45a9f9e55271188c96c12ff344a1feef2091c56929fbbc09b9477  0035-tlv320adc3xxx-tdm-slots.patch
+d2f8aab6025a686df4aaa8f9b7c440eda8bf81ef4f25dad99b17a1aeeac68917e99336f8c9218b5f68e8a7ca25f89b15e6263a9fec73f0845e7fedf777d9ad1a  0036-mt8163-biscuit-mic-tdm-frame.patch
+59ffec56f399c4d43a528f05fa105e86ce7b60a1cbf7427f96a55cdf4ce1e6c116ccbbccb6bda6faba10fc1bbe6f87dc23b616fb75c6e380a88032611708992a  0037-misc-mt8163-consys-driver.patch
+f6d13a1e378e68a041c5e349e87263843f1518239d4966609175addb6b47583ce54663c4810c83872cb7dc4023fff147328706aacbe1d5600a6fbb40fbbdcb93  0038-mt8163-biscuit-consys-node.patch
+a65bc1c9476be0e5616b4c28abf46e0f48a1be659988ea343e00fbba3a792e61cc9820504c2f636796d1ff1650b98d1d4cc9c2ca728b7d9f2eeb78948727f2f2  0039-mt8163-consys-emi-window.patch
+d4a2fb24f1488b97d09f5b253315b5df62214c35e5f0205293d0740c2152345dac913d81ff0650b2f9b34db7201d455841a46dfa1f419bb8c2dd6af67d1f78a8  0040-misc-mt8163-btif-driver.patch
+e6195507ff6e5af143b3f013e10ad5f3ffc80b27b06289cd1d7d08cbcc1c85f479a982b0d418bc72de55eec245bb24da780fa1cf7332019f01e953f5138f7e11  0041-mt8163-biscuit-consys-emi-and-btif.patch
+2bd122c9034d14f5548702bc91cf8a7811dcfff14cdffd760b5d8d3f62a324d53bd779283de2fb1fe248d5a6c104195ac1894a5fff3015038190bde47afdcf97  0042-Fence-the-connectivity-processor-s-shared-memory.patch
+b410f36c19ea47ca60bb2feee433cbb767d05ce165a2cf2a1156811d587ea785555befdc44647104add701fd83e073441037ae102e736aa64c460331ef4c1359  0043-Put-the-wireless-band-gap-pins-where-the-block-expec.patch
+c9389b7ad88a885771a399b52ec627a35f4394432a0821988ec882bb3675bd3a7e4da5882e5566858b4e6bdb8738ff6a3a5631e26bca17f70b39c4c56af36263  0044-mt8163-btif-dma-client-api.patch
+94a83810360e35829daa0dce72e792ac718c340b162de3c22ebabbbee0179cba54ee4c9205bb7e50260367b9d72eee7565c0fbe697cbce0a34f35007cb0f354b  0045-mt8163-stp-wmt-hci.patch
+76768849d0915e78ab20a969b442d6f9cde5f277c98c7bec22ced93515988319268b9f990db39de76b44d16854399ec62f320bcebf5a4cd7de9616ecd2ebc62a  0046-mt8163-btif-deferred-activation.patch
+3359a0201df87092f2b2878c4770fe9c50c23b93e122444bb6f228852bbbc5e84ac88dbd31bd33cc224c045a55f5f84bea8802b6f49fb07af1e4a6e42f9b8445  0047-mt8163-btif-write-zero-success.patch
+3235ef30401e6b635118650d92f5cab5c4e3df6dc7257dcde6dd86683ec15f69beb8ba9fb44618b0f09b09df1237bf367b07cb05527a55cd8c09d3e043dd083f  0048-mt8163-btif-wmt-transport-trace.patch
+5609e119a101d86e27a9f585090b6e84606ec76c484ad47eb32f07ea259b000d8dd418dded6dbc6e5c106d13f908e2fa7e68a18aa8440514e6331c9fb96ec512  0049-mt8163-btif-stock-tx-irq-semantics.patch
+3e369e5d9459e91b0c1b69b52e66b2b39cd9cf82a34d8420df74c2f6df9c28b95922c17e9936b620acbe2df54f7cdc36f7d82bffbbd43be87a28b264166871fa  0050-mt8163-btif-core-rx-gate.patch
+ade80e5f89c97e54a99636783e613798fd77038cb7fa3bcb4d6942138c029872f710c2d4eaa6c96a4f0bbffe504ded466b14677868d3b0c2c7c2080662aba660  0051-mt8163-consys-stock-power-order.patch
+8f9e653c440e51eceff97980d22941dc97e9ffe521fa2aba0210a22be8864c4ae2d810d608288aebaaac783dab0d25e7f6bd66d64839cb873f1c89d00a10f1b7  0052-mt8163-stp-stock-wmt-hw-check-and-bt-paldo.patch
+7aee9c8357f840053bc926fc6db5669625b54b38c9eeccf8a66748ec721d8b372b461350f2c3a1bb545bd8487fe6b4fcae9ce2aa83e27f6b583b90d4975dc4be  0053-misc-mt8163-consys-clear-stock-shared-EMI-area.patch
+ec8469590eb44d8186eec28f485f1ca35155bcc01fc04e4b4099fefc7b9be07273bd2f4fcf3565111f49bd33761deb2acd58bc00d5580ddf478daf4add97293d  0054-Fix-the-CONSYS-shared-DRAM-reservation-to-the-stock-.patch
+024f913e8c20bedd05a59ac7cb77d3331982ff4241c25329f7886959b90c51622e609b2a322f41fbe1a1490c2d1640f80aa320422a9f42487ffde8a062fdf8c3  0055-mt8163-btif-stock-wake-before-wmt.patch
+c1873d1c0ab154b7bcdaf919195eaa35b142c8128018fd26df805a96cced41415bcf16b6c39ecad92daab73e392615036d277ffa71c1c0f393899789a5c96a7f  0056-mt8163-stp-mandatory-to-full.patch
+e319a7020a7c6af27df2f19101d23e6ffcb0e6700418aba998bb4e401c8f9cec636d04ca7f993566d477749a026c1051be92f3076e0e7681d0387a9914d1f48a  0057-mt8163-consys-stock-settle-before-btif.patch
+1479b64a676eb3b70e015560b891d162a2b359aafd6e733fb93ca18ce1d0f5d0b6b55b751c3fe9bad0949ac400516cdb8300fdaa3d4fd27c02ee198ddbf0fb13  0058-mt8163-stp-fw-message-rx.patch
+a59cb2595d9d1aee3f787ea555e17ce9e7732e36f5aee356db974261a21a8c07e44eea8b0a9fab6928544588ba0ae96fc5e7549670e6427ddfc1d49962f6f821  0059-mt8163-btif-stock-tx-publication.patch
+e96d4b6baa239945595ce92c768f0a355691b09e5a733e8b98ffe04ddcca8b2c36d7ecc886834ebdc54179a44a2ea52bc4973e847c17f8bd906e1a0509542ea1  0060-mt8163-stp-patch-mcu-clock.patch
+45410c21d15593d287475787c223e9296d92934812c66f10d1b482be83e135f6c7076b27291a439bf53d9c5ed5c5b340d1dc977f32c57b6142a630da99c9cb11  0061-mt8163-stp-power-on-dlm.patch
+0938833957c353fae04832b0fb647e3bb17d11ede739ac2be89bece8a7ab4e68b65431af2569216a43c4e13fe0aa4a231bce114fb305b25c3dda56c18497a4f4  0062-bluetooth-capture-firmware-assert-EMI-diagnostics.patch
+0418030f7cccf94e160954fce40579f1e24b2c645c2ce9f0ad8b620ec1fade2bc9daeac0ce614771a046d76f1a73de2441460b9f5f5d5e59354869cac15e6ea9  0063-bluetooth-strip-patch-header-metadata-from-the-WMT-d.patch
+204cc63dc6c74d18cc4813dc6ce4b73c5fcdb96d7cec51648e10bead3cf88fab3406277b83c7fb5072b1318a40c2e3a2144243695b8bd54db88e5f7f0d38ee21  0064-bluetooth-mark-local-extended-features-page-2-broken.patch
+ee76a773de229dee434d6e9cb2bf9224f170c9c1ac5c97c890d4a56d3f64b9b527e39a6d771ce981db2162eaae893851ba038de895c2330c8b9a87e9cd7bbb56  0065-bluetooth-run-the-stock-RF-calibration-script-after-.patch
+8f0bdfb4ea67e2a7efcce2ddde48b322de5ed2ad71512c86cecdf698b5fd78836271b4800524e2afd5a738337528dee0a86fadfe06cb46c5b73e38882d62de84  0066-bluetooth-apply-the-stock-antenna-selection-after-RF.patch
+1f70ffbc6b587e6e1f3f5d4cf250384233b51feb3c35c72487c9ce9a37e9f5cecb92cfe182a8dc6c628ad9a6917b38a0d28e51b289ede34ca7a3ac3ef4d1bacc  0067-bluetooth-match-WMT-events-per-frame-instead-of-per-.patch
+fa3f68d70872923a73b77d8613574862a310d437fa2b055737e29d2421d2ee36cfab3999b56c3c978068cdb045adbbe6095940c5a07b458108ba67474b5cc0a2  0068-bluetooth-unmask-LE-advertising-reports-the-controll.patch
+5c289ad859616e497e11674e53391214671e572ae21bf9c80b3eb7c20cf326492c5823768ba144bf1f7e5da2bcecdea3235b37cdef677a5138ce03cbc4c96bc5  0069-bluetooth-retry-STP-transmits-instead-of-dropping-HC.patch
+a852566c64e812568808f8fa47602226d676986dccfa1cc9313c74aae7a8ca4f4f2794c90aa41abe1232e0a2a185b639e4bd698a96e43ca20cdc6245699da179  0070-Make-the-speaker-amplifier-follow-output-selection-n.patch
+9f91a9470f89789c9cc292ce4bfd8ddfbc42ba88cc4a7163ed69d495c4d550d018ac1976d83757f0ff508f9c785ddfecbf35e84bf37fb95a8bbcc498f2d247fa  0071-Hand-the-already-held-headphone-detect-descriptor-to.patch
+e02781e8aef9c69894580e4ce9b862cc7cd8165b9a8950aef7257fdc969a6339db194a4b79571e7890c0bba84fb36f758d5b1822fc4ef4e1783b032032960f3b  0072-Hold-the-codec-output-stage-powered-for-the-same-gra.patch
+5be895e31cc97f40e8fce8a80adb3c8d930e048e81297fb4aa02b7bdfb2d57faf1daa927dad36167e2b3e05c27a9c55ca8ab4a90514cd59f4a524f23f2d46f3a  0073-Order-the-amplifier-around-the-codec-s-power-transit.patch
+7c94cc9389d6d2dec6aae41bb6051088314c50127652f2b2c67a783759de57ec8840f5ea27878f2dd4976b1d8182ed7a7d4720a323b3123815ce4105e1b688e8  0074-Wire-the-three-remaining-buttons-Volume-Down-Action-.patch
+2022886aa1d28324fa08eab770b2531580a4e28c0caf9429a8653fe937d3cc23f3c488b951e063b4ce93e4fa669e242d4e852a99d93a888ccccb2a30dc078b55  0075-Expose-the-microphone-mute-LED-and-its-brightness-se.patch
+ef4c1d3968ab670b560721099cbe3fd23e5652cdd4761970c6a4560d291fd03b70841c9e3567247fd74460b0568eafa067f891060a9d699e954de8fb245f80a4  0076-Program-the-unit-s-real-BD-address-read-from-Amazon-.patch
+954725d479549db9f13811407401b4e7266095f59128877c0deb2c4a0b77fd09aff2a24b98a7ea3b4ac5a32aafe0f8245344cbb98635425338939aa1a9b79bdb  0077-Enable-the-SoC-thermal-sensor-so-something-throttles.patch
+87346ded8a5d3abad285b43d74a089d1645daa084bb0d4340665292c90e9b0e10e8c1141076111e35a3346d76979619aff556824e53134016b161222b89f994e  0078-Wi-Fi-stage-1-ask-the-controller-to-enable-the-WLAN-.patch
+76f5468e4b53363abb005d46240529296f509bd280376e1138897e63dbe5acf12ef62830c29cc04d65c349ac52b689a9cba3377f4a13492384712e46c7ce0d60  0079-Enable-the-AUXADC-so-the-sensor-r191-switched-on-can.patch
+fb7678a7e4d5602772f4e9af413059ba926b12d4eabdf94f0bdeb49ec057c71073368e845afde353a29c575a1d816aa7ab646a094c42c30f9baefd2037b412dd  0080-Give-the-CPU-nodes-cooling-cells-so-the-cpu-thermal-.patch
+1a50cc84556c659ef9fb4d203bc552d5eb6ccf715418134f3016664a7574402f8abc5d18a1397285f588df94fdde2c97876a1aecf20a6e0480c41621c52c29c3  0081-Add-the-device-tree-node-the-WLAN-host-interface-bin.patch
+63c57d7114053aef2417f0ba49a420007693d05fc035c83b9992f897e5b8fe568d52d8da4e3ff8d5ad7b1ca55b16809e3d747d094e63d147fe557e717b82e034  0082-Refcount-the-CONSYS-BT-PALDO-which-has-two-users.patch
+41c6545212a2015d1334bf48eed287f03ed7e465498af89d2cfbaa72fd01c74501751e01a6db057f4e1fd6c63ddbb27bfe7b0c0c6f4dcd9008d168f7a1f5dfc7  0083-mt8163-stp-allow-skipping-the-ILM-patch-download.patch
+e0d1b953a555a174fdaac19e9a945eb722bbb41b68e2306a7c386c8bd803a9b7673cbd9f35e31d1c6304a2910d9e677a8d5a721ee69f8f553fa8cfb1436e0e61  0084-mt8163-stp-expose-WMT-Wi-Fi-function-control-at-runt.patch
+fe786e9d4e42165c5f63038f04706f4deb00beba7a7a16b414c5b8c9ce2d1574379db5193ae7f9bca1de1ad174cb07110bf3ba6ece9401ffed48cf5e06f28e66  0085-mt8163-stp-bringup-retry.patch
+8cfb8c0e80262c609af511335992050b418f3481646233723335d382c3440a695d68eb5118c7ce34d21fcf8cb4ce72d8c2856f52719d51d87045cc396ca73602  0086-mt8163-consys-full-assert-dump.patch
+466051ee0c0886bdc6ffcdbb0f320fe61264c16084a8e07c4b6eaffca555fe2aa2299c2e3541a8356af2e9a8d6495ee5eb5c8144eac67a274b15219ef91086a7  0087-mt8163-stp-log-rf-calibration-event.patch
+fc62a7ab018ac6aac8b30fdc77039af1ae1c2b1efc5dc982e5a0aa058c2f42dcfd6b84369e438e2a30722da165e67c3742b7b1709a51a1f11fac73260ff2d6a6  0088-mt8163-stp-deferred-bringup.patch
+c6a666d0004410a2fa28c1978405335c0cc43d62839852e561fc90e2918f5b8395ef6daeccfa17c19f6465b8c18039ca3f331beb3246a3f7aa4dc221c3e2f92d  0089-mt8163-stp-bt-withhold-and-fm-strap.patch
+ce085721e83a472cdfb65f8735d53320814c354f002976f2314cdaaf3a612fd8678f168990c350d04a8f95fe548a21d6a77843cf9fdb248c6db0e2454bc04b34  0090-mt8163-stp-enable-bt-after-wifi.patch
+5cf07ad250bdbb15caf77f0582ebe598993e62fd0658a1ffed838847ba6889f30f5e9cdffeaae2445569c73a55c49faceaa2269aca8b6bc8a68a42aa1105689b  0091-mt8163-stp-wmt-coex-config.patch
+bc5419f59a91e500effef329c797d2706e4edfaecd7fa10df40e8cf626c8797254c01bca4b28f4191a7eb42a6972613b8a1530d40cb0e6f9e6c055d61cd708d4  0092-Expose-the-ADC3xxx-biquad-and-processing-block-selec.patch
+0a2f4ced4afbcdabc510980db086a4a72be0373eb45cf7ff0a015ce743f0507b78465da6b58b510cea1373fed5a7c2595714bd4b8a34e2e7dd5da8d752be8a41  0093-tlv320adc3xxx-take-the-bit-clock-directly-when-it-is.patch
+9de0f2609c045caea31297819dc3d07c1d3b6471b84ac820319d955ca6a92a86a2d9ed2eacddbf9b9bb579ca4a3cf08a1c13eea2f59d78c131afa5e93be924e2  0094-Restore-the-AW8736-Mode-3-pulse-train-on-amplifier-e.patch
+7575150fd70e18d882d67a9558345cfcd4321a4d2c4b538d7675d604474157ceb39b480b2c604e5cb148af61fac9bfe8f2fc977eafd7d4d1c4a27973dd24d13b  0095-Clamp-an-implausible-RTC-reading-instead-of-passing-.patch
+859c6b711b6bdfdb8dc819948886ffaa1413113ea74cb251e044b7a71d601c8d3f2943b4d4fba9fd52ff6a7074c2c02b1faaadb3e379939bb28999c786c0166a  0096-mt8163-biscuit-bluetooth-sco-audio.patch
+e8717a9fcca083f242a6cb28040e9a6cbf57fc0d96d09d051bf9b7e83b4da79db8ec95eff50c249c6affa6ee5032217951471f13876cd8d5edbb48b7dd3759d8  0097-musb-gadget-make-isochronous-IN-DMA-switchable-for-U.patch
+0615af39473215838db9e9403382c1096cb3ad4e2707170c0e55477184b8be781feab213567dda3305465b32228d6516d8eb8c5e5dd13fff9b7d86b13d0a0313  0098-dough-make-the-capture-poll-interval-tunable.patch
+9f5ef8bddc8a4825b1f18d29ae458047798a75534be73b9bd8da6042f1af18a8bdbe053efb96ce91fbfa4388f9b4c72dc11bc46816dad4f4dabb84d1d80c42cf  0099-Give-the-device-persistent-crash-capture.patch
+27f4ffc0cf2bc4c20b5a4bc31dd0ffed5f137fac95f7c61034a122dfed68a4876f7c258163c91e6b64500e121fcb8204cc23020daecf778c8548a3f98be62b2b  0100-Accept-incoming-Bluetooth-connections-as-the-periphe.patch
 3a19e82da05c37f901c0ae7efd7c75f0f8e54abff492242bdc644a5527a71141c6f5c7272474c3fa1177f2bbd0745ba4ab83d7ffad57f7febf0defe7a113cf06  linux-amazon-biscuit.pre-install
-3a19e82da05c37f901c0ae7efd7c75f0f8e54abff492242bdc644a5527a71141c6f5c7272474c3fa1177f2bbd0745ba4ab83d7ffad57f7febf0defe7a113cf06  linux-amazon-biscuit.pre-upgrade
-c92922821c8753dd56d99be8b1ace2694bf7d089423e27446e1517a9e6a8dfe9d40e7666650d197a6654b9c30338793c88990030a90d48efad0d2c46eb9badb1  mt6625l-wlan-20260823.tar.gz
+dc54ea891ae971e7f784b53f8d9956e31dba069585b9c144a57545651806f620baf43089118e06eddda280335a47ff50b53bd7bf10189f636b5c156093973655  linux-amazon-biscuit.pre-upgrade
+8c8d72c1b701b2a9e66c48092f98786e44bfa9644d8b1d00a51f11f5f621b66a855d36ea37bba0e20243abd4dac8929dedb7c62534b38a604e229723113308fd  linux-amazon-biscuit.post-upgrade
+7360af6377954c5f3b0c5112625d152a825578ee9e858b8fe72843e4bbffcdcb9d5fc8c8274c13d7f0a149b70995ded44f030bfd0480cc583f95fbb2d67827bf  mt6625l-wlan-20261114.tar.gz
 74af0fc75e757a8206643151da90b0b5f17e7e3adfa26d6d0e535a22184710902afb726a6440d5b62ecb9264d46153859814858b7248739d4e9e16cb281c2793  mt6625l-report-local-disconnect.diff
+7471a0d5827d25397ecbf1a75ef2057fc5e5ff6cc6c642a2f65e0b5687cc3714c0886134918908579af9eddb14939b7119fa2ad5b8803e24251ab17952794945  mt6625l-hotspot-wifi6-phone.diff
+a2802f2ba06f840a55424910a554d112939ff7e8dd27157ec2939fd2b7a374883dae6957154431c189458e2de62045d1e8d1e70ab2ac8982996f2a5b75196b90  mt6625l-group-key-renewal.diff
+d3119b7866ecd3ec1492766071af16d2f58d31541cbe121f12158920c3af2c3913a542538dd814f0914b166d53ee9aaa4c5342a480a120ec9e2c4bbe8da25b9e  config-amazon-biscuit.aarch64
 "

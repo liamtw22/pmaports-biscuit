@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:48 +0000
+Subject: [PATCH] musb: gadget: make isochronous IN DMA switchable for USB
+ audio
+
+Add the module parameter musb_hdrc.use_iso_in_dma (default Y, the
+upstream behaviour). When it is N, an isochronous IN endpoint enabled
+afterwards runs in PIO mode instead of Inventra DMA; bulk endpoints
+(USB networking) are unaffected. The device package's biscuit-usbmode
+writes N before it adds the UAC2 function, because isochronous IN DMA
+stalls on this controller. Enabling an isochronous IN endpoint logs
+whether it uses DMA or PIO.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0121-musb-isoc-in-dma-diagnostic.patch (kernel r243)
+[k245: renamed for the 7.3.4 series: it was "musb isoc in dma
+ diagnostic", but the device package depends on the parameter, so it is
+ a workaround, not a diagnostic. Code unchanged (its comment still says
+ "Diagnostic only").]
+---
+ drivers/usb/musb/musb_gadget.c | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+index 016d3f3fc..35d8d9cab 100644
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -22,6 +22,14 @@
+ #include "musb_core.h"
+ #include "musb_trace.h"
+ 
++/* Diagnostic only: takes effect when an isochronous IN endpoint is enabled.
++ * Keep bulk USB networking and all other endpoint DMA behavior unchanged.
++ */
++static bool use_iso_in_dma = true;
++module_param(use_iso_in_dma, bool, 0644);
++MODULE_PARM_DESC(use_iso_in_dma,
++                "Use Inventra DMA for gadget isochronous IN (next enable)");
++
+ 
+ /* ----------------------------------------------------------------------- */
+ 
+@@ -1052,7 +1060,9 @@ static int musb_gadget_enable(struct usb_ep *ep,
+ 	/* NOTE:  all the I/O code _should_ work fine without DMA, in case
+ 	 * for some reason you run out of channels here.
+ 	 */
+-	if (is_dma_capable() && musb->dma_controller) {
++	if (is_dma_capable() && musb->dma_controller &&
++	    !(musb_dma_inventra(musb) && usb_endpoint_xfer_isoc(desc) &&
++	      usb_endpoint_dir_in(desc) && !READ_ONCE(use_iso_in_dma))) {
+ 		struct dma_controller	*c = musb->dma_controller;
+ 
+ 		musb_ep->dma = c->channel_alloc(c, hw_ep,
+@@ -1060,6 +1070,10 @@ static int musb_gadget_enable(struct usb_ep *ep,
+ 	} else
+ 		musb_ep->dma = NULL;
+ 
++	if (usb_endpoint_xfer_isoc(desc) && usb_endpoint_dir_in(desc))
++		dev_info(musb->controller, "isoc IN ep%u enabled using %s\n",
++			 epnum, musb_ep->dma ? "DMA" : "PIO");
++
+ 	musb_ep->desc = desc;
+ 	musb_ep->busy = 0;
+ 	musb_ep->wedged = 0;

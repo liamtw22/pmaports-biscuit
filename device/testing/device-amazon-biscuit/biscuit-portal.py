@@ -878,6 +878,53 @@ def reset_note():
     return '<p class="note reset">{}</p>'.format(html.escape(text)) if text else ""
 
 
+# Left by the update job (biscuit-pkgjob.sh) when an update installed needs a
+# restart, and gone once the Echo restarts (/run is a tmpfs).
+UPDATE_FLAG = "/run/biscuit-packages/reboot-required"
+PKG_RUNDIR = "/run/biscuit-packages"
+BOOT_STATE = "/var/lib/biscuit"
+UPDATE_TEXT = ("An update is waiting for this Echo to restart. Saving a network here can restart it "
+               "into the new version. If it does not, press Restart on the settings page afterwards.")
+
+
+def restart_refused():
+    """True when biscuit-setup.sh's restart_refused() would refuse the
+    restart: a package job is running, a boot-unsafe marker stands, or a boot
+    partition may be damaged. Read the same way as there."""
+    def read_file_abs(path):  # as the shell's grep: bytes that are not text do not fail it
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                return fh.read()
+        except OSError:
+            return ""
+
+    if "state=running" in read_file_abs(PKG_RUNDIR + "/status").splitlines():
+        return True
+    for path in (BOOT_STATE + "/boot-unsafe", PKG_RUNDIR + "/boot-unsafe"):
+        if read_file_abs(path).strip():
+            return True
+    if os.path.exists(PKG_RUNDIR + "/boot-damaged"):
+        return True
+    record = BOOT_STATE + "/boot-installed.json"
+    try:
+        # Good only when every slot was checked since the record was written
+        # (strictly newer, in whole seconds, as the shell test compares).
+        checked = int(os.stat(record).st_mtime) < int(os.stat(PKG_RUNDIR + "/boot-verified").st_mtime)
+    except OSError:
+        checked = False
+    return not checked and re.search(r'"damaged": *[^ fn0]', read_file_abs(record)) is not None
+
+
+def update_note():
+    """A line for the top of the form when an update is waiting for a
+    restart, so someone who opens setup then knows that saving restarts the
+    Echo into the new version. Shown only while the flag exists and set-up
+    would not refuse that restart (restart_refused)."""
+    if not os.path.exists(UPDATE_FLAG) or restart_refused():
+        return ""
+    return '<p class="note update">{}</p>'.format(html.escape(UPDATE_TEXT))
+
+
 def read_file_abs(path):
     try:
         with open(path, encoding="utf-8") as fh:
@@ -1063,7 +1110,7 @@ button:focus-visible, input:focus-visible, .dlg .opt:focus-within {
 .pkg label { font-weight:500; margin:0; }
 .pkg .note { margin-top:.1rem; }
 .mono { font-family:ui-monospace,"Cascadia Mono",Menlo,Consolas,monospace; font-size:.78rem; }
-.note.reset { margin-top:.7rem; color:var(--fg); }
+.note.reset, .note.update { margin-top:.7rem; color:var(--fg); }
 
 /* The settings page's list preference: the current choice in accent colour,
    and a list of options when tapped. Script only; the <select> underneath is
@@ -1165,6 +1212,7 @@ button:hover { filter:brightness(1.08); }
   </div>
   <h1>Set up {ssid}</h1>
   {resetnote}
+  {updatenote}
   <p>Three steps: you and this Echo - your login, its region, time zone and
     name - then the Wi-Fi network to join, and any apps you want.</p>
 </div>
@@ -2243,6 +2291,7 @@ class Portal(BaseHTTPRequestHandler):
             regions=region_options(),
             timezones=timezone_options(),
             resetnote=reset_note(),
+            updatenote=update_note(),
         )
 
     def do_GET(self):

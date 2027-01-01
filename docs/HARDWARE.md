@@ -9,21 +9,21 @@ supported. Driver names are the kernel's; patch numbers refer to
 
 | Part | Chip | Support | Driver / how |
 |---|---|---|---|
-| SoC | MediaTek MT8163, 4× Cortex-A53 | Yes | Mainline-based kernel (`bengris32/linux-mtk`, 7.0-rc6), running 64-bit. Secondary CPUs are started by a custom SMP path (0013), because the firmware's PSCI `CPU_ON` reports success without powering the CPU |
+| SoC | MediaTek MT8163, 4× Cortex-A53 | Yes | Mainline-based kernel (Linux 7.3.10 with the MT8163 support of `bengris32/linux-mtk`), running 64-bit. Secondary CPUs are started by a custom SMP path (0005), because the firmware's PSCI `CPU_ON` reports success without powering the CPU |
 | RAM | 512 MB | Yes | About 470 MB usable |
 | Storage | eMMC, 3.9 GB | Yes | See [Storage layout](#storage-layout) |
-| PMIC | MediaTek MT6323 | Yes | Regulators, RTC. Several board rails are forced on (0044, 0045) |
-| Wi-Fi | MT8163's built-in connectivity block (CONSYS) with the MT6625L radio | Yes | 2.4 and 5 GHz. MediaTek's out-of-tree `mt6625l` driver, ported from Amazon's 3.18 GPL source. Firmware is the owner's own |
+| PMIC | MediaTek MT6323 | Yes | Regulators, RTC. Several board rails are forced on (0026, 0027) |
+| Wi-Fi | MT8163's built-in connectivity block (CONSYS) with the MT6625L radio | Yes | 2.4 and 5 GHz. MediaTek's out-of-tree `mt6625l` driver, ported from Amazon's 3.18 GPL source. Firmware is the owner's own. GPIO 85 and 86 drive an antenna switch: `biscuit-antenna` selects Antenna A after each driver load, and `biscuit-antenna-auto` then changes to the one with the clearly stronger signal (or the antenna chosen on the settings page), where earlier versions selected neither |
 | Bluetooth | Same CONSYS block | Yes | New drivers for the CONSYS power sequence, the BTIF UART and the STP/WMT transport (`mt8163-consys`, `mt8163-btif`, `hci_mt8163_stp`). A2DP, HFP (call audio through BTCVSD), LE. Shares the radio with Wi-Fi, see below |
 | Speaker | TI TLV320AIC32x4 codec + Awinic AW8736 class-D amplifier | Yes | `tlv320aic32x4` plus a new machine driver `mt8163-biscuit` |
 | Headphone jack | Same codec | Yes | Output only, with plug detection. There is no line-in |
-| Microphones | 7 microphones on 4 TI TLV320ADC3101 stereo ADCs, collected by an FPGA | Yes | `tlv320adc3xxx` with TDM slot support added (0052-0055, 0114, 0115), and a new driver `dough-fpga` for the FPGA (0050, 0051). FPGA bitstream is the owner's own |
+| Microphones | 7 microphones on 4 TI TLV320ADC3101 stereo ADCs, collected by an FPGA | Yes | `tlv320adc3xxx` with TDM slot support added (0033-0036, 0092, 0093), and a new driver `dough-fpga` for the FPGA (0031, 0032). FPGA bitstream is the owner's own |
 | Light ring | ISSI IS31FL3236A, 12 RGB segments | Yes | `leds-is31fl32xx` |
-| Mute LED | GPIO | Yes | `gpio-leds` (0096) |
-| Buttons | Action, volume up, volume down, microphone mute | Yes | `gpio-keys` (0095) |
-| Ambient light sensor | 2584TSV (bound as `tsl2583`) | Yes | Read by `biscuit-als`, see below |
-| Thermal | SoC thermal sensor | Yes | Thermal zones and CPU cooling (0098, 0100, 0101) |
-| RTC | In the MT6323 | Partial | Loses the time on power loss; implausible dates are reset to 2010-01-01 (0117) |
+| Mute LED | GPIO | Yes | `gpio-leds` (0075) |
+| Buttons | Action, volume up, volume down, microphone mute | Yes | `gpio-keys` (0074) |
+| Ambient light sensor | 2584TSV (bound as `tsl2583`), or on some units an ams TSL2540 at 0x39 | Yes | Read by `biscuit-als`, see below |
+| Thermal | SoC thermal sensor | Yes | Thermal zones and CPU cooling (0077, 0079, 0080) |
+| RTC | In the MT6323 | Partial | Loses the time on power loss; implausible dates are reset to 2010-01-01 (0095) |
 | USB | Micro-USB, MUSB controller, device mode | Yes | Power plus optional gadget functions: RNDIS network, USB Audio Class 2 microphone and speaker |
 | UART | Test pads | Yes | 921600 8N1, bootloader only by default. The amonet-biscuit v2 thread shows the pads |
 | Power | Mains through micro-USB | n/a | No battery. No suspend: the SoC offers only s2idle and nothing useful can wake it |
@@ -35,7 +35,7 @@ supported. Driver names are the kernel's; patch numbers refer to
 There is no separate Wi-Fi chip on a bus to probe. The radio is the MT8163's
 on-die connectivity subsystem, driven through fixed registers. No mainline
 driver covers it, so the port uses MediaTek's vendor Wi-Fi driver, ported from
-Linux 3.18 (`mt6625l-wlan-20260823.tar.gz`), and new drivers for the power
+Linux 3.18 (`mt6625l-wlan-20261114.tar.gz`), and new drivers for the power
 sequencing and the Bluetooth transport.
 
 - **Firmware** is copied from the owner's own Fire OS 6 system by the backup
@@ -53,10 +53,10 @@ sequencing and the Bluetooth transport.
   and the eSCO link of a call) takes most of the 2.4 GHz airtime, so Wi-Fi on
   2.4 GHz slows to a trickle while it runs. 5 GHz Wi-Fi is unaffected.
 - **Bluetooth address:** read from the unit's identity block (IDME) and
-  programmed into the controller at start-up (0097).
+  programmed into the controller at start-up (0076).
 - **Calls:** the controller does not send call audio over HCI. It leaves it in a
   shared memory bank, which mainline's BTCVSD driver (`CONFIG_SND_SOC_MTK_BTCVSD`)
-  reads (0120).
+  reads (0096).
 
 ### Microphone array
 
@@ -90,6 +90,12 @@ devices (`biscuit:ring:segment-NN:red` and so on). The sensor's mainline driver
 applies another part's coefficients and reads 0 lux in a lit room, so
 `biscuit-als` reads the raw channels and applies the unit's factory calibration
 from IDME; the result is in `/run/biscuit-als/lux`.
+
+Some units carry a second-source part instead: an ams TSL2540 at i2c 0x39 (ID
+0xE4). Mainline has no driver for it, so on those units `tsl2583` fails its
+probe at 0x29 and `biscuit-als` drives the TSL2540 through `/dev/i2c-0` with
+stock's settings and equation from the Fire OS device tree and vendor driver.
+The same IDME calibration applies. The service log names the part it found.
 
 ### Per-unit calibration
 
@@ -132,7 +138,7 @@ path. The device tree is appended to the kernel.
 
 The board's device tree is `arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts`
 in the kernel tree. Upstream's version covers only the keys and USB; 31 of the
-port's patches extend it to 918 lines: codec, amplifier, the microphone FPGA and
+port's patches extend it to 927 lines: codec, amplifier, the microphone FPGA and
 its four ADCs, the light sensor, the LED ring, CONSYS Wi-Fi and Bluetooth,
 BTCVSD, thermal and ramoops. The patched file is readable in branch
-`biscuit-r247` of `liamtw22/linux-mtk`.
+`biscuit-7.3.10` of `liamtw22/linux-mtk`.

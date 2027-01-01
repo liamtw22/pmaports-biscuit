@@ -329,12 +329,13 @@ def dsp_volume(level):
 def dsp_wake():
     """Ask the DSP to power the speaker chain up now.
 
-    The DSP releases the codec after ten seconds of silence, which powers the
-    amplifier down. Bringing it back takes long enough that the beginning of a
-    short earcon was played into an amplifier still on its way up, so the first
-    press after a quiet spell sounded like nothing happened. Sent as the button
-    is handled, so the wake overlaps the player's own start-up instead of
-    adding to it. Fire-and-forget, exactly like ring() and dsp_volume().
+    The DSP releases the codec after ten seconds of silence (mbcl.conf
+    idle_release_s), which powers the amplifier down. Bringing it back takes
+    long enough that the beginning of a short earcon was played into an
+    amplifier still on its way up, so the first press after a quiet spell
+    sounded like nothing happened. Sent as the button is handled, so the wake
+    overlaps the player's own start-up instead of adding to it.
+    Fire-and-forget, exactly like ring() and dsp_volume().
     """
     try:
         if not os.path.exists(DSP_FIFO):
@@ -386,6 +387,43 @@ def save_volume(level):
         _durable_replace(tmp, VOLUME_PERSIST)
     except OSError as err:
         log("cannot persist volume: %s" % err)
+
+
+# The save waits until the level has been still this long. Two fsyncs cost
+# about 13 ms on this eMMC, and a run of presses only needs the level it
+# settles on; losing the last second to a power cut costs one or two steps.
+VOLUME_SAVE_DELAY_S = 1.0
+_save_timer = None
+_save_lock = threading.Lock()
+_save_pending = None
+
+
+def _save_pending_volume():
+    global _save_pending
+    with _save_lock:
+        level, _save_pending = _save_pending, None
+    if level is not None:
+        save_volume(level)
+
+
+def save_volume_later(level):
+    """Persist `level` once the volume has stopped moving."""
+    global _save_timer, _save_pending
+    with _save_lock:
+        _save_pending = level
+        if _save_timer is not None:
+            _save_timer.cancel()
+        _save_timer = threading.Timer(VOLUME_SAVE_DELAY_S, _save_pending_volume)
+        _save_timer.daemon = True
+        _save_timer.start()
+
+
+def flush_volume():
+    """Write a save that is still waiting, on the way out."""
+    with _save_lock:
+        if _save_timer is not None:
+            _save_timer.cancel()
+    _save_pending_volume()
 
 
 def load_volume():
@@ -578,14 +616,14 @@ def set_volume(level):
     # leaves its codec alone - its HP driver gain register reads 0x00 at every
     # volume. biscuit-dsp is the only writer of hw:0,0, so if it is not running
     # there is no playback at all; a unity codec cannot leak full-scale audio.
+    #
+    # main() pins the codec to unity at start and set_output() puts back what
+    # it found, so nothing here writes the mixer: amixer cost about 30 ms a
+    # step, and quick presses queued up behind it.
     reg = VOLUME_MAX_REG
-    # cset, not sset: sset cannot find these controls and fails silently.
-    subprocess.run(["amixer", "-c", CARD, "cset",
-                    "name=" + VOLUME_CONTROL, "%d,%d" % (reg, reg)],
-                   capture_output=True, check=False)
 
+    # The DSP first: it is what makes the change audible.
     dsp_volume(level)
-    save_volume(level)
     publish_volume(level)
 
     name = "volume-muted" if level <= 0 else "volume_step-%02d" % level
@@ -603,6 +641,7 @@ def set_volume(level):
 
     # After the level is applied, so the tone is heard at the new volume.
     volume_tone()
+    save_volume_later(level)
 
     log("volume level %d/%d (%s = %d)" % (level, VOLUME_STEPS,
                                           VOLUME_CONTROL, reg))
@@ -1025,4 +1064,5 @@ if __name__ == "__main__":
     finally:
         # SIGTERM arrives as SystemExit from the handler above, so this runs on
         # a clean stop as well as on any other way out.
+        flush_volume()
         unpublish_jack()

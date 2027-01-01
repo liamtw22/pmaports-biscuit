@@ -1,6 +1,7 @@
 #!/bin/sh
 # Host test of biscuit-net-follow, the DHCP hook that restarts the services
-# which keep an old Wi-Fi address. Not packaged.
+# which keep an old Wi-Fi address: the Bluetooth proxy and the music speaker
+# (v1.1: not the voice assistant, which follows the address itself). Not packaged.
 #
 #     dash tools/tests/test-net-follow.sh dash
 #     busybox sh tools/tests/test-net-follow.sh "busybox sh"
@@ -36,7 +37,7 @@ echo "\$*" >> "$T/calls"
 exit 0
 X
 chmod +x "$T/hook" "$T/bin/"*
-touch "$T/init.d/biscuit-voice-assistant" "$T/init.d/biscuit-sendspin"
+touch "$T/init.d/biscuit-voice-assistant" "$T/init.d/biscuit-btproxy" "$T/init.d/biscuit-sendspin"
 PATH=$T/bin:$PATH
 export PATH
 bad=0
@@ -52,8 +53,8 @@ ok "the first address restarts nothing" "$(calls)" 0
 bound 10.0.0.2; settle
 ok "the same address again restarts nothing" "$(calls)" 0
 bound 10.0.1.9; settle
-ok "a new address restarts the installed services, only if started" "$(tr '\n' ';' < "$T/calls")" \
-	"--ifstarted biscuit-voice-assistant restart;--ifstarted biscuit-sendspin restart;"
+ok "a new address restarts the proxy and the music speaker, only if started, and not the voice assistant" "$(tr '\n' ';' < "$T/calls")" \
+	"--ifstarted biscuit-btproxy restart;--ifstarted biscuit-sendspin restart;"
 ok "the log has no address" "$(grep -c '10\.0' "$T/log")" 0
 ok "the log names the restart once" "$(grep -c 'a new address' "$T/log")" 1
 ok "the lock is gone" "$([ -e "$T/run/lock" ] && echo there || echo gone)" gone
@@ -74,10 +75,10 @@ ok "a change nobody reports is seen after the restarts" "$(calls)" 4
 : > "$T/calls"
 interface=usb0 "$T/hook" bound; : > "$T/addr"; interface=wlan0 "$T/hook" bound; settle
 ok "another interface, or no address: nothing" "$(calls)" 0
-echo biscuit-voice-assistant > "$T/fail"
+echo biscuit-btproxy > "$T/fail"
 bound 10.0.8.8; settle
 ok "one that fails is logged and the next is still restarted" \
-	"$(calls) $(grep -c 'biscuit-voice-assistant could not be restarted' "$T/log")" "2 1"
+	"$(calls) $(grep -c 'biscuit-btproxy could not be restarted' "$T/log")" "2 1"
 rm "$T/fail"; : > "$T/calls"
 mkdir "$T/run/lock"; echo 999999 > "$T/run/lock/pid"
 bound 10.0.9.9; settle
@@ -85,4 +86,22 @@ ok "a lock whose holder has gone is taken over" "$(calls)" 2
 : > "$T/calls"; mkdir "$T/run/lock"
 bound 10.0.10.1; settle
 ok "a lock without a holder is taken over" "$(calls)" 2
+# What the voice assistant's own follow rests on, which this hook no longer
+# covers: the init script gives it the interface and no fixed --host, and the
+# bundle's main() calls the network module's follow loop with the endpoint, or,
+# when it listens on every address (VA_BIND_IFACE=any, --listen-all-addresses),
+# with the announcement alone: the listener on 0.0.0.0 needs no move.
+# A change in either shows here, and the hook then has to restart the assistant again.
+DEV=$HERE/../../device/testing/device-amazon-biscuit
+ok "the voice init script passes --network-interface" \
+	"$(grep -c -e '--network-interface \${VA_IFACE}' "$DEV/biscuit-voice-assistant.initd")" 1
+ok "and no fixed --host" "$(grep -v '^[[:space:]]*#' "$DEV/biscuit-voice-assistant.initd" | grep -c -e ' --host')" 0
+ok "the voice assistant follows the address itself" \
+	"$(grep -c 'await follow_interface_address(' "$DEV/lva-src/__main__.py")" 1
+ok "with the endpoint that moves the listener and the announcement" \
+	"$(grep -c 'apply=.*endpoint\.apply' "$DEV/lva-src/__main__.py")" 1
+ok "or, listening on every address, with the announcement alone" \
+	"$(grep -c 'apply=announce_address if args\.listen_all_addresses else endpoint\.apply' "$DEV/lva-src/__main__.py")" 1
+ok "which the bundle's main() defines" \
+	"$(grep -c 'async def announce_address(' "$DEV/lva-src/__main__.py")" 1
 exit $bad

@@ -8,7 +8,8 @@
 # that fails puts the kept file back and asks for exactly one restart; a trial
 # not made, or cut by a power cut, puts the kept file back; and in each case
 # the record the page reads (/opt/persist/wifi-trial.result), with no network
-# name in wifi-start.log. Set-up's own trial is covered by
+# name in wifi-start.log, and no address or access point hardware address in
+# any of its lines. Set-up's own trial is covered by
 # test-setup-fallback.sh; one case here checks that a "setup" marker still
 # leaves no record and puts nothing back. Not packaged.
 #
@@ -212,6 +213,7 @@ sed \
 	-e 's#/usr/bin/biscuit-#${FX}/bin/biscuit-#g' \
 	-e 's#/usr/libexec/#${FX}/libexec/#g' \
 	-e 's#while \[ \$i -lt 30 \]#while [ $i -lt 2 ]#' \
+	-e 's#^UPTIME=/proc/uptime$#UPTIME=${FX}/proc/uptime#' \
 	"$WIFI" > "$T/wifi.start"
 if grep -v '^[[:space:]]*#' "$T/wifi.start" |
 	grep -E '(>|>>|mv|cp|rm|mkdir|ln|chmod|tee|sed -i)[^#|]* /(etc|run|opt|var/log|usr/bin|sys|proc)/' >/dev/null; then
@@ -220,7 +222,7 @@ if grep -v '^[[:space:]]*#' "$T/wifi.start" |
 fi
 for p in 'TRIAL_RESULT=${FX}/persist/wifi-trial.result' 'NETCFG=${FX}/bin/biscuit-netcfg.py' \
 	'TRIAL=${FX}/persist/wifi-trial' 'GUARD=${FX}/run/wifi-trial.active' \
-	'TRIAL_RESTART=${FX}/run/wifi-trial.restart'; do
+	'TRIAL_RESTART=${FX}/run/wifi-trial.restart' 'UPTIME=${FX}/proc/uptime'; do
 	grep -qxF "$p" "$T/wifi.start" || { echo "wifi.start rewrite missing: $p" >&2; exit 2; }
 done
 
@@ -464,7 +466,7 @@ check "3: the page is told a restart is on its way" [ -e "$RESTARTING" ]
 # The restart: no marker, the old network (and /run is empty again).
 rm -f "$RESTARTING"
 run_wifi
-check "3b: the start after it joins the kept network" wlog "up: 192.0.2.7/24"
+check "3b: the start after it joins the kept network" wlog "up: freq="
 check "3b: and asks for no further restart" nowlog "reboot-checked"
 check "3b: the record stays failed" record_is failed no_address
 check "3b: exactly one restart in the two starts" count_is "$(cat "$WLOG" "$WLOG.all" | grep -c 'reboot-checked')" 1
@@ -497,7 +499,7 @@ check "5: the kept file is gone" absent "$PREV"
 check "5: the record: failed, interrupted" record_is failed interrupted
 check "5: logged" wlog "the Wi-Fi change made on the settings page was not completed (interrupted)"
 check "5: no restart" nowlog "reboot-checked"
-check "5: it joins the kept network" wlog "up: 192.0.2.7/24"
+check "5: it joins the kept network" wlog "up: freq="
 check "5: on the kept file" same "$FAKE/sup_conf.1" "$T/kept5"
 
 # --- 6. not tried: set-up holds its lock at this start -------------------------
@@ -694,7 +696,7 @@ check "18: not 'restored'" nowlog "restored the saved network"
 check "18: the supplicant runs on the kept file" same "$FAKE/sup_conf.1" "$T/kept18"
 check "18: the files are as they were" same "$PREV" "$T/kept18"
 check "18: the file beside it too" same "$CONF" "$T/tried18"
-check "18: it joins the kept network" wlog "up: 192.0.2.7/24"
+check "18: it joins the kept network" wlog "up: freq="
 
 newcase "19 read-only, trial failed"
 conf "$CONF" "NewNet|new-pass-1"
@@ -712,6 +714,16 @@ check "19: logged" wlog "could not put back the one that worked; it is used wher
 check "19: the supplicant after it runs on the kept file" same "$FAKE/sup_conf.2" "$T/kept19"
 check "19: the record: failed, no address" record_is failed no_address
 check "19: one restart is asked for" count_is "$(wlogn "reboot-checked")" 1
+
+# --- 20. no address in the start's log ------------------------------------------
+# No line of any case's wifi-start.log holds the station's address or the
+# access point's hardware address (the up line names neither any more).
+start_logs_clean() {
+	cat "$T"/case*/var/log/wifi-start.log* > "$T/all-start.log" 2>/dev/null
+	grep -q ' up: freq=' "$T/all-start.log" &&
+		! grep -qE '192\.0\.2\.7|02:00:00:00:00:01' "$T/all-start.log"
+}
+check "20: no start log line holds the station's address or the access point's hardware address" start_logs_clean
 
 echo
 echo "$passes passed, $fails failed ($JOB_SH)"

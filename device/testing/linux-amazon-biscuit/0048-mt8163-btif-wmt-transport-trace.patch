@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:59 +0000
+Subject: [PATCH] mt8163 btif wmt transport trace
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0069-mt8163-btif-wmt-transport-trace.patch (kernel r243)
+[k245: the routine traces are folded out of the 7.3.4 series: the dump
+ after the first TX, the first RX drains, the first DMA interrupts and
+ the per-command "wmt-queued" dumps. What stays is
+ mt8163_btif_dump_state() and its call when a WMT command times out,
+ which is field evidence.]
+---
+ drivers/bluetooth/hci_mt8163_stp.c |  9 +++++++--
+ drivers/misc/mt8163-btif.c         | 24 ++++++++++++++++++++++++
+ include/linux/mt8163-btif.h        |  1 +
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/bluetooth/hci_mt8163_stp.c b/drivers/bluetooth/hci_mt8163_stp.c
+index d42cd3275..ba7b558e2 100644
+--- a/drivers/bluetooth/hci_mt8163_stp.c
++++ b/drivers/bluetooth/hci_mt8163_stp.c
+@@ -101,6 +101,7 @@ struct mt8163_stp {
+ 	u8 payload_type;
+ 	bool framed;
+ 	bool hci_registered;
++	u8 trace_rx;
+ };
+ 
+ static int mt8163_stp_btif_write(struct mt8163_stp *stp, const u8 *buf,
+@@ -291,6 +292,9 @@ static void mt8163_stp_receive(void *data, const u8 *buf, size_t len)
+ 	struct mt8163_stp *stp = data;
+ 	unsigned long flags;
+ 
++	if (!stp->trace_rx++)
++		dev_warn(stp->dev, "STP RX callback received %zu bytes\n", len);
++
+ 	spin_lock_irqsave(&stp->rx_lock, flags);
+ 	if (kfifo_avail(&stp->rx_fifo) < len)
+ 		kfifo_reset(&stp->rx_fifo);
+@@ -326,9 +330,10 @@ static int mt8163_stp_wmt_xfer(struct mt8163_stp *stp, bool framed,
+ 	if (ret)
+ 		goto cancel;
+ 
+-	if (!wait_for_completion_timeout(&stp->wmt_done, MT8163_STP_WMT_TIMEOUT))
++	if (!wait_for_completion_timeout(&stp->wmt_done, MT8163_STP_WMT_TIMEOUT)) {
++		mt8163_btif_dump_state(stp->btif, "wmt-timeout");
+ 		ret = -ETIMEDOUT;
+-	else
++	} else
+ 		ret = READ_ONCE(stp->wmt_result);
+ 	if (!ret)
+ 		return 0;
+diff --git a/drivers/misc/mt8163-btif.c b/drivers/misc/mt8163-btif.c
+index ac61af7b2..95446a3c3 100644
+--- a/drivers/misc/mt8163-btif.c
++++ b/drivers/misc/mt8163-btif.c
+@@ -136,6 +136,30 @@ void mt8163_btif_unregister_client(struct mt8163_btif *btif,
+ }
+ EXPORT_SYMBOL_GPL(mt8163_btif_unregister_client);
+ 
++void mt8163_btif_dump_state(struct mt8163_btif *btif, const char *tag)
++{
++	if (!btif || !READ_ONCE(btif->active))
++		return;
++
++	dev_warn(btif->dev,
++		 "BTIF trace %s: core dma_en=%#x handshake=%#x; tx en=%#x int=%#x flag=%#x valid=%u left=%u wpt=%#x rpt=%#x; rx en=%#x int=%#x flag=%#x valid=%u left=%u wpt=%#x rpt=%#x\n",
++		 tag, readl(btif->base + BTIF_DMA_EN),
++		 readl(btif->base + BTIF_HANDSHAKE),
++		 readl(btif->tx.base + DMA_EN), readl(btif->tx.base + DMA_INT_EN),
++		 readl(btif->tx.base + DMA_INT_FLAG),
++		 readl(btif->tx.base + DMA_VFF_VALID) & DMA_PTR_MASK,
++		 readl(btif->tx.base + DMA_VFF_LEFT) & DMA_PTR_MASK,
++		 readl(btif->tx.base + DMA_VFF_WPT),
++		 readl(btif->tx.base + DMA_VFF_RPT),
++		 readl(btif->rx.base + DMA_EN), readl(btif->rx.base + DMA_INT_EN),
++		 readl(btif->rx.base + DMA_INT_FLAG),
++		 readl(btif->rx.base + DMA_VFF_VALID) & DMA_PTR_MASK,
++		 readl(btif->rx.base + DMA_VFF_LEFT) & DMA_PTR_MASK,
++		 readl(btif->rx.base + DMA_VFF_WPT),
++		 readl(btif->rx.base + DMA_VFF_RPT));
++}
++EXPORT_SYMBOL_GPL(mt8163_btif_dump_state);
++
+ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ {
+ 	struct mt8163_btif_dma *tx;
+diff --git a/include/linux/mt8163-btif.h b/include/linux/mt8163-btif.h
+index 6f4758bd6..d896ee191 100644
+--- a/include/linux/mt8163-btif.h
++++ b/include/linux/mt8163-btif.h
+@@ -25,6 +25,7 @@ struct mt8163_btif_client {
+ struct mt8163_btif *mt8163_btif_get(struct device *dev);
+ int mt8163_btif_start(struct mt8163_btif *btif);
+ void mt8163_btif_stop(struct mt8163_btif *btif);
++void mt8163_btif_dump_state(struct mt8163_btif *btif, const char *tag);
+ int mt8163_btif_register_client(struct mt8163_btif *btif,
+ 				const struct mt8163_btif_client *client);
+ void mt8163_btif_unregister_client(struct mt8163_btif *btif,

@@ -133,6 +133,7 @@ class Base(unittest.TestCase):
         self.guard = os.path.join(d, "run", "wifi-trial.active")
         self.needed = os.path.join(d, "run", "wifi-restart-needed")
         self.trial_restart = os.path.join(d, "run", "wifi-trial.restart")
+        self.antenna_trial = os.path.join(d, "run", "biscuit-antenna.trial")
         self.setup_lock = os.path.join(d, "run", "biscuit-setup.lock")
         self.reboot_flag = os.path.join(d, "pkg", "reboot-required")
         self.log = os.path.join(d, "log", "wifi-start.log")
@@ -161,6 +162,7 @@ class Base(unittest.TestCase):
             "WIFI_TRIAL_RESULT": self.result,
             "WIFI_RESTART_NEEDED": self.needed,
             "WIFI_TRIAL_RESTART": self.trial_restart,
+            "ANTENNA_TRIAL": self.antenna_trial,
             "SETUP_LOCK": self.setup_lock,
             "SETUP_SCRIPT": self.setup_script,
             "WLAN_DHCP": os.path.join(bin_, "biscuit-wlan-dhcp"),
@@ -426,6 +428,28 @@ class Refusals(Base):
         self.home(live=False)
         os.chmod(self.setup_script, 0o644)
         self.check("no_restart")
+
+    def test_antenna_trial(self):
+        # biscuit-antenna try: no Wi-Fi change until keep, revert or its end.
+        self.home()
+        with open(self.antenna_trial, "w") as f:
+            f.write("id=100.42\nchoice=b\nprevious=a\ndeadline=190\n")
+        r = self.check("antenna", contains="Confirm or undo the antenna change first.")
+        self.assertEqual(r["message"], self.n.REFUSALS["antenna"])
+
+    def test_antenna_trial_on_the_restart_path(self):
+        self.home(live=False)
+        Path(self.antenna_trial).touch()
+        self.check("antenna")
+
+    def test_no_antenna_trial(self):
+        self.home()
+        self.assertIsNone(self.n.wifi_change_refusal("live"))
+        Path(self.antenna_trial).touch()
+        self.assertEqual(self.n.wifi_change_refusal("live")["code"], "antenna")
+        # Kept or undone: the file goes, and so does the refusal.
+        os.unlink(self.antenna_trial)
+        self.assertIsNone(self.n.wifi_change_refusal("live"))
 
     def test_refused_before_the_question(self):
         # The restart path, unconfirmed, and set-up running: the refusal, not
@@ -1261,6 +1285,10 @@ class PlainRefusals(Base):
         Path(self.trial_restart).touch()
         r = self.refused("trial", "about to restart once more")
         self.assertEqual(r["message"], self.n.REFUSALS["trial_restart"])
+
+    def test_antenna_trial(self):
+        Path(self.antenna_trial).touch()
+        self.refused("antenna", "Confirm or undo the antenna change first.")
 
 
 class LiveReview(Base):

@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:41 +0000
+Subject: [PATCH] mt8163 i2s1 con3 and 24bit at start
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0049-mt8163-i2s1-con3-and-24bit-at-start.patch (kernel r243)
+---
+ sound/soc/mediatek/mt8163/mt8163-dai-i2s.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/sound/soc/mediatek/mt8163/mt8163-dai-i2s.c b/sound/soc/mediatek/mt8163/mt8163-dai-i2s.c
+index 930065cf0..45e3463dc 100644
+--- a/sound/soc/mediatek/mt8163/mt8163-dai-i2s.c
++++ b/sound/soc/mediatek/mt8163/mt8163-dai-i2s.c
+@@ -636,6 +636,23 @@ static int mtk_i2s_master_config(struct mtk_base_afe *afe,
+ 		ret = mt8163_enable_dl_src(afe, rate);
+ 		if (ret)
+ 			return ret;
++
++		/*
++		 * Stock keeps the second output serialiser running alongside
++		 * CON1 and drives O03/O04 as 16-bit. Program both here, before
++		 * the CON1 enable edge below, since the block latches its
++		 * configuration when it is enabled.
++		 */
++		ret = regmap_update_bits(afe->regmap, AFE_CONN_24BIT,
++					 GENMASK(4, 3), 0);
++		if (ret)
++			return ret;
++
++		ret = regmap_write(afe->regmap, AFE_I2S_CON3,
++				   val | BIT(AFE_I2S_M_I2S_EN_SHIFT) |
++				   AFE_I2S_M_I2S_WLEN);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	ret = regmap_update_bits(afe->regmap, i2s_priv->con_reg, mask, val);

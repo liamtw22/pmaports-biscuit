@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:49 +0000
+Subject: [PATCH] mt8163 biscuit consys node
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0057-mt8163-biscuit-consys-node.patch (kernel r243)
+---
+ .../dts/mediatek/mt8163-amazon-biscuit.dts    | 21 +++++++++++++++++++
+ 1 file changed, 21 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index a3799068d..65eca06c0 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -629,3 +629,24 @@
+ &mt6323_vcn28_reg {
+ 	regulator-always-on;
+ };
++
++&{/soc} {
++	/*
++	 * The Wi-Fi and Bluetooth radios live on the die, not on a bus, so
++	 * mainline has no node for them and nothing would ever probe. This
++	 * describes only what the block needs to be powered and identified:
++	 * the CONN_MCU_CONFIG window, the CONN power domain (which carries
++	 * the bus-protection handshake), the connectivity processor reset,
++	 * and the three PMIC rails the vendor tree brings up alongside them.
++	 */
++	consys: consys@18070000 {
++		compatible = "mediatek,mt8163-consys";
++		reg = <0 0x18070000 0 0x200>;
++		power-domains = <&spm MT8163_POWER_DOMAIN_CONN>;
++		resets = <&watchdog MT8163_TOPRGU_CONN_MCU_RST>;
++		reset-names = "connsys-cpu";
++		vcn18-supply = <&mt6323_vcn18_reg>;
++		vcn28-supply = <&mt6323_vcn28_reg>;
++		vcn33-supply = <&mt6323_vcn33_bt_reg>;
++	};
++};

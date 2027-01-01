@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:38 +0000
+Subject: [PATCH] mt8163 stp log rf calibration event
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0109-mt8163-stp-log-rf-calibration-event.patch (kernel r243)
+[k245: the RF calibration event is logged at info level, not as a
+ warning: it is the one line per boot that shows calibration ran, not a
+ fault.]
+---
+ drivers/bluetooth/hci_mt8163_stp.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_mt8163_stp.c b/drivers/bluetooth/hci_mt8163_stp.c
+index da755c22f..1f28ffa43 100644
+--- a/drivers/bluetooth/hci_mt8163_stp.c
++++ b/drivers/bluetooth/hci_mt8163_stp.c
+@@ -1263,6 +1263,17 @@ static int mt8163_stp_bootstrap(struct mt8163_stp *stp)
+ 				       sizeof(wmt_rf_calibration_evt));
+ 	if (ret)
+ 		return dev_err_probe(stp->dev, ret, "WMT RF calibration failed\n");
++
++	/*
++	 * Log the raw event. Stock ignores its payload and so do we (the mask
++	 * above only enforces the header and length), but the returned values
++	 * have never been looked at - and the firmware aborts at a fixed
++	 * address on some boots. Record it per boot so clean and failing boots
++	 * can be correlated. Acceptance logic is deliberately unchanged.
++	 */
++	dev_info(stp->dev, "WMT RF calibration event: %*ph (len %zu)\n",
++		 (int)min_t(size_t, stp->wmt_rx_len, sizeof(stp->wmt_rx)),
++		 stp->wmt_rx, stp->wmt_rx_len);
+ 	dev_warn(stp->dev, "WMT RF calibration completed\n");
+ 
+ 	mt8163_consys_bt_paldo_set(stp->consys_dev, false);

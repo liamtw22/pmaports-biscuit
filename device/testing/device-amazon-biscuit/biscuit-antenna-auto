@@ -1,0 +1,603 @@
+#!/bin/sh
+# biscuit-antenna-auto: chooses between the Echo's two Wi-Fi antennas by the
+# signal of the link. busybox ash; runs as root.
+#
+# Runs only while the setting is "auto", the default. biscuit-antenna starts
+# it, detached, from apply (each start of the Echo), "set auto" and the end of
+# a trial, with Antenna A selected, and ends it before anything else moves the
+# switch. This file only judges: the switch is moved by "biscuit-antenna pick
+# a|b", and nothing here touches the lines or saves the setting.
+#
+# The rules, and why:
+# - The other antenna can only be measured by switching to it, so it is looked
+#   at only when the link is weak (WEAK) or has clearly got worse (WORSE), and
+#   only while nobody uses the Echo: no music or other sound, call, voice
+#   request, timer or alarm on the ring, update, Wi-Fi change, or more than
+#   IDLE_RATE bytes a second over Wi-Fi. A look is about half a minute; one of
+#   these starting meanwhile ends it at once.
+# - The driver answers with the same reading for five seconds
+#   (CFG_LINK_QUALITY_VALID_PERIOD), and readings of one antenna at one spot
+#   drift by 1 to 3 dB. So READS readings, READ_GAP seconds apart, and their
+#   median, on both antennas; a change needs GAIN dB. The antenna in use counts
+#   with the better of that and its last WINDOW minutes, so that a dip just
+#   before the look is not taken for the other one's gain.
+# - One look can mislead: on 14 Nov 2026 Antenna B read -71 dBm in one run and
+#   -63 a minute later, at the same spot. So a change is watched for CONFIRM_S
+#   seconds and undone unless KEEP_GAIN dB of it are left.
+# - After each look the next one waits, WAIT_FIRST and then twice as long each
+#   time up to WAIT_MOST: no switching to and fro. A strong signal in between
+#   (STRONG: the Echo or the router has moved) starts the waits over.
+# - The link, or the router's answer to a ping when it gave one before, lost
+#   after a switch: back at once. 5 GHz on Antenna B has been seen to lose the
+#   Wi-Fi until a restart. The loss is counted in LOST_FILE, written before the
+#   switch, so that a restart or crash in the middle counts too. After
+#   LOST_LIMIT losses with no DAY on Antenna B without one between them it
+#   stops, on Antenna A and over restarts too, until the setting is chosen
+#   again. (A link lost on Antenna A, looked at from B, only waits longer: a
+#   start is made on A in any case.)
+# - Antenna B left alone without a link for DOWN_BACK seconds: back to A (a
+#   router that restarts is usually back sooner).
+#
+# Its state is in STATUS for "biscuit-antenna status"; what it did goes to the
+# Wi-Fi log. Neither ever holds a network's name or an address.
+
+umask 022
+
+HELPER=/usr/libexec/biscuit-antenna
+STATUS=/run/biscuit-antenna.auto
+LOST_FILE=/opt/persist/antenna.auto
+LOG=/var/log/wifi-start.log
+UPTIME=/proc/uptime
+IFACE=wlan0
+NET=/sys/class/net/wlan0/statistics
+RING=/run/biscuit-ring/state
+CALL=/run/biscuit-btcall/call
+PACKAGES=/run/biscuit-packages/status
+
+# dBm.
+WEAK=-70
+STRONG=-60
+# "Got worse": this many dB below the best since the last look, and not above
+# WORSE_AT.
+WORSE=10
+WORSE_AT=-64
+# dB: to change, to keep the change, and so much worse that a look ends early.
+GAIN=6
+KEEP_GAIN=3
+POOR=10
+# Seconds.
+FIRST_LOOK=600
+POLL=60
+WINDOW=5
+READS=4
+READ_GAP=6
+SETTLE=8
+TICK=2
+LOOK_MOST=90
+CONFIRM_S=300
+CONFIRM_TICK=5
+CONFIRM_READS=20
+WAIT_FIRST=3600
+WAIT_MOST=43200
+WAIT_LOST=21600
+# After a look that something in use ended or put off.
+WAIT_USE=600
+DOWN_BACK=300
+BACK_WAIT=30
+JOIN_WAIT=60
+DAY=86400
+CALL_FRESH=60
+# Bytes a second, both directions: downloads, files and streams. (Music is
+# told by its sound.)
+IDLE_RATE=8000
+LOST_LIMIT=3
+
+up_s() {
+	UP=0
+	{ read -r UP _rest < "$UPTIME"; } 2>/dev/null
+	UP=${UP%%.*}
+	case "$UP" in
+	""|*[!0-9]*) UP=0 ;;
+	esac
+}
+
+log() {
+	{ echo "$(date '+%H:%M:%S') antenna auto: $*" >> "$LOG"; } 2>/dev/null
+}
+
+nap() { sleep "$1" >/dev/null 2>&1; }
+
+# This boot's record for status, rewritten when something in it has changed.
+STATE=watching
+ANT=a
+SIGNAL=""
+HOLD=none
+LOOKS=0
+CHANGES=0
+RESULT=none
+RESULT_AT=0
+NEXT_AT=0
+LOST=0
+_written=""
+publish() {
+	_now="state=$STATE
+antenna=$ANT
+signal=$SIGNAL
+hold=$HOLD
+looks=$LOOKS
+changes=$CHANGES
+result=$RESULT
+result_at=$RESULT_AT
+next_at=$NEXT_AT
+lost=$LOST"
+	[ "$_now" = "$_written" ] && return 0
+	{ printf '%s\n' "$_now" > "$STATUS.tmp"; } 2>/dev/null &&
+		mv -f "$STATUS.tmp" "$STATUS" >/dev/null 2>&1 && _written=$_now
+}
+state() { STATE=$1; publish; }
+result() { RESULT=$1; up_s; RESULT_AT=$UP; }
+
+# --- the losses counted -------------------------------------------------------
+save_lost() { # NUMBER
+	if [ "$1" -eq 0 ]; then
+		[ -e "$LOST_FILE" ] || return 0
+		rm -f "$LOST_FILE" >/dev/null 2>&1
+	else
+		{ printf 'lost=%s\n' "$1" > "$LOST_FILE.tmp"; } 2>/dev/null || return 1
+		mv -f "$LOST_FILE.tmp" "$LOST_FILE" >/dev/null 2>&1 || return 1
+	fi
+	sync >/dev/null 2>&1
+	return 0
+}
+read_lost() {
+	LOST=0
+	_l=""
+	[ -r "$LOST_FILE" ] && { read -r _l < "$LOST_FILE"; } 2>/dev/null
+	case "$_l" in
+	lost=[1-9]) LOST=${_l#lost=} ;;
+	esac
+}
+# One counted before a switch; taken back when the link outlives it.
+OPEN=no
+open_lost() { save_lost $((LOST + 1)) && OPEN=yes; }
+close_lost() {
+	[ "$OPEN" = yes ] || return 0
+	OPEN=no
+	save_lost "$LOST"
+}
+keep_lost() {
+	LOST=$((LOST + 1))
+	[ "$OPEN" = yes ] || save_lost "$LOST"
+	OPEN=no
+}
+# Ended by the helper, or by the Echo going down: no loss of the link.
+trap 'close_lost; exit 0' TERM INT HUP
+
+# --- what is measured ---------------------------------------------------------
+# UPLINK yes|no; AP, the access point (compared only, never written anywhere);
+# SIG, the signal in dBm.
+link() {
+	UPLINK=no
+	AP=""
+	SIG=""
+	_o=$(timeout 5 iw dev "$IFACE" link 2>/dev/null)
+	while read -r _a _b _c _r; do
+		case "$_a $_b" in
+		"Connected to") AP=$_c ;;
+		"signal: "*) SIG=$_b ;;
+		esac
+	done <<EOF
+$_o
+EOF
+	case "$SIG" in
+	-[1-9][0-9]|-1[01][0-9]) ;;
+	*) SIG="" ;;
+	esac
+	[ -n "$AP" ] && [ -n "$SIG" ] && UPLINK=yes
+}
+
+# MEDIAN of the numbers given (of an even count, the lower of the two in the
+# middle).
+median() {
+	_half=$((($# + 1) / 2))
+	MEDIAN=""
+	for _x in "$@"; do
+		_lt=0
+		_le=0
+		for _y in "$@"; do
+			[ "$_y" -lt "$_x" ] && _lt=$((_lt + 1))
+			[ "$_y" -le "$_x" ] && _le=$((_le + 1))
+		done
+		if [ "$_lt" -lt "$_half" ] && [ "$_le" -ge "$_half" ]; then
+			MEDIAN=$_x
+			return 0
+		fi
+	done
+	return 1
+}
+
+# LIST with SIG added, its last $1 numbers kept; COUNT of them.
+add_reading() { # MOST
+	LIST="$LIST $SIG"
+	COUNT=$((COUNT + 1))
+	if [ "$COUNT" -gt "$1" ]; then
+		LIST=${LIST# }
+		LIST=" ${LIST#* }"
+		COUNT=$1
+	fi
+}
+
+# The router, when it answers a ping now; else empty, and only the link counts.
+find_router() {
+	ROUTER=""
+	_d=""; _v=""; _g=""
+	read -r _d _v _g _r <<EOF
+$(timeout 5 ip -4 route show default dev "$IFACE" 2>/dev/null)
+EOF
+	[ "$_v" = via ] && [ -n "$_g" ] || return 0
+	ROUTER=$_g
+	router_answers || router_answers || ROUTER=""
+}
+router_answers() { timeout 3 ping -c 1 -W 1 "$ROUTER" >/dev/null 2>&1; }
+
+bytes() {
+	_rx=0
+	_tx=0
+	{ read -r _rx < "$NET/rx_bytes"; } 2>/dev/null
+	{ read -r _tx < "$NET/tx_bytes"; } 2>/dev/null
+	BYTES=$((_rx + _tx))
+}
+
+# True while someone or something uses the Echo; HOLD says what. What cannot
+# be read counts as in use.
+in_use() {
+	HOLD=wifi
+	"$HELPER" wifi-busy </dev/null >/dev/null 2>&1 && return 0
+	HOLD=update
+	grep -q '^state=running' "$PACKAGES" 2>/dev/null && return 0
+	# biscuit-btcall rewrites the file every few seconds during a call.
+	HOLD=call
+	if [ -e "$CALL" ]; then
+		_m=$(stat -c %Y "$CALL" 2>/dev/null)
+		_n=$(date +%s)
+		[ $((_n - ${_m:-$_n})) -le "$CALL_FRESH" ] && return 0
+	fi
+	# Layer 2 and up: timers, alarms, set-up, the assistant, the volume. Below:
+	# mute, errors and the resting ring, and music, which the sound tells.
+	HOLD=ring
+	grep -qE '"layer": ([2-9]|[1-9][0-9])' "$RING" 2>/dev/null && return 0
+	HOLD=unknown
+	_o=$(XDG_RUNTIME_DIR=/run/pipewire PULSE_RUNTIME_PATH=/run/pipewire/pulse LC_ALL=C \
+		timeout 5 pactl list sink-inputs 2>/dev/null </dev/null) || return 0
+	HOLD=sound
+	case "$_o" in
+	*"Corked: no"*) return 0 ;;
+	esac
+	HOLD=none
+	return 1
+}
+
+# --- the switch ---------------------------------------------------------------
+pick() { "$HELPER" pick "$1" </dev/null >/dev/null 2>&1; }
+
+# Back to the antenna that worked; three tries.
+go_back() { # ANTENNA
+	ANT=$1
+	pick "$1" && return 0
+	nap 1
+	pick "$1" && return 0
+	nap 1
+	pick "$1" && return 0
+	log "could not select Antenna $1 again"
+	return 1
+}
+
+# True once the link (and the router) is there, waiting up to SECONDS.
+wait_link() { # SECONDS
+	up_s
+	_until=$((UP + $1))
+	while :; do
+		nap "$TICK"
+		link
+		if [ "$UPLINK" = yes ] && { [ -z "$ROUTER" ] || router_answers; }; then
+			return 0
+		fi
+		up_s
+		[ "$UP" -ge "$_until" ] && return 1
+	done
+}
+
+wait_next() { # SECONDS
+	up_s
+	NEXT_AT=$((UP + $1))
+}
+# After a finished look: the wait, twice as long the next time.
+schedule() {
+	wait_next "$WAIT"
+	WAIT=$((WAIT * 2))
+	[ "$WAIT" -le "$WAIT_MOST" ] || WAIT=$WAIT_MOST
+}
+fresh() {
+	LIST=""
+	COUNT=0
+	BEST=""
+	DOWN_AT=""
+}
+
+# The link was lost on the other antenna: back to BACK, counted.
+lost() { # BACK WHERE
+	log "the link was lost on Antenna $ANT ($2); back to Antenna $1"
+	_on=$ANT
+	go_back "$1"
+	if [ "$_on" = b ]; then keep_lost; else close_lost; fi
+	result lost
+	if wait_link "$BACK_WAIT"; then
+		log "the link is back on Antenna $1"
+	else
+		timeout 5 wpa_cli -i "$IFACE" reassociate >/dev/null 2>&1
+		if wait_link "$JOIN_WAIT"; then
+			log "the link is back on Antenna $1, after it was joined again"
+		else
+			log "the link did not come back on Antenna $1"
+		fi
+	fi
+	schedule
+	[ "$NEXT_AT" -ge $((RESULT_AT + WAIT_LOST)) ] || NEXT_AT=$((RESULT_AT + WAIT_LOST))
+	fresh
+	stop_if_lost
+}
+
+stop_if_lost() {
+	[ "$LOST" -ge "$LOST_LIMIT" ] || return 0
+	log "stopped: the link was lost $LOST times; Antenna $ANT stays until the setting is chosen again"
+	HOLD=none
+	state stopped
+	exit 0
+}
+
+# One look at the other antenna, from the antenna in use, ANT; MEDIAN is that
+# of its last WINDOW readings.
+look() {
+	HOME_ANT=$ANT
+	_usual=$MEDIAN
+	case "$ANT" in a) OTHER=b ;; *) OTHER=a ;; esac
+	_ap=$AP
+	fresh
+	bytes
+	_bytes=$BYTES
+	up_s
+	_from=$UP
+	while [ "$COUNT" -lt "$READS" ]; do
+		nap "$READ_GAP"
+		link
+		if [ "$UPLINK" != yes ] || [ "$AP" != "$_ap" ]; then
+			# The link itself is moving: nothing to compare with.
+			fresh
+			wait_next "$WAIT_USE"
+			return
+		fi
+		add_reading "$READS"
+	done
+	bytes
+	up_s
+	_rate=0
+	[ "$UP" -gt "$_from" ] && _rate=$(((BYTES - _bytes) / (UP - _from)))
+	median $LIST
+	BASE=$MEDIAN
+	[ "$BASE" -ge "$_usual" ] || BASE=$_usual
+	fresh
+	if [ "$_rate" -gt "$IDLE_RATE" ]; then
+		HOLD=traffic
+		wait_next "$WAIT_USE"
+		return
+	fi
+	[ "$BASE" -lt "$STRONG" ] || return
+	find_router
+	in_use && return
+	if ! open_lost; then
+		log "not switched: $LOST_FILE could not be written"
+		schedule
+		return
+	fi
+	LOOKS=$((LOOKS + 1))
+	state checking
+	if ! pick "$OTHER"; then
+		go_back "$HOME_ANT"
+		close_lost
+		log "Antenna $OTHER could not be selected"
+		result failed
+		schedule
+		return
+	fi
+	ANT=$OTHER
+	measure
+	case "$END" in
+	lost) lost "$HOME_ANT" "while it was compared"; return ;;
+	in_use)
+		go_back "$HOME_ANT"
+		close_lost
+		result in_use
+		wait_next "$WAIT_USE"
+		return ;;
+	moved)
+		go_back "$HOME_ANT"
+		close_lost
+		log "Antenna $OTHER joined another access point; not compared, Antenna $HOME_ANT stays"
+		result no_gain
+		schedule
+		return ;;
+	esac
+	if [ $((GOT - BASE)) -lt "$GAIN" ]; then
+		go_back "$HOME_ANT"
+		close_lost
+		log "Antenna $HOME_ANT $BASE dBm, Antenna $OTHER $GOT dBm: Antenna $HOME_ANT stays"
+		result no_gain
+		schedule
+		return
+	fi
+	log "Antenna $HOME_ANT $BASE dBm, Antenna $OTHER $GOT dBm: changed to Antenna $OTHER"
+	state confirming
+	confirm
+}
+
+# The readings on the other antenna. END done|lost|in_use|moved, GOT the
+# median.
+measure() {
+	fresh
+	GOT=""
+	_bad=0
+	_miss=0
+	up_s
+	_start=$UP
+	_due=$((UP + SETTLE))
+	while :; do
+		nap "$TICK"
+		link
+		up_s
+		if [ "$UPLINK" != yes ]; then
+			_bad=$((_bad + 1))
+			END=lost
+			[ "$_bad" -ge 2 ] && return
+		else
+			_bad=0
+			END=moved
+			[ "$AP" = "$_ap" ] || return
+			if [ -n "$ROUTER" ]; then
+				_miss=$((_miss + 1))
+				router_answers && _miss=0
+				END=lost
+				[ "$_miss" -ge 3 ] && return
+			fi
+			END=in_use
+			in_use && return
+			if [ "$UP" -ge "$_due" ]; then
+				_due=$((UP + READ_GAP))
+				add_reading "$READS"
+				median $LIST
+				GOT=$MEDIAN
+				END=done
+				[ "$COUNT" -ge "$READS" ] && return
+				# Far worse, twice: no need to stay on it.
+				[ "$COUNT" -eq 2 ] && [ "$SIG" -le $((BASE - POOR)) ] &&
+					[ "$GOT" -le $((BASE - POOR)) ] && return
+			fi
+		fi
+		# (Commands that hang: no answer is no link.)
+		END=lost
+		[ $((UP - _start)) -lt "$LOOK_MOST" ] || return
+	done
+}
+
+# The first CONFIRM_S seconds after a change. A change that did not last is
+# undone, but not while the Echo is in use.
+confirm() {
+	CHANGES=$((CHANGES + 1))
+	result changed
+	publish
+	fresh
+	_bad=0
+	_miss=0
+	up_s
+	_until=$((UP + CONFIRM_S))
+	_due=$UP
+	while :; do
+		nap "$CONFIRM_TICK"
+		link
+		up_s
+		if [ "$UPLINK" != yes ]; then
+			_bad=$((_bad + 1))
+		else
+			_bad=0
+			if [ -n "$ROUTER" ]; then
+				_miss=$((_miss + 1))
+				router_answers && _miss=0
+			fi
+			if [ "$UP" -ge "$_due" ]; then
+				_due=$((UP + READ_GAP))
+				add_reading "$CONFIRM_READS"
+			fi
+		fi
+		if [ "$_bad" -ge 3 ] || [ "$_miss" -ge 3 ]; then
+			lost "$HOME_ANT" "soon after the change"
+			return
+		fi
+		[ "$UP" -ge "$_until" ] && [ "$COUNT" -ge "$CONFIRM_READS" ] || continue
+		median $LIST
+		if [ $((MEDIAN - BASE)) -ge "$KEEP_GAIN" ]; then
+			log "Antenna $ANT stays: $MEDIAN dBm after $((CONFIRM_S / 60)) minutes"
+			close_lost
+			HELD_AT=$UP
+			break
+		fi
+		in_use && { publish; continue; }
+		log "Antenna $ANT did not stay better ($MEDIAN dBm); back to Antenna $HOME_ANT"
+		go_back "$HOME_ANT"
+		close_lost
+		result undone
+		break
+	done
+	schedule
+	fresh
+}
+
+# --- the watch ----------------------------------------------------------------
+ROUTER=""
+WAIT=$WAIT_FIRST
+HELD_AT=0
+LAST_AP=""
+fresh
+read_lost
+NEXT_AT=$FIRST_LOOK
+if [ "$LOST" -ge "$LOST_LIMIT" ]; then
+	log "stopped at an earlier start: the link was lost $LOST times; Antenna $ANT stays until the setting is chosen again"
+	state stopped
+	exit 0
+fi
+publish
+
+while :; do
+	nap "$POLL"
+	link
+	up_s
+	STATE=watching
+	HOLD=none
+	SIGNAL=$SIG
+	if [ "$UPLINK" != yes ]; then
+		LIST=""
+		COUNT=0
+		[ -n "$DOWN_AT" ] || DOWN_AT=$UP
+		if [ "$ANT" = b ] && [ $((UP - DOWN_AT)) -ge "$DOWN_BACK" ]; then
+			ROUTER=""
+			lost a "no link for $((DOWN_BACK / 60)) minutes"
+		fi
+		publish
+		continue
+	fi
+	DOWN_AT=""
+	if [ "$AP" != "$LAST_AP" ]; then
+		LAST_AP=$AP
+		fresh
+	fi
+	if [ "$ANT" = b ] && [ "$LOST" -gt 0 ] && [ $((UP - HELD_AT)) -ge "$DAY" ]; then
+		LOST=0
+		save_lost 0
+	fi
+	add_reading "$WINDOW"
+	if [ "$COUNT" -ge "$WINDOW" ]; then
+		median $LIST
+		[ -n "$BEST" ] && [ "$BEST" -ge "$MEDIAN" ] || BEST=$MEDIAN
+		if [ "$MEDIAN" -ge "$STRONG" ]; then
+			WAIT=$WAIT_FIRST
+			[ "$NEXT_AT" -le $((UP + WAIT)) ] || NEXT_AT=$((UP + WAIT))
+		fi
+		if [ "$UP" -ge "$NEXT_AT" ] &&
+			{ [ "$MEDIAN" -le "$WEAK" ] ||
+				{ [ "$MEDIAN" -le $((BEST - WORSE)) ] && [ "$MEDIAN" -le "$WORSE_AT" ]; }; } &&
+			! in_use; then
+			look
+			STATE=watching
+			LAST_AP=""
+		fi
+	fi
+	publish
+done

@@ -53,39 +53,23 @@
         {
           "name": "Linux Voice Assistant",
           "url": "https://github.com/OHF-Voice/linux-voice-assistant",
-          "version": "commit b0c53c4",
+          "version": "v2.2.1",
           "license": "Apache-2.0"
         },
         {
           "name": "microWakeWord (pymicro-wakeword)",
           "url": "https://github.com/OHF-Voice/pymicro-wakeword",
-          "version": "2.4.1",
+          "version": "2.5.0",
           "license": "Apache-2.0"
         },
         {
           "name": "TensorFlow Lite",
           "url": "https://github.com/tensorflow/tensorflow",
-          "version": "2.17, built for aarch64 musl",
+          "version": "2.22, built for aarch64 musl",
           "license": "Apache-2.0"
         }
       ],
       "changes": [
-        {
-          "file": "biscuit-lva-processed-mic-profile.patch.txt",
-          "why": "Uses the device's own microphone processing instead of adding LVA's on top"
-        },
-        {
-          "file": "biscuit-lva-wake-agc-direct-input.patch.txt",
-          "why": "Level control for the wake word only"
-        },
-        {
-          "file": "biscuit-lva-entity-master-volume.patch.txt",
-          "why": "One master volume: the device's, with the players left at full"
-        },
-        {
-          "file": "biscuit-lva-quiet-broadcast-warning.patch.txt",
-          "why": "Quietens a warning that fills the log"
-        },
         {
           "file": "lva-src/peripheral_api.py",
           "why": "Light ring, buttons and settings for Home Assistant"
@@ -96,15 +80,23 @@
         },
         {
           "file": "lva-src/__main__.py",
-          "why": "Our options, and no network-facing control port"
+          "why": "Our options, the device's own microphone processing, level control for the wake word only, and no network-facing control port"
         },
         {
           "file": "lva-src/satellite.py",
-          "why": "Barge-in, ducking and timers on this hardware"
+          "why": "Barge-in, ducking and timers on this hardware, and only Home Assistant may command it"
         },
         {
           "file": "lva-src/entity.py",
-          "why": "Home Assistant entities for the device"
+          "why": "Home Assistant entities for the device, with one master volume: the device's, with the players left at full"
+        },
+        {
+          "file": "lva-src/models.py",
+          "why": "Settings for the microphone processing and the device's entities, saved safely"
+        },
+        {
+          "file": "lva-src/api_server.py",
+          "why": "Limits what a stranger on the network can do to Home Assistant's connection"
         },
         {
           "file": "lva-src/qualification_v1.py",
@@ -147,13 +139,13 @@
         {
           "name": "sendspin-cli",
           "url": "https://github.com/Sendspin/sendspin-cli",
-          "version": "commit 22b9ff3",
+          "version": "9.1.0 (commit b4ea194)",
           "license": "Apache-2.0"
         },
         {
           "name": "aiosendspin",
           "url": "https://pypi.org/project/aiosendspin/",
-          "version": "6.0.5",
+          "version": "10.2.2",
           "license": "Apache-2.0"
         }
       ],
@@ -167,12 +159,20 @@
           "why": "Asks Music Assistant for the spectrum and track colours"
         },
         {
-          "file": "sendspin-media-commands.diff",
-          "why": "Accepts the seek commands Music Assistant sends; without it every status message was rejected"
-        },
-        {
           "file": "sendspin-client-visualizer.diff",
           "why": "Starts the visualiser when the speaker connects out to Music Assistant"
+        },
+        {
+          "file": "sendspin-starved-silence.diff",
+          "why": "Plays silence, not a repeated click, when the stream from Music Assistant stalls"
+        },
+        {
+          "file": "sendspin-volume-feedback.diff",
+          "why": "Tells Music Assistant when the volume is changed on the Echo itself"
+        },
+        {
+          "file": "sendspin-stop-fade.diff",
+          "why": "Fades the sound in and out at the edges of a stream instead of clicking"
         }
       ],
       "name": "sendspin"
@@ -235,7 +235,8 @@
         "bluealsa",
         "biscuit-btaudio",
         "biscuit-btid",
-        "biscuit-btring"
+        "biscuit-btring",
+        "biscuit-btvolume"
       ],
       "processes": [
         "bluealsa-aplay"

@@ -21,7 +21,8 @@ project's [GitHub releases](https://github.com/liamtw22/pmaports-biscuit/release
 | `amazon-biscuit-boot-repair.zip` | Makes an installed Echo start again after an update stopped it, keeping its settings |
 
 - **vX.Y** is the release, for example `v1.0`. The settings page shows it as
-  **Device software**, with the build number beside it (`6-r295` for v1.0).
+  **Version** (About and Updates); the build number is on Updates, under
+  "Build, kernel and boot image" (`6-r295` for v1.0).
 - The tools have no number in their names: use the ones from the same
   release as the install zip. Each tool still has its own version, which
   changes only when that zip changes, so a release can carry the same tools as
@@ -313,28 +314,58 @@ Boot TWRP (hold **Volume Up** while plugging in). On postmarketOS's layout TWRP 
 no `/sdcard`, so the backup goes to `/tmp`:
 
 ```
-adb push biscuit-backup/<serial> /tmp/biscuit-backup/<serial>
+adb shell mkdir -p /tmp/biscuit-backup
+adb push biscuit-backup/<serial> /tmp/biscuit-backup/
 adb push amazon-biscuit-restore.zip /tmp/
 adb shell twrp install /tmp/amazon-biscuit-restore.zip
 adb reboot
 ```
 
+The backup folder is pushed into `/tmp/biscuit-backup/`, which the first line
+makes. Pushing it straight to `/tmp/biscuit-backup/<serial>` works only once:
+when that folder is already there, from an earlier try, `adb push` puts the copy
+inside it, at `/tmp/biscuit-backup/<serial>/<serial>`.
+
 ## Going back to Fire OS: `amazon-biscuit-stock-restore`
 
-This puts back the stock partition table, and this Echo's own persist, boot and misc
-partitions. It then clears the space postmarketOS used. amonet and TWRP stay
-installed, so the Echo stays unlocked.
+This puts back this Echo's own persist, boot and misc partitions and clears the
+space postmarketOS used, then puts back the stock partition table. amonet and
+TWRP stay installed, so the Echo stays unlocked. It erases postmarketOS and all
+it keeps: settings, Wi-Fi, keys and Home Assistant pairing.
+
+**Not yet tested on an Echo.** This version of the zip (its first line says
+`amazon-biscuit-stock-restore 3`) has so far been run only against a stand-in
+disk on a computer, cut at each of its writes in turn.
 
 Boot TWRP (hold **Volume Up** while plugging in), then:
 
 ```
-adb push biscuit-backup/<serial> /tmp/biscuit-backup/<serial>
+adb shell mkdir -p /tmp/biscuit-backup
+adb push biscuit-backup/<serial> /tmp/biscuit-backup/
 adb push amazon-biscuit-stock-restore.zip /tmp/
 adb shell twrp install /tmp/amazon-biscuit-stock-restore.zip
 ```
 
-It takes about 3 minutes. Then install Fire OS 6 from Amazon's update file (see
-step 1). The zip prints these steps when it finishes:
+It takes about 3 minutes. **If it is cut** (the cable pulled, TWRP restarted),
+boot TWRP again and run it again; a restart of TWRP empties `/tmp`, so push the
+backup and the zip again first. It writes the partition table last, so until
+it has finished the Echo still has postmarketOS's layout and the zip starts
+over; once it has, a run says `nothing is left for this zip to do` and changes
+nothing. The one exception is a cut in the moment between the two copies of
+the partition table: then a run says `Cannot read the partition table` (see
+"If something goes wrong" below). A stock-restore from before version 3 wrote
+the table first, so one of those that was cut leaves the stock layout over a
+restore half done. On the stock layout this zip compares persist, boot_a,
+boot_b and misc with the backup and, when all four match, reads system, cache
+and userdata to check that they are clear. It prints what it found and changes
+nothing, and it says `nothing is left for this zip to do` only when the Echo is
+exactly as a finished stock-restore leaves it. Otherwise, unless Fire OS has
+been installed since, install postmarketOS again (the steps under "Reinstalling
+postmarketOS" below, without its two stock-restore lines), and run this zip
+again.
+
+Then install Fire OS 6 from Amazon's update file (see step 1). The zip prints
+these steps when it finishes:
 
 ```
 adb reboot recovery
@@ -353,6 +384,19 @@ adb reboot
 - The update goes to `/tmp`. Restarting TWRP empties `/tmp`, so the update is
   pushed again before the second install.
 - It is flashed twice because the Echo has two system slots.
+- **Fire OS itself is not in the backup.** The backup holds this Echo's own small
+  partitions; Fire OS comes from Amazon's update file, so keep a copy of it with
+  the backup. The update named in step 1 is 112,957,575 bytes and fits in TWRP's
+  `/tmp`; a Fire OS 5 update, about 397 MB, does not. If Amazon stops offering
+  the Fire OS 6 update and you have no copy, the stock-restore still puts back
+  the stock layout and this Echo's own partitions, but the Echo is left with
+  TWRP and empty system slots.
+- **Not yet confirmed on an Echo:** that `twrp wipe cache` and `twrp format data`
+  work on the partitions the stock-restore cleared, and that Fire OS 6 then
+  starts. Fire OS may expect room at the end of userdata for its encryption
+  data, which TWRP's format may not leave. If a step fails or Fire OS does not
+  start, boot TWRP again (amonet is still there) and open an issue with what
+  TWRP printed.
 
 ## Reinstalling postmarketOS
 
@@ -362,7 +406,8 @@ first, then install over it. After stock-restore TWRP has no `/sdcard`, and its
 `/tmp`, and the install zip is streamed from the computer with `adb sideload`:
 
 ```
-adb push biscuit-backup/<serial> /tmp/biscuit-backup/<serial>
+adb shell mkdir -p /tmp/biscuit-backup
+adb push biscuit-backup/<serial> /tmp/biscuit-backup/
 adb shell touch /tmp/biscuit-backup/<serial>/COPIED
 adb push amazon-biscuit-stock-restore.zip /tmp/
 adb shell twrp install /tmp/amazon-biscuit-stock-restore.zip
@@ -398,11 +443,18 @@ adb reboot
 - **`adb sideload` works too** (`adb shell twrp sideload`, then `adb sideload <zip>`).
   It reports success even when the zip stops with an error, so check its `.txt`
   file afterwards.
-- **If the install stops part-way**, the Echo can still reach TWRP. Run
-  `amazon-biscuit-stock-restore` to get back to the stock layout, then start again from
-  step 1's Fire OS 6 flash.
-- **If stock-restore refuses** with "not restoring over an unknown layout", the
-  partition table was left half-written. Do not try other zips; see below.
+- **If the install stops part-way**, the Echo can still reach TWRP. Until it
+  prints `Writing the partition table ...` it has changed nothing: run it again.
+  After that, a second run says `The partition table is already postmarketOS's`.
+  Run `amazon-biscuit-stock-restore`, then the install, as under "Reinstalling
+  postmarketOS". Fire OS 6 is not needed again: the install takes what it needs
+  from the backup.
+- **If stock-restore stops part-way**, run it again (see "Going back to Fire OS").
+- **If a zip says `Cannot read the partition table`** after an install or a
+  stock-restore was cut, the cut came between the two copies of the partition
+  table (a moment of milliseconds), and the copies now differ. No zip writes over
+  such a table. Do not try other zips; see below. The same goes for a
+  stock-restore that refuses with "not restoring over an unknown layout".
 
 ### Last resort: amonet's bootrom mode
 

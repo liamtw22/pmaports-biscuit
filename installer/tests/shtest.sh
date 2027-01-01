@@ -483,12 +483,24 @@ out=$( ( run_ob size 16777217 ) 2>&1 ); rc=$?
 [ $rc = 1 ] && echo "$out" | grep -q "larger than boot_a. Nothing was changed" &&
 	pass "install: a boot image larger than the slot stops before anything is written" || fail "install ob too big (rc=$rc): $out"
 
-# stock-restore's printed Fire OS steps: format data, the update from /tmp, pushed twice
+# stock-restore's printed Fire OS steps, run: format data, the update from
+# /tmp, pushed twice. They are disk-safe.sh's fireos_steps, which stock-restore
+# runs once it has finished. (disk-fixture.sh runs the whole zip against a
+# stand-in eMMC.)
 SR=$SRC/stock-restore/update-binary
-[ "$(grep -c 'adb push update-kindle-biscuit_<version>.bin /tmp/update.zip' $SR)" = 2 ] &&
-   [ "$(grep -c 'adb shell twrp install /tmp/update.zip' $SR)" = 2 ] &&
-   grep -q 'adb shell twrp format data' $SR && ! grep -q 'twrp wipe data' $SR && ! grep -q '/sdcard/update.zip' $SR &&
-	pass "stock-restore prints format data and /tmp pushes" || fail "stock-restore steps"
+out=$( ( . $SRC/common/disk-safe.sh; : > "$CONSOLE"; fireos_steps > /dev/null; cat "$CONSOLE" ) 2>&1 )
+[ "$(echo "$out" | grep -c '^  adb push update-kindle-biscuit_<version>.bin /tmp/update.zip$')" = 2 ] &&
+   [ "$(echo "$out" | grep -c '^  adb shell twrp install /tmp/update.zip$')" = 2 ] &&
+   echo "$out" | grep -q '^  adb shell twrp format data$' && ! echo "$out" | grep -q 'twrp wipe data' &&
+   ! echo "$out" | grep -q '/sdcard/update.zip' &&
+   [ "$(sed -n '/partitions are back\./,$p' $SR | grep -c '^fireos_steps$')" = 1 ] &&
+	pass "stock-restore prints format data and /tmp pushes" || fail "stock-restore steps: $out"
+# disk-safe.sh: in exactly the zips that source it.
+users=$(grep -l '^\. \$WORK/common/disk-safe\.sh$' $SRC/*/update-binary | sed "s|^$SRC/||; s|/update-binary$||" | sort | tr '\n' ' ')
+listed=$(sed -n 's/^DISK_SAFE = (\(.*\))$/\1/p' $SRC/build_zips.py | tr -d '",' | tr ' ' '\n' | grep . | sort | tr '\n' ' ')
+[ -n "$users" ] && [ "$users" = "$listed" ] &&
+	pass "build_zips.py puts disk-safe.sh in exactly the zips that source it ($users)" ||
+	fail "disk-safe.sh: sourced by '$users', put in '$listed'"
 
 # --- the boot repair zip ------------------------------------------------------------
 # The real update-binary, from its layout check to the end, against a fake

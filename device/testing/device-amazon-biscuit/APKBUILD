@@ -1,9 +1,8 @@
 # Reference: <https://postmarketos.org/devicepkg>
 maintainer="liamtw22 <31185529+liamtw22@users.noreply.github.com>"
 pkgname=device-amazon-biscuit
-pkgdesc="Amazon Echo Dot (2nd gen)"
 pkgver=6
-pkgrel=342
+pkgrel=368
 # The public release this build is: the name on the release page, the install
 # zip and the settings page. pkgrel is the build and keeps counting, because
 # apk orders upgrades by it and a release name like 1.0 would sort below the
@@ -12,7 +11,11 @@ pkgrel=342
 # given to another build (installer/zip/releases.json).
 # r296-r319 are skipped: the community fork's feed served r296-r311 with other
 # contents, and apk cannot tell two builds of one version apart.
-_release="v1.0.1"
+_release="v1.1"
+# After _release, which it names: the Updates page and Home Assistant read a
+# newer build's release from here, off the signed feed, before it is installed
+# (feed_release in biscuit-pkgjob.sh).
+pkgdesc="Amazon Echo Dot (2nd gen), release $_release"
 url="https://github.com/liamtw22/pmaports-biscuit"
 # Core is our own code (MIT) plus two vendored pieces that keep their own
 # licences: TweetNaCl-js (public domain, Unlicense) for the setup and settings
@@ -134,6 +137,7 @@ depends="
 	wpa_supplicant
 	wpa_supplicant-openrc
 	iw
+	libgpiod
 	chrony
 	chrony-openrc
 	openssh-keygen
@@ -159,7 +163,7 @@ depends="
 # speexdsp-dev: biscuit-call-dsp is a SpeexDSP echo canceller. It was absent
 # here and the package built anyway, because nothing built call-dsp from source
 # before - the shipped binary came from an ad-hoc script outside this APKBUILD.
-makedepends="devicepkg-dev alsa-lib-dev sbc-dev patch speexdsp-dev"
+makedepends="devicepkg-dev alsa-lib-dev sbc-dev patch speexdsp-dev python3"
 source="
 	deviceinfo
 	05-boot-rw.hook
@@ -182,9 +186,13 @@ source="
 	biscuit-btring.initd
 	biscuit-btaudio.sh
 	biscuit-btaudio.initd
+	biscuit-btvolume.py
+	biscuit-btvolume.initd
 	biscuit-setup.sh
 	biscuit-wlan-dhcp
 	biscuit-net-follow
+	biscuit-antenna
+	biscuit-antenna-auto
 	biscuit-earcon-map.py
 	biscuit-earcon
 	biscuit-earcon-args
@@ -197,7 +205,6 @@ source="
 	biscuit-btproxy-bluez.py
 	biscuit-btproxy-active.py
 	biscuit-btproxy.initd
-	biscuit-btproxy.avahi.service
 	btproxy/api_pb2.py
 	btproxy/api_options_pb2.py
 	btproxy/__init__.py
@@ -206,6 +213,8 @@ source="
 	biscuit-timesync.initd
 	50-biscuit-httpdate.conf
 	90-biscuit-audio-slew.conf
+	50-biscuit-time.sources
+	biscuit-time-nudge
 	biscuit-settings.initd
 	biscuit-btid.initd
 	biscuit-setup.initd
@@ -232,6 +241,7 @@ source="
 	biscuit-pkgjob.sh
 	biscuit-boot-update
 	pair-session.sh
+	biscuit-btlog-filter.awk
 	device-amazon-biscuit.post-install
 	device-amazon-biscuit.post-upgrade
 	device-amazon-biscuit.pre-upgrade
@@ -268,6 +278,7 @@ source="
 	biscuit-apk-cache-clean
 	biscuit-boot-sync
 	biscuit-logcap
+	biscuit-hwreport
 	biscuit-audio-clock.py
 	biscuit-audio-clock.initd
 	biscuit-audio-policy.py
@@ -290,16 +301,11 @@ source="
 	biscuit-sendspin-stream.sh
 	biscuit_sendspin_viz.py
 	sendspin-visualizer-roles.diff
-	sendspin-media-commands.diff
 	sendspin-client-visualizer.diff
+	sendspin-starved-silence.diff
+	sendspin-volume-feedback.diff
+	sendspin-stop-fade.diff
 	biscuit-sendspin-server.py
-	biscuit-lva-processed-mic-profile.patch.txt
-	biscuit-lva-wake-agc-direct-input.patch.txt
-	biscuit-peripheral-discovery.patch.txt
-	biscuit-peripheral-command-events.patch.txt
-	biscuit-lva-device-master-volume.patch.txt
-	biscuit-lva-entity-master-volume.patch.txt
-	biscuit-lva-quiet-broadcast-warning.patch.txt
 	lva-src/peripheral_api.py
 	lva-src/entity.py
 	lva-src/__main__.py
@@ -309,6 +315,11 @@ source="
 	lva-src/mpv_player.py
 	lva-src/libmpv.py
 	lva-src/api_server.py
+	lva-src/models.py
+	lva-src/pipeline_standard.py
+	lva-src/pipeline_wake_word_verification.py
+	lva-src/wake_word_audio.py
+	lva-src/wake_word_download.py
 	biscuit-va-leds.py
 	biscuit-ring-fx.py
 	biscuit_ring_config.py
@@ -506,7 +517,7 @@ package() {
 	# not expose, so they were exit-0 no-ops. biscuit-ring owns the ring now,
 	# and two writers would fight over the same LEDs.
 	local _svc
-	for _svc in biscuit-als biscuit-ring biscuit-audio biscuit-btring; do
+	for _svc in biscuit-als biscuit-ring biscuit-audio biscuit-btring biscuit-btvolume; do
 		install -Dm755 "$srcdir/$_svc.py" "$pkgdir/usr/bin/$_svc.py"
 		install -Dm755 "$srcdir/$_svc.initd" "$pkgdir/etc/init.d/$_svc"
 		# biscuit-ring goes in BOOT, not default. In default it was one of 55
@@ -604,8 +615,10 @@ package() {
 	install -Dm644 "$srcdir"/__init__.py 		"$pkgdir"/usr/lib/biscuit-btproxy/aioesphomeapi_min/__init__.py
 	install -Dm755 "$srcdir"/biscuit-btproxy.initd "$pkgdir"/etc/init.d/biscuit-btproxy
 	ln -sf /etc/init.d/biscuit-btproxy "$pkgdir"/etc/runlevels/default/biscuit-btproxy
-	# Advertised over mDNS so Home Assistant offers it instead of needing an IP.
-	install -Dm644 "$srcdir"/biscuit-btproxy.avahi.service 		"$pkgdir"/etc/avahi/services/biscuit-btproxy.service
+	# No avahi file here: the proxy writes its own mDNS record while it is on
+	# (it must carry this Echo's Bluetooth address), and removes it when off.
+	# Keep the folder the proxy writes into, now that no package ships a record there.
+	install -d "$pkgdir"/etc/avahi/services
 
 	# Timekeeping. chrony is installed and enabled already, but away from a
 	# network that permits NTP it has no source at all - it never syncs, so
@@ -620,6 +633,19 @@ package() {
 	# playback graphs are disciplined against. Also missed at import.
 	install -Dm644 "$srcdir"/90-biscuit-audio-slew.conf \
 		"$pkgdir"/etc/chrony/conf.d/90-biscuit-audio-slew.conf
+	# Two more time servers, whose names have IPv4 and IPv6 addresses. Behind a
+	# name server that answers "no such name" to the IPv6 half of a look-up
+	# (a Windows mobile hotspot), Alpine's pool.ntp.org cannot be looked up at
+	# all, and an Echo with no Home Assistant connected had no time. See the
+	# file. sources.d is named by "sourcedir" in Alpine's chrony.conf.
+	install -Dm644 "$srcdir"/50-biscuit-time.sources \
+		"$pkgdir"/etc/chrony/sources.d/50-biscuit-time.sources
+	# Tells chronyd when a DHCP lease is bound, so that it looks its servers'
+	# names up at once instead of at its next try, which can be seven and a
+	# half minutes away when the network came late. busybox's udhcpc script
+	# runs every executable file in post-bound, whoever started the client.
+	install -Dm755 "$srcdir"/biscuit-time-nudge \
+		"$pkgdir"/etc/udhcpc/post-bound/50-biscuit-time
 	ln -sf /etc/init.d/biscuit-timesync "$pkgdir"/etc/runlevels/default/biscuit-timesync
 	install -Dm755 "$srcdir"/biscuit-btaudio.initd "$pkgdir"/etc/init.d/biscuit-btaudio
 	ln -sf /etc/init.d/biscuit-btaudio "$pkgdir"/etc/runlevels/default/biscuit-btaudio
@@ -749,11 +775,18 @@ package() {
 	# one after a change of network. Both fall back to a plain udhcpc call
 	# when it is missing. Runs as root; nothing else calls it.
 	install -Dm755 "$srcdir"/biscuit-wlan-dhcp "$pkgdir"/usr/libexec/biscuit-wlan-dhcp
-	# Restarts the voice assistant, the Bluetooth proxy and the music speaker
-	# when wlan0 has got another address: they look at it only when they start.
-	# busybox's udhcpc script runs every executable file in post-bound.
+	# Restarts the Bluetooth proxy and the music speaker when wlan0 has got
+	# another address: they look at it only when they start. (The voice
+	# assistant follows the address itself.) busybox's udhcpc script runs
+	# every executable file in post-bound.
 	install -Dm755 "$srcdir"/biscuit-net-follow \
 		"$pkgdir"/etc/udhcpc/post-bound/60-biscuit-net-follow
+	# The Wi-Fi antenna switch: wifi.start applies the saved antenna after
+	# each driver load. Runs as root.
+	install -Dm755 "$srcdir"/biscuit-antenna "$pkgdir"/usr/libexec/biscuit-antenna
+	# With the setting "auto", biscuit-antenna runs this to choose between the
+	# two by the signal. No service: it runs only while that is chosen.
+	install -Dm755 "$srcdir"/biscuit-antenna-auto "$pkgdir"/usr/libexec/biscuit-antenna-auto
 
 	# Earcons. The activity->sound table is CORE, not part of the assistant
 	# bundle: boot, Wi-Fi, setup and Bluetooth all play sounds on a device
@@ -771,7 +804,7 @@ package() {
 	# extracts from their own device, so the package carries the table and the
 	# player and no audio. biscuit-earcon-map.earcon_dirs() resolves, in order,
 	# /opt/persist/earcon (what the owner extracted), this directory (a stock
-	# pack, if one is ever installed separately) and the eleven sounds that
+	# pack, if one is ever installed separately) and the thirteen sounds that
 	# linux-voice-assistant brings with it, which are the redistributable
 	# default. With none of them present the device is silent, which is the
 	# intended outcome rather than a failure.
@@ -819,6 +852,11 @@ package() {
 	# Manual pairing window, for re-pairing without waiting for the service's
 	# 15-second trust sweep.
 	install -Dm755 "$srcdir"/pair-session.sh "$pkgdir"/usr/bin/biscuit-pair-session
+	# What bluetoothctl prints holds the phone's name and what it plays: the
+	# Bluetooth logs get only the lines this filter builds from its own words.
+	# Read by awk, not run, so not executable.
+	install -Dm644 "$srcdir"/biscuit-btlog-filter.awk \
+		"$pkgdir"/usr/libexec/biscuit-btlog-filter.awk
 
 
 	# Tell the room the device has finished booting: stock's boot_success, a
@@ -999,6 +1037,9 @@ package() {
 	# Size-capped file logger for daemons that write their output straight to
 	# a file with nothing to rotate it (biscuit-pipewire's three).
 	install -Dm755 "$srcdir"/biscuit-logcap "$pkgdir"/usr/bin/biscuit-logcap
+	# Prints what this unit is made of and how it boots, for a hardware
+	# report; named fields only, nothing that identifies the unit.
+	install -Dm755 "$srcdir"/biscuit-hwreport "$pkgdir"/usr/bin/biscuit-hwreport
 	install -Dm644 "$srcdir"/biscuit-beam-weights-stock.bin \
 		"$pkgdir"/usr/share/biscuit/biscuit-beam-weights-stock.bin
 
@@ -1021,7 +1062,7 @@ package() {
 	# aarch64-musl virtualenv, and TFLite runtime. They were previously
 	# hand-installed on the test device, which meant a flash silently deleted
 	# the working configuration and reinstallation selected a moving LVA HEAD.
-	# The archive is intentionally Python 3.14/aarch64-musl specific.
+	# The archive is intentionally Python 3.15/aarch64-musl specific.
 	install -Dm755 "$srcdir"/biscuit-va-leds.py \
 		"$pkgdir"/usr/bin/biscuit-va-leds.py
 	install -Dm755 "$srcdir"/biscuit-ring-fx.py \
@@ -1081,12 +1122,6 @@ package() {
 	done
 
 	install -d "$pkgdir"/usr/lib
-	# This archive is the canonical, syntax-checked live LVA source baseline.
-	# The peripheral discovery, command-event, device-master-volume, and
-	# disconnected-HA wake fixes are already integrated.  Reapplying the old
-	# transition patches here would either fail the build as reversed patches
-	# or risk partially reverting the source that was validated on hardware.
-	#
 	# biscuit-voice.lock.sha256 pins the two voice tarballs and the
 	# requirements lock. It is installed below as the bundle's sha256sums, so
 	# check it here: a repacked tarball with a stale lock fails the build
@@ -1095,104 +1130,115 @@ package() {
 		error "biscuit-voice.lock.sha256 does not match the voice tarballs"
 		return 1
 	}
+	# The tarball holds PRISTINE linux-voice-assistant v2.2.1
+	# (a9363adc83906b06fe9829e9a89f37b4922293fb; build-voice-venv.sh makes the
+	# whole bundle from nothing). Nothing is patched into it: every file of
+	# linux_voice_assistant/ that this port changes is a full copy in lva-src/,
+	# each carrying its own Apache-2.0 change notice, laid over it below. The
+	# next upstream move is therefore a three-way merge of these copies, and a
+	# drift shows up as a reviewable diff of plain files.
 	tar -xzf "$srcdir"/biscuit-voice-venv.tar.gz -C "$pkgdir"/usr/lib
-	patch -d "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages \
-		-p1 < "$srcdir"/biscuit-lva-processed-mic-profile.patch.txt
-	# r108: wake-input AGC plus the direct capture command. Verified to
-	# reproduce the validated live files byte-for-byte from this baseline.
-	patch -d "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages \
-		-p1 < "$srcdir"/biscuit-lva-wake-agc-direct-input.patch.txt
-	# The device-master-volume fix above is described as integrated into the
-	# venv baseline, but only its peripheral_api.py and __main__.py halves
-	# actually are. Without this, entity.py still sets both mpv players to
-	# the device volume percentage, applying the user volume a second time
-	# on a cubic curve - 50% measured -18.06 dB on top of the DSP taper.
-	patch -d "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages \
-		-p1 < "$srcdir"/biscuit-lva-entity-master-volume.patch.txt
-	# Cosmetic, but it was drowning the log: MediaPlayerEntity warned on every
-	# broadcast command meant for another entity, so ordinary Home Assistant
-	# use produced a warning per switch, number, select and light command.
-	patch -d "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages \
-		-p1 < "$srcdir"/biscuit-lva-quiet-broadcast-warning.patch.txt
+	_lvasp="$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.15/site-packages
 
-	# The venv baseline plus the four patches above does NOT reproduce what runs
-	# on hardware. Measured: peripheral_api.py, entity.py, __main__.py and
-	# satellite.py all differ, and qualification_v1.py - which the deployed
-	# satellite.py and __main__.py both import - was missing from the package
-	# entirely, so a rebuilt tree could not even start.
-	#
-	# The most serious drift: the deployed __main__.py no longer carries
-	# --peripheral-host/--peripheral-port, because the peripheral WebSocket was
-	# moved off 0.0.0.0:6055 to a root-only Unix socket. Rebuilding from the
-	# baseline alone would REINTRODUCE an unauthenticated network service that
-	# can unmute the microphone and start a listening session.
-	#
-	# These five files are therefore the authority, copied last. They are the
-	# validated live source, and keeping them as plain files rather than
-	# patches means the next drift shows up as a reviewable diff.
-	# peripheral_transport.py implements the root-only unix socket the
-	# peripheral API moved to, replacing the old ws://127.0.0.1:6055. It was
-	# NOT packaged: the hardening shipped peripheral_api.py and __main__.py
-	# but not the module biscuit-va-leds.py imports at line 2708. The device
-	# had it by hand, so it only surfaced on a clean flash, as the SECOND
-	# ModuleNotFoundError after biscuit_services.py.
+	# v2.0.0 and v2.2.1 ship the peripheral API as a package, peripheral_api/ (#614:
+	# versions 1 and 2, on a TCP WebSocket). The port keeps its one file,
+	# lva-src/peripheral_api.py (version 1 with the BISCUIT extensions, served
+	# on the root-only Unix socket). Python imports a package before a module
+	# of the same name, so the pristine directory goes first; the guard after
+	# the copy below stops the build if it is back.
+	rm -rf "$_lvasp"/linux_voice_assistant/peripheral_api
+
+	# The files of lva-src/, copied over the pristine package. They are the
+	# validated source. Most important: __main__.py does NOT carry
+	# --peripheral-host/--peripheral-port, because the peripheral WebSocket
+	# lives on a root-only Unix socket (peripheral_transport.py), not on
+	# 0.0.0.0:6055. Taking upstream's __main__.py instead would reintroduce an
+	# unauthenticated network service that can unmute the microphone and start a
+	# listening session; the check after this block refuses that.
+	# peripheral_transport.py and qualification_v1.py have no upstream
+	# counterpart; biscuit-va-leds.py imports the former.
+	# The changed files: __main__ (options, command capture, processed profile,
+	# bind interface), api_server and satellite (API hardening), entity and
+	# models (device master volume, peripheral entities, preferences),
+	# peripheral_api (peripheral entities, Unix-socket transport), mpv_player
+	# and libmpv (qualification hooks), wake_word_download (the download
+	# hardening and the checked start-up list of downloaded wake words).
+	# Since v2.2.1 (#730, #689) four of the files live one directory deeper,
+	# and the lva-src/ names stay flat, so the case below maps each name to its
+	# place in the package: pipeline_standard.py -> pipeline/standard.py,
+	# pipeline_wake_word_verification.py -> pipeline/wake_word_verification.py
+	# (the Standard pipeline and the wake word check, #549; satellite.py
+	# imports both), wake_word_audio.py (top level, the pre-roll buffer of the
+	# check), wake_word_download.py -> wake_word/download.py, libmpv.py ->
+	# player/libmpv.py.
 	for _f in peripheral_api.py entity.py __main__.py satellite.py \
-		qualification_v1.py mpv_player.py peripheral_transport.py api_server.py; do
+		qualification_v1.py mpv_player.py peripheral_transport.py api_server.py \
+		models.py pipeline_standard.py pipeline_wake_word_verification.py \
+		wake_word_audio.py wake_word_download.py libmpv.py; do
+		case $_f in
+		pipeline_standard.py) _dest=pipeline/standard.py ;;
+		pipeline_wake_word_verification.py) _dest=pipeline/wake_word_verification.py ;;
+		wake_word_download.py) _dest=wake_word/download.py ;;
+		libmpv.py) _dest=player/libmpv.py ;;
+		*) _dest=$_f ;;
+		esac
 		# abuild flattens sources into $srcdir by BASENAME, so the lva-src/
 		# prefix belongs in source= and must not appear here.
 		install -Dm644 "$srcdir"/$_f \
-			"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/linux_voice_assistant/$_f
+			"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/linux_voice_assistant/$_dest
 	done
-	# libmpv.py lives one directory deeper, so it cannot join the loop above.
-	#
-	# It and mpv_player.py were BOTH absent from this tree while the device ran
-	# modified copies of them - `apk audit` is what found that. They carry the
-	# ao/ device-prefix fix, without which a bare node name plays silently and
-	# wedges the voice pipeline, and the volume-curve fix, without which mpv's
-	# cubic taper turns device volume 50 into -28 dB instead of -10. A build
-	# from this tree shipped upstream's versions and lost both.
-	install -Dm644 "$srcdir"/libmpv.py \
-		"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/linux_voice_assistant/player/libmpv.py
-	# models.py is the one changed LVA file with no lva-src/ copy: the venv
-	# baseline already carries the peripheral registrations and the patches
-	# above add the rest. Apache-2.0 section 4(b) wants a change notice in it,
-	# as the lva-src/ files carry. It goes first, or after a shebang or PEP 263
-	# encoding line if the file ever gains one. Every other file of the package
-	# that has no notice is byte-identical to upstream at b0c53c41c11e.
-	_lvamodels="$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/linux_voice_assistant/models.py
-	if ! grep -q "MODIFIED FILE" "$_lvamodels"; then
-		cat > "$srcdir"/models.py.notice <<-EOF
-		# SPDX-License-Identifier: Apache-2.0
-		#
-		# MODIFIED FILE. This is a changed copy of
-		# linux_voice_assistant/models.py from OHF-Voice/linux-voice-assistant
-		# at commit b0c53c41c11e,
-		#   https://github.com/OHF-Voice/linux-voice-assistant
-		# licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
-		# Changed by liamtw22 and contributors, 2026, for the Amazon Echo Dot
-		# (2nd gen) postmarketOS port. The upstream copyright is unchanged.
-		# Changes: sensor, switch and number registrations for peripherals;
-		#   the processed-microphone profile; wake-input gain and AGC settings;
-		#   atomic, locked preference saves (biscuit-voice-venv.tar.gz,
-		#   biscuit-lva-processed-mic-profile.patch.txt and
-		#   biscuit-lva-wake-agc-direct-input.patch.txt in pmaports-biscuit).
-		EOF
-		awk 'NR == FNR { n = n $0 "\n"; next }
-			!done && !((FNR == 1 && /^#!/) || (FNR <= 2 && /^#.*coding[:=]/)) { printf "%s", n; done = 1 }
-			{ print }
-			END { if (!done) printf "%s", n }' \
-			"$srcdir"/models.py.notice "$_lvamodels" > "$_lvamodels".new
-		mv "$_lvamodels".new "$_lvamodels"
-		chmod 644 "$_lvamodels"
+	# Upstream's peripheral_api/ must not be back beside the port's file.
+	if [ -e "$_lvasp"/linux_voice_assistant/peripheral_api ] \
+		|| [ -L "$_lvasp"/linux_voice_assistant/peripheral_api ]; then
+		error "linux_voice_assistant/peripheral_api/ is in the voice venv: it would shadow lva-src/peripheral_api.py"
+		return 1
 	fi
+	# The lva-src/ files are v2.2.1's, merged. Laid over a bundle that holds an
+	# older release they would run against the OLD util.py, wake_word.py and
+	# sounds and fail at start-up, so refuse that here. The dist-info is not
+	# named: since v2.2.1 (#725) its version comes from git tags, so there must
+	# be exactly one linux_voice_assistant-*.dist-info and its direct_url.json
+	# must carry the commit.
+	set -- "$_lvasp"/linux_voice_assistant-*.dist-info
+	if [ "$#" != 1 ] || [ ! -f "$1"/direct_url.json ] \
+		|| ! grep -q a9363adc83906b06fe9829e9a89f37b4922293fb "$1"/direct_url.json \
+		|| [ ! -f "$_lvasp"/sounds/pipeline_ended_low.flac ]; then
+		error "biscuit-voice-venv.tar.gz is not linux-voice-assistant v2.2.1 (run build-voice-venv.sh)"
+		return 1
+	fi
+	# The wake word layout (#591): the two words the device offers by
+	# name, Okay Nabu (the start script's default) and Alexa, are bundled.
+	for _w in alexa okay_nabu; do
+		if [ ! -f "$_lvasp"/wakewords/internal/microwakeword/$_w.json ]; then
+			error "wakewords/internal/microwakeword/$_w.json is missing from the voice venv (run build-voice-venv.sh)"
+			return 1
+		fi
+	done
+	# Where the assistant keeps the wake words Home Assistant sends
+	# (downloaded/microwakeword, which it must be able to write) and the
+	# folders it reads for others. Owned by the voice service's user, root:
+	# biscuit-voice-assistant.initd sets no command_user.
+	for _d in downloaded/microwakeword downloaded/openwakeword \
+		custom/microwakeword custom/openwakeword; do
+		install -d -o root -g root -m 755 "$_lvasp"/wakewords/$_d
+	done
+	# The bundle ships no build tools (build-voice-venv.sh checks this too; this
+	# is the guard for a tarball that did not come from it). setuptools carries
+	# a dozen vendored distributions of its own, one of them LGPL.
+	for _tool in setuptools wheel packaging pybind11 pkg_resources _distutils_hack; do
+		if [ -e "$_lvasp/$_tool" ]; then
+			error "biscuit-voice-venv.tar.gz holds $_tool: a build tool in the bundle (run build-voice-venv.sh)"
+			return 1
+		fi
+	done
 	# A rebuild that silently drops the socket fix is the failure this guards.
-	if grep -q "peripheral-host" "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/linux_voice_assistant/__main__.py; then
+	if grep -q "peripheral-host" "$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/linux_voice_assistant/__main__.py; then
 		error "LVA still exposes the peripheral API on a network socket"
 		return 1
 	fi
-	# PROVENANCE: TensorFlow Lite 2.17.0's C API, built by this project for
-	# aarch64/musl, with its Abseil, fft2d, farmhash, cpuinfo and pthreadpool
-	# libraries beside it. Apache-2.0, MIT, BSD-2-Clause and Ooura's licence,
+	# PROVENANCE: TensorFlow Lite 2.22.0's C API, built by this project for
+	# aarch64/musl (build-tflite.sh), with its Abseil, fft2d, farmhash and
+	# cpuinfo libraries beside it. Apache-2.0, MIT, BSD-2-Clause and Ooura's licence,
 	# plus Eigen compiled in under the MPL-2.0 (weak copyleft, per file).
 	# Nothing in it is Amazon's. It is built rather than fetched because both
 	# wake engines ship an x86-64/glibc libtensorflowlite_c.so that cannot
@@ -1208,8 +1254,8 @@ package() {
 	# glibc copies are no longer in the venv tarball (r294), so pyopen_wakeword
 	# gets a link where it had a file.
 	for _wake_lib in \
-		"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/pymicro_wakeword/lib/libtensorflowlite_c.so \
-		"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.14/site-packages/pyopen_wakeword/lib/libtensorflowlite_c.so; do
+		"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/pymicro_wakeword/lib/libtensorflowlite_c.so \
+		"$pkgdir"/usr/lib/linux-voice-assistant/lib/python3.15/site-packages/pyopen_wakeword/lib/libtensorflowlite_c.so; do
 		ln -sf /usr/lib/biscuit-tflite/libtensorflowlite_c.so "$_wake_lib"
 	done
 	# openWakeWord's pretrained wake-word models are CC BY-NC-SA 4.0
@@ -1217,7 +1263,7 @@ package() {
 	# assistant runs microWakeWord. A venv rebuilt with pip brings them back,
 	# so refuse to ship them. See THIRD_PARTY_LICENSES/README.txt in the venv.
 	if find "$pkgdir"/usr/lib/linux-voice-assistant \
-		\( -path '*/wakewords/openWakeWord*' -o -name '*_v0.1.tflite' \
+		\( -path '*/wakewords/internal/openwakeword*' -o -name '*_v0.1.*' \
 		-o \( -path '*/pyopen_wakeword/models/*' ! -name melspectrogram.tflite \
 		! -name embedding_model.tflite \) \) | grep -q .; then
 		error "openWakeWord pretrained models are back in the voice venv"
@@ -1229,7 +1275,7 @@ package() {
 		"$pkgdir"/usr/share/doc/$pkgname/voice-bundle/sha256sums
 
 	# sendspin: the network-speaker application. Same shape as the voice
-	# bundle - an aarch64-musl virtualenv against this image's Python 3.14,
+	# bundle - an aarch64-musl virtualenv against this image's Python 3.15,
 	# archived rather than pip-installed at build time because Alpine's
 	# builder has no network during build(). It was hand-installed until now,
 	# which meant every flash silently deleted 141 MB of working application.
@@ -1239,7 +1285,9 @@ package() {
 	# supports both and grants them immediately when asked. The roles must
 	# sit on the PLAYER: a standalone visualiser client is granted them too
 	# but never gets a stream/start, so every frame is dropped before the
-	# callback. Measured both ways.
+	# callback. Measured both ways. (With aiosendspin 10 the diff also moves
+	# what the visualiser should send from the hello to the client/state
+	# visualizer object, as Sendspin 1.0 does; see its own text.)
 	#
 	# Named .diff, NOT .patch: abuild's default_prepare applies every
 	# *.patch in source= against $builddir, and this one targets the venv
@@ -1251,26 +1299,81 @@ package() {
 	# visualiser, which is exactly the kind of silent regression that is
 	# hard to notice from the outside.
 	install -Dm644 "$srcdir"/biscuit_sendspin_viz.py \
-		"$pkgdir"/usr/lib/sendspin/lib/python3.14/site-packages/biscuit_sendspin_viz.py
-	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.14/site-packages \
+		"$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages/biscuit_sendspin_viz.py
+	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages \
 		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-visualizer-roles.diff )
-	# The server advertises seek and seek_relative, which the vendored
-	# MediaCommand enum does not have; one unknown member discards the
-	# whole server/state message. Same --fuzz=0 reasoning: if an update
-	# adds them upstream this must fail here, not apply somewhere else.
-	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.14/site-packages \
-		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-media-commands.diff )
+	# (There was a sendspin-media-commands.diff here: the server advertises
+	# seek and seek_relative, which the MediaCommand enum of aiosendspin
+	# 6.0.5 lacked. Since 6.1.0 the enum has both and ControllerStatePayload
+	# has seek_max_ms, as the 10.2.2 in the bundle does, so the diff is gone.)
 	# The visualiser on the client-initiated path too (r280): the roles
-	# patch attaches it only where the server connects in. Generated against
-	# a tree with both patches above applied, so it goes last.
-	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.14/site-packages \
+	# patch attaches it only where the daemon waits for the server to
+	# connect in. Generated against a tree with that patch applied, so it
+	# goes after it.
+	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages \
 		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-client-visualizer.diff )
+	# A stream that stalls without ending: once the queue runs dry, the
+	# drift correction repeats the last frame output (silence), not the
+	# last frame read, and a drop with nothing behind it writes silence.
+	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages \
+		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-starved-silence.diff )
+	# Volume both ways: with --hook-volume-state (in the initd) the hook
+	# controller watches the level biscuit-audio publishes, so a change made
+	# on the buttons or from Home Assistant is reported to Music Assistant.
+	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages \
+		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-volume-feedback.diff )
+	# Fades at the edges of a stream: output going from silence to sound
+	# ramps up over 10 ms, padding decays from the last frame output to
+	# silence, and a stop mid-music waits for that fade to play. Generated
+	# against a tree with every patch above applied, so it goes last.
+	( cd "$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages \
+		&& patch -p1 --fuzz=0 < "$srcdir"/sendspin-stop-fade.diff )
 	# Apache-2.0 4(b): a file we changed says so, at the top where it is seen.
-	for _f in aiosendspin/models/controller.py aiosendspin/models/types.py \
-			sendspin/daemon/daemon.py; do
+	for _f in sendspin/daemon/daemon.py sendspin/audio.py sendspin/cli.py \
+			sendspin/hook_volume.py; do
 		sed -i "1i # Modified by liamtw22 and contributors for the Echo Dot 2 port (sendspin-*.diff in pmaports-biscuit)." \
-			"$pkgdir"/usr/lib/sendspin/lib/python3.14/site-packages/$_f
+			"$pkgdir"/usr/lib/sendspin/lib/python3.15/site-packages/$_f
 	done
+	# Compiled files, made here and nowhere else (v1.1). The archive carries
+	# none, and the daemon must not write any (PYTHONDONTWRITEBYTECODE=1 in
+	# the init script): a root file system that is read-only or nearly full
+	# would otherwise cost every start the compile of ~1800 modules. The
+	# step comes after every patch and every edit above, because a
+	# checked-hash file is valid only for the exact bytes it was made from
+	# (that also keeps the output the same on every build). Alpine's python3
+	# is the venv's own minor version (3.15); the check below stops the build
+	# if it is not, since the compiled files would be named for another one
+	# and never used.
+	find "$pkgdir"/usr/lib/sendspin -name __pycache__ -prune -exec rm -rf {} +
+	_lib="$pkgdir"/usr/lib/sendspin/lib
+	_tag=$(python3 -c 'import sys; print(sys.implementation.cache_tag)')
+	[ "$_tag" = cpython-315 ] \
+		|| { error "the build python makes $_tag files, the bundle is python3.15"; return 1; }
+	# A file that does not compile does not stop compileall's others; the
+	# count of sources left without a compiled file is what decides. The
+	# number allowed is the vendored test-data files that are not valid
+	# Python on purpose; the bundle of 22 November 2026 has none (every one
+	# of its 1765 sources compiles).
+	_pyc_allowed=0
+	# -s/-p: the compiled files record /usr/lib/sendspin/..., the installed
+	# path, not the build directory ("$pkgdir"). -j1: one process. A worker
+	# pool needs a multiprocessing lock, and creating one fails with
+	# PermissionError under fakeroot in pmbootstrap's aarch64 build root.
+	python3 -m compileall -q -j1 -s "$pkgdir" -p / --invalidation-mode checked-hash "$_lib" \
+		|| warning "compileall reported files it could not compile; counting"
+	_missing=0
+	find "$_lib" -name '*.py' > "$srcdir"/sendspin-py.list
+	while IFS= read -r _py; do
+		_b=${_py##*/}
+		[ -f "${_py%/*}/__pycache__/${_b%.py}.$_tag.pyc" ] \
+			|| _missing=$((_missing + 1))
+	done < "$srcdir"/sendspin-py.list
+	rm -f "$srcdir"/sendspin-py.list
+	if [ "$_missing" -gt "$_pyc_allowed" ]; then
+		error "$_missing sendspin source files have no compiled file (allowed: $_pyc_allowed)"
+		return 1
+	fi
+	# (end of the compiled files step)
 	install -Dm755 "$srcdir"/biscuit-sendspin.initd \
 		"$pkgdir"/etc/init.d/biscuit-sendspin
 	# Finds the Music Assistant server over mDNS so sendspin can connect out
@@ -1316,6 +1419,20 @@ package() {
 # needs the newer one, and updates everything else - checked on an Echo with
 # `apk upgrade --simulate` against that FFmpeg 9.
 #
+# Since the bundle of 22 November 2026 (av 19.0.2, built against Alpine's
+# ffmpeg-dev, FFmpeg 9.0.2) the sendspin bundle links FFmpeg 9 itself: the
+# lines this function generates for it become so:libavcodec.so.63,
+# so:libavdevice.so.63, so:libavfilter.so.12, so:libavformat.so.63,
+# so:libavutil.so.61, so:libswresample.so.7 and so:libswscale.so.10
+# (provided by ffmpeg-libavcodec and its six siblings, the FFmpeg 9 packages
+# of Alpine's index), in place of the .62/.60/.11/.9/.6 ones of FFmpeg 8.
+# [expected from the PyAV 19.0.2 and FFmpeg 9.0.2 sources and Alpine's package
+# index; the generated lines come from the VM build: verify them in the built
+# package's .PKGINFO.] Nothing here asks for ffmpeg8-* any more, so an update
+# that carries this bundle lets apk drop the ffmpeg8 compatibility packages the
+# speaker alone needed (the voice subpackage's own lines name libmpv and
+# libpulse, not FFmpeg).
+#
 # The linked libraries are read from the ELF headers. Those opened at run time
 # by name (ctypes, cffi) appear in no header, so the caller names them.
 #
@@ -1345,12 +1462,12 @@ voice() {
 	# The linux-voice-assistant fork (Apache-2.0, modified - lva-src/) and a
 	# virtualenv of third-party packages, each with its own licence text
 	# shipped in the bundle. The copyleft ones are zeroconf (LGPL-2.1+),
-	# autocommand (LGPL-3.0), python-mpv (GPL-2.0+ or LGPL-2.1+), the GCC
+	# python-mpv (GPL-2.0+ or LGPL-2.1+), the GCC
 	# runtime bundled in two wheels (GPL-3.0+ with the runtime exception) and
 	# Eigen in the TFLite build (MPL-2.0). The LVA sounds are CC-BY-4.0, and
 	# Ooura's FFT (in TFLite and WebRTC) has its own permissive notice.
 	# PROVENANCE.md enumerates every distribution.
-	license="Apache-2.0 AND MIT AND MIT-0 AND BSD-2-Clause AND BSD-3-Clause AND PSF-2.0 AND MPL-2.0 AND LGPL-2.1-or-later AND LGPL-3.0-only AND (GPL-2.0-or-later OR LGPL-2.1-or-later) AND GPL-3.0-or-later WITH GCC-exception-3.1 AND CC-BY-4.0 AND LicenseRef-Ooura"
+	license="Apache-2.0 AND MIT AND MIT-0 AND BSD-2-Clause AND BSD-3-Clause AND PSF-2.0 AND MPL-2.0 AND LGPL-2.1-or-later AND (GPL-2.0-or-later OR LGPL-2.1-or-later) AND GPL-3.0-or-later WITH GCC-exception-3.1 AND CC-BY-4.0 AND LicenseRef-Ooura"
 	# An application, not the device. Core is a working Bluetooth speaker with
 	# a settings page; this is what makes it answer to a wake word. Offered as
 	# a checkbox during first-boot setup - see biscuit-apps.json.
@@ -1368,13 +1485,19 @@ voice() {
 	# ModuleNotFoundError. Every entry below was verified by REMOVING it and
 	# watching the assistant fail, not by reading the old install recipe:
 	#
-	#   py3-numpy    numpy resolves to /usr/lib/python3.14, not the venv
+	#   py3-numpy    numpy resolves to /usr/lib/python3.15, not the venv
 	#   py3-aiohttp  likewise
 	#   py3-ifaddr   the venv HAS zeroconf, but zeroconf imports ifaddr, which
 	#                it does not vendor - py3-zeroconf is NOT needed and pulling
 	#                it in was what accidentally satisfied ifaddr before
 	#   mpv-libs     libmpv.so for the player binding (so:libmpv.so.2, from
 	#                _venv_depends below)
+	#
+	# py3-aiohttp is kept as it was, but nothing in the rebuilt bundle imports
+	# aiohttp: build-voice-venv.sh builds in a chroot WITHOUT it and its import
+	# check names every module that comes from outside the venv (only numpy and
+	# ifaddr may). Once a unit has run the new bundle, drop it from the line
+	# below (Alpine's py3-aiohttp pulls in a dozen packages for nothing).
 	#
 	# portaudio is deliberately absent: the recipe this bundle came from listed
 	# it, but nothing in the venv links or imports it - soundcard talks to
@@ -1410,7 +1533,8 @@ voice() {
 
 sendspin() {
 	pkgdesc="Network audio speaker (Music Assistant target) for the Echo Dot"
-	# Sendspin (Apache-2.0, patched by the sendspin-*.diff files) and its
+	# Sendspin 9.1.0 on aiosendspin 10.2.2 (Apache-2.0, patched by the
+	# sendspin-*.diff files) and its
 	# virtualenv, each distribution with its own licence text. The copyleft
 	# ones are textual-image (LGPL-3.0+), Unidecode (GPL-2.0+) and orjson's
 	# MPL-2.0 part. Pillow's LICENSE covers the image libraries its wheel
@@ -1442,13 +1566,40 @@ sendspin() {
 	# zeroconf. sendspin 8 imports numpy directly and aiosendspin needs aiohttp;
 	# both were only installed because the voice bundle depends on them, so a
 	# speaker without voice would not start.
+	# aiosendspin 10 needs three more distributions, all taken from PyPI and
+	# bundled in the venv, none from Alpine: cryptography (compiled; PyPI has
+	# a cp311-abi3 musllinux_1_2_aarch64 wheel of 50.0.1, and of 51.0.1 in
+	# the bundle since 18 December 2026, which links only
+	# libc and the libgcc_s it carries itself, so _venv_depends lists no new
+	# so: library; measured on the rebuilt bundle), and the pure-Python cpace
+	# and noiseprotocol.
+	# py3-typing-extensions: mashumaro, which IS in the venv, imports
+	# typing_extensions, and the venv has no copy of it. It was on the unit
+	# only because Alpine's py3-aiohttp happens to depend on it; aiohttp's own
+	# metadata does not ask for it on this Python, so Alpine may drop that
+	# line one day, and then the player would stop at "No module named
+	# 'typing_extensions'". The same rule as for zeroconf: what a module in
+	# the venv imports from the system is named here.
+	#
+	# av 19.1.0 (since 18 December 2026; 19.0.2 from 22 November, 18.1.0
+	# before) is built against Alpine's current FFmpeg, ffmpeg-dev = FFmpeg 9,
+	# so the exact libraries are the .63 family (see _venv_depends above), not
+	# the FFmpeg 8 ones. The mashumaro, orjson, pillow, cryptography and the
+	# other pins are the newest releases the player allows
+	# (sendspin-venv-requirements.txt says which two are held by the player's
+	# own bounds and why); pillow, orjson and cryptography are PyPI wheels that
+	# link only libc and what they carry. multidict left the venv on
+	# 18 December 2026: Alpine's aiohttp 3.14.5 allows the system's
+	# py3-multidict, which py3-aiohttp depends on.
+	# mashumaro 3.23 asks typing_extensions>=4.14.0; Alpine's package is 4.16.0,
+	# so py3-typing-extensions<5 below still says all that is needed.
 	#
 	# Not ffmpeg-libs or portaudio by name any more: _venv_depends below
-	# declares the exact libraries, so:libavcodec.so.62 and the rest, and
+	# declares the exact libraries, so:libavcodec.so.63 and the rest, and
 	# so:libportaudio.so.2. ffmpeg-libs alone let FFmpeg 9 replace the
 	# libraries av was built against. The system Python packages are held
 	# below their next major version, as for the voice bundle.
-	depends="$pkgname=$pkgver-r$pkgrel py3-zeroconf<1 py3-numpy<3 py3-aiohttp<4"
+	depends="$pkgname=$pkgver-r$pkgrel py3-zeroconf<1 py3-numpy<3 py3-aiohttp<4 py3-typing-extensions<5"
 	amove usr/lib/sendspin
 	amove etc/init.d/biscuit-sendspin
 	amove usr/bin/biscuit-sendspin-volume
@@ -1506,49 +1657,54 @@ ab43627d475b8a28caf768e37facb44990300e6a0cee2fca045e4c3f9e64a63308eb0593e60acb16
 aa74426dfd73c8ccb807b3b996f1766f97d7e1a0025260bd1f5bd7ad0c2ec3f4786d8dc721bcb3678d74e46231d6fc140fe07f244290ce2c99b8c35746b35649  asound.conf
 acc93ffeaa7dc8e57af7432dba2aee5ec339166064d898d0db1c1d8f0ad887fb6ab986168d145b739cabd04e15f59484ec037487511cc1f0a0e31ab94e6189f7  pulse-daemon-biscuit.conf
 d66d6f2129f8aef4449137a1506fb3b3a1275c98502238537ac4dd0c174145706bac971e7e100d3599c9b8aa9c62319c302884d39aad5ba99c9bdcbe1e54bc23  pulse-default-biscuit.pa
-ba4a172f986f2fca7e7d3a24b944e6772e4d2e1e12f59d881c52aba1f9d79624aae9a8f8bd3322ec5ef019c0b53b43e52516d25caa852fa89daad73bc714e592  HiFi.conf
+bfb34aaaf686d0bbdf58bbc99a3e873dbb0d83a732d1cfbe16ce8a10f1be5bf53db6a275ee5c18a1c140d45aeddb64f11cf229ec8c3f8d136f46a6b69a4d494d  HiFi.conf
 1e61dc5b3fb05fd4c83164851617d3da5901f0c29f55478f4559e95b58ab5349dbad3da87ac75797177d8fc3bd943b0e08ddf595421a08e1bdf497afadbe7140  mt8163_biscuit.conf
-7ddd98409565019b194ce4b4f99e1bf6ba14392c4c3769552053878b701624f40674ea167c1a74e9a426dc8634637fee6ebdd916e8deec836b7fa318f53af0c9  wifi.start
-429a9aca6077ca11e49cad71b7ce59a9dcee64b06a40b67b82f3e6e039d5e36fea2141950eee145a4685086c3ef93055dc7b42a159cc8cbc77ae698ebd649b46  zz-boot-done.start
-561d7274fe9e20ad110efb3a1b95b84112ba1542d4696b59183753c792564c73a49f5e0a106cda9f1b5dcb73a451a4cb982b491eae802a5cd3700d57c7e3eb2b  biscuit-als.py
+8071bef4b3bcaf2b212623232087b6e7382240f1e247c78b692d6e51308bd153ef43386b942148989c457ef179b23c3ea99a667de938528a22ae949565a4469d  wifi.start
+b6b6dcdafeabc8f7d46e49e2470706e5e91e3fba3bb853c76bb51f68f881c11db973f8b7c0a0a4dec1bec72bd4b9ebdf85b8b95aca713f45876cf0270eab610b  zz-boot-done.start
+5ba846617f538c19aceac350f0a4169345b40c3f49e6c9121d466103da9ee803e44eaedbb4df490b1229a6109080c687d3ee61c0f1d8f2b4a8b91e699dbf4713  biscuit-als.py
 2eb2d145f77414483d78d026efcf4b6860e17212ae95f33ffdc3a4f4a175ca22cf5f1767de03820b3dc0407335bd8b8de08ba4fd2305f4bb7fd9cdadfa3863e8  biscuit-ring.py
-40046a58b1f4dfbad829e67efbfcc290b52336764e3f4118aeebd4f01697c56ac9b3b323fbf1673e15723190fba63ca384a5727ed44f1cd26650e3407c6a271d  biscuit-audio.py
+54ac91a49b9395342b8846317c8a067a8d2d53c382f7d1642577a6b0f8076c473299bd546ebd0193c57bac333285ce5d18a95458c512def046eff4002b091786  biscuit-audio.py
 8cadfae159798599675b0e0feca3e63a4aedd6533f32685b77b66ddfee583898aa87bb4c30594c2402bf00baa587f9446de9b8e9231fe9b7400b488e16037acd  biscuit-btring.py
-a9ec1d0b7866e5f10223ea9d0f6a545e8fdecb39dbaf970e21ad437597a44ecb0c369f5bc3e00b74dd20f0d1de10e768bfb8ce87b272977f292e10002b8c6fe7  biscuit-als.initd
+bc3bf503c6af5479f95e1c76f63107350a35355b4a74b126ed0193a103e656b4f63345c2b15a06bcc97f343a949524d9c0304742374a3fd6df52a823f1b6f8fa  biscuit-als.initd
 7056fd952961a88be4480eb84c23b419a9a22a9dc2aeb3bf9c09727d954470af956e6a92131b87c5d4ec94fc4f97578ac0518e82d6844e698920da34f99a8ca4  biscuit-ring.initd
 6f7e45c477accbf00f66c0980f74bab9d04733ef83f36490b0134195e08209bc3a737fe9d992155e91dce840e8177c51b6aa661e2b7754f67e3c716a75c7ffa2  biscuit-audio.initd
 712474e0da0d99f7fda040efc795fa88a30a670a654027a15a17d451b2d23be7b49e37f26edad4d3bf7ae6b55f8552d88ec89a0cc54c32b9177933beb6002ac0  biscuit-btring.initd
-4b1b73448d2d545c282b396e2e7a4837754103f85bc7026e99ff81ef1b73285be0a2fcbde79910764cf4cc05e7ce2d3f0f9d225270d6d6fceb711f53482e2929  biscuit-btaudio.sh
+b703392285d10b82272049fe0364ecd0bb000243e40ba08bb6b51cf61dc0937d2dc6957226a899d1b963eb29618bec41e261b352d43f7ba4eeef4ff694dff1e2  biscuit-btaudio.sh
 24c2a37b6777080ec6eb6f091d85c1a5c3083f52e1625bce77cb531b8c5349263854ea4afa37fec0797017117906e6ef1254a660f6680f9c1751a28d1e672a1d  biscuit-btaudio.initd
-d78bb6aed721c06fb4fb51322742c8c2a5c92d0d1e7a3ebfad3bafebeb22c7db3a3a8f093c3403dd589be2be30391c1d312fe65c04926cbcdf6e00a626e97904  biscuit-setup.sh
+b99f6e3f5311f005a459ae50b8827f581cf3ad63d2ec69793287dfbca3d27850cc2ead8d82afa50f09b7b5c026083c7d272f872fbe6346cdf19ded6771631480  biscuit-btvolume.py
+1b82c5ff18d1d6270c30430a9089ca6190ad6e1e0296361149f73028d308a23ddc058b798de6bd927aca6611e1869a5b384e51d5b62f14d5bd22c48f3773a032  biscuit-btvolume.initd
+c8adc71c1a67e15bc013e3770f6327ea9c5f84e01620d922534be8f4074bd920e3f98414d9adcfafa33681088fd2a884d8d662f79a18f83cccd06381cf540557  biscuit-setup.sh
 cbceefe02dc1340e35499fede383ea2349b3030d08be1f2a44d5a063683cbaf305a4feebfd3b562c54c24c4ca081d5e28357eb669afc808f744246835a902ac6  biscuit-wlan-dhcp
-29a2c24c25ae5a46ff45c730cc7530f0246a92c695f38ab020b7bf9d67a24a2d818cd893ea86768f1618721694f2531bd7294ffa6f230e680f0400e37797332d  biscuit-net-follow
-ce517e42ca7c17ec6dccaa9e1ff7741aa0fe74ef8bfb40198d0c2a02566430f07a4c07d15baaf5561be6aca55125e14c24266e2f0e8a2a4ba4fc1c4366090233  biscuit-earcon-map.py
+028f22b62f34e941dd21afd81813e6fac0d2783ba43c4bf9d09335b58269a4a8278f3b6e5dfda1442a3df45d5865711c17f87ecee0abb988b68d5f2e2df5b9e3  biscuit-net-follow
+983ea3c30b8cf23c50dad3474490fa7676a0282373d811efa5efa271c19f2178410038d0d397258de10a7915af242d5114ad53f282e53a53422fd14bd6de3ecd  biscuit-antenna
+f26e54ca4d90f7971ba33ffe5be91fa8ead5f4a5f3f83fd76971f843801595cb8a71e4f3a3ced91187bfb1b85fef753501a52480dbcdff9beaa0ddab6eaf629c  biscuit-antenna-auto
+bd4a9477e2e94cb446d7d835d7fbab72415b50f7af76445b7111a7e69a535e10bec74a772707eb8df4d7f40162fa11d3262bde2628be8cf82f1ca1a738ef2328  biscuit-earcon-map.py
 859e8ef274932ca8e68ec0515527307af9bd35597f9b2184375231e52dbf4e880978d399e903dc5cd4d025a96248fcbf2de5d920c8b191f3e1c34a67ae6c931d  biscuit-earcon
 841e62f049983c354d153f3873c139f6f4b4a7accc70218cbc134cfc263c48a25a1eebe530c29768dbca9a115948e9e5bb41fd5b09fa44178a3ed38b5f48d4af  biscuit-earcon-args
 9ae3e1c68d51124df1280436ee3325b509738e4251d79c29106d5db995e2af89427694eb6ee7dca0675e01c5e45a223d971bd4a66b6998bc823e4e41f43a0971  biscuit-silence.wav
 03ef53c970e9c9bd8f74dc767052c14dee9c974a7d61805837d12df9954472240a2d5d8ad7163f1e2fa7d146d8b76d457e7984912fe088553b6e92ac870f68e1  biscuit-miccal.py
-3a6ae18a4233562baadf942d2796681533fe459c49800ad186e48bbc98fd8eb09cec9b23e3e37d2c700196c55d70ab62a565ece94c311b5ecf7c5ad68f858930  biscuit-settings.py
-501382c77506d7e8f9e48df3f7694613dd14846cd7e91e0b1e469d4a213e2dae9bcab3c3a57270b47ab0f0b863828485d4b7caedb0c1b0259faabc071e3001b0  biscuit-netcfg.py
+848d3970e5ed36044a7f6e205980e55fd7aa5146ff71190f3a703ab10390332539d69495948d602c68e0de568a39d008713263d9fd2795ebd63182c44e145624  biscuit-settings.py
+e8cf3b6f8a8e1824552e0648c21f9da6660e84925adbc04dcc042fd3a7652c8908106103b46e365680397b2e6e61a3ddbac3ebd22c60fa91bcdd49f6eb953112  biscuit-netcfg.py
 7aa697a7d0ece2dfc104ccc9dc6319cb2e95682f2e330146065c39df31dcddd9161877fdaf5959db71a4f10c550b7dc9e6cf51077faf783053fe7cc005b77330  biscuit-btcast.sh
-355b81d825ad1e4edbe25ded6ce0d12b6465601b7a3d033aa7ec5ec58ff7fce927837ba678b140daf1734adc9618c946bf0475b0aa832dd60ec2fc61696a5bf0  biscuit-btproxy.py
+e075db03059d4dc2d7ab9a5beba0ddd833c18ead82f2f4cb0bb24492907c40b8e598e2edb32f0b6a61ca620d9d159bf8d79605d414d048156b0ac46191b03e8c  biscuit-btproxy.py
 b46d517a1e9ae68822df2637d31a4aafa744a6c24da747b7f1fc1886ae6e0f6a054d33bd2556389b6ac0640431fad150a45b93a873ab9b9d31cad0df8c263718  biscuit-btproxy-bluez.py
 15487942cd705b64fd33f2adb33cf7f3b1d2828be873b7bdbd42d512b2ad8de8c75e66b275b8abb5a784787415ffc2334246630bf80bc4d4adbf3ab664058861  biscuit-btproxy-active.py
-501ead875e87758469ce1e61560f79f082be1539f7ae323b01a57c9f43513386b92c2efb1d5e59d00e2b37137428cba31d7f384697199416892ab31676f8bd89  biscuit-btproxy.initd
-82e77e62a8bcc97a785e393efcf415a84b67fe8c0b829fe2971399d1afaee45a968b9d5797e028bceaf570109a84f6bd54fba08c2b078483169e0e5a86e4e99c  biscuit-btproxy.avahi.service
-598f3a7091857d6eeb64d185828f8ee08c1e52f3aa665a8ea90fe5adac7a53c4583e2f2a86d271ed6297a24e9b7aac95c5c69f4100da08bcd8de9c5e774200ee  api_pb2.py
-ceb146692bdddb9c3021350c77259d82788ee5ece26b22cf57d7eefed3fd3fcb602125d77b45367422d845b865a2211b4401403f0e71635dc5ce16e91ddc107b  api_options_pb2.py
-1b6238c98996ad32cd09d50fc8828de08fc8ae5dea641260904c65cd49bcc78a7097dcbf1656a40431e2bd29973f1ff12b41503cfb0756bf2865bb5ec82dd824  __init__.py
+2f0abd01ecaf519d0a55f296417f8b7906a0c56881273191f538908e3175a47bf63492b65e37bb6fa99b0d60f9ef6376958eb24e173689075fab4755743e4db5  biscuit-btproxy.initd
+4c9607c3d274fa6f4b57d1a9aba1351bcfca6ca75a9c9cdaf38542d988930c25d0eddfab15a2bea71fcf19eddd9e7e8fbd1e681bb7343775bf3d9e00212211d3  api_pb2.py
+b99eac3d302bd81a065bd2ba6a3473f8efee0260862a4cc134d6001443b862ae8173389858cbcaf4f120315325569d74cd051d69649cf689c2dfbc379bd69999  api_options_pb2.py
+2defd85dbd42fc8c06f84a4c30ae694d44459ab44d3ae86594c8160ee92c7b793e3ce9033400d090df796ade3d82db2afb2da81de6ed54fbc2d5561adebb2b99  __init__.py
 5b75ca83b3a9fc170ada3108e3a25362afd563b445722e8855065be277b52e40475ae229674d936f9a53dbfa8c1a59d81ec626a7934c6ef1998b2f9639ab98e7  biscuit-btcast.initd
 49d7563f39613ab04f5171234113e895c979952fb5781baae721044832efc49068ca2bb61e02c70ed244e19da4158d3ad09556b376876661d6067ed13c151938  biscuit-timesync.py
 4b60201a8ae1156c1991008644bf3a509e6c6d5db25a104108ad9d5213c3ca060dd3bc44ddef49513863bf8f68d92dd82035b21c40e54a66a3c6d2ee2f5186fd  biscuit-timesync.initd
 5a4f161ab594ca776c3a6cb534f1769747fc98a82f9c99ec6c7db7311554a475f202fb0661222b65d43fa2bd6acdbd20d7bb2986263bdf00357da75537e7e159  50-biscuit-httpdate.conf
 4b46b3509cce2db5415653717671ef68c41c60630adf371692ea13b098b5229c7b308da025b358c67a03256fde09b9085dfabd7b160b2694905d41aa06367ee0  90-biscuit-audio-slew.conf
+46a3154c88eb06f7583825d1b0be0cd84c8da320e3927ac05053d36693a9c525a7cdf953209582a75e304a1de014e11b313defe6eb2962d2cbff73452b725999  50-biscuit-time.sources
+91ce76d308f696ecc9ac5bf92cb760331a74ed97348045f1c0af4978df4921602752a3e1bd0e5c8c0788099ecd3922bbdd104f176a1f371ffc16c9d715990db1  biscuit-time-nudge
 c526b40ab01168a38d756079facc022792ada1a145c90ba3177aa33d4dd075cf387f152da3094909d5a483a25f7edf0c0c3f91bd2c2f661fabc0f37a89ffd878  biscuit-settings.initd
-735f9d33114a39af242e8bb8093f0c1db0338034fa6901a19b9c6ea334c5753c3f20fe10bc5a639433f4b398afb360212eedad5e05609a7398fffc37fdd28f16  biscuit-btid.initd
-4d2d319dab7a241f5cfd9e3256291f155fab52a33e7319e7b09c5ff35d3324dbd61416a94ff0c2b87128bc322f9500816bdb08ce28eb2d777e639d33cd7b92f9  biscuit-setup.initd
-2880ae53bd7865aa72626c8d2b353d252ae0ad0510cb890eaecd89c4e4acbb52f76bb14e78287930f147eaac22f47ea0a7d30c89387e1a59cc65b3f27aa04722  biscuit-dsp.c
-9c2c4723c008e182bb9361d8d243cb0fb2247034c43207224a6c21484db485b8004096f62b8874b1bed60012ac52f94647bc90001d1201a9750b26c7d2c21e17  biscuit-dsp.initd
+310838f1346e00bd7b395251d405d6338c592a1fb21522f0c7102891415992743d7105b914320cab2a7be4df9142076a776c5d6191d64b40131beb6188a999c1  biscuit-btid.initd
+5cf6972cd73ce6b5568b8cb1853f7286969302833186d2da47ded7604797ee00cad71c0f9c0dde120958b7324ae535ad755f2c52884d01348ea16f98d1994936  biscuit-setup.initd
+dfcc48ae46e1879fb96cefe7a68ae36163628db74e4a1402f429ca92e5ca8a03595610fc076e50b3528af70c57b8c45c00525251461d722f431c92cf3d9eb6c6  biscuit-dsp.c
+ed91b02fd7ffd5cf253d7dc4c56f4680c096e5cc96ddc49dcf479e8fcd7028b46b289598df595d66cfb4e31a17ee8ef7bc908d0dd7c735be41f38d49432f7a44  biscuit-dsp.initd
 adf094d4b4b203bcff1cce17d28b8acb678b0b07faf831f247d241ad67cd4346500bc4a582a5d25a3bdfa7948a72fc16e48c20af4de97e93297787a74818d0ca  biscuit-mic-coeff.py
 e6cb7f91b733df58fbf3041d06f7b6ca681ae770abd6e3c0447dbc304a4f365a4af2dfc3ec10600bef8ac8b5a7400b05d8bd336498fddb4ae3905c10d8e61c98  biscuit-mic-coeff.initd
 fa3f1469db6d0b7077d29208217353a5ebe7bc28337f4960527ae0416c411b4b61cf00c2d15b275b245ebf858cf6fb4737fdf88f5726225af1a06afa6c337cfd  biscuit-persist.initd
@@ -1560,18 +1716,19 @@ bd9146e4a867ba6b47c7bae345cd44868bdacccbaaceb1cd58bee02daa5970f027fb5891b4252ff6
 7e520760aea9521c62e66ad979b7520c2596b8cdf5d1f115248ac8bc556f397c98a512b2e3a5592268d51481d7de8067e5acc0d61813608c476343d8fb1505d3  biscuit-growroot.initd
 b32fcc3110025d19674350a685716c81071668e03b5f7eaf3a3db32e657e8a5454c02b6f283bd59f71abc68c440f504ee676d5aab1571665e62d0a84b0770a02  biscuit-factory-reset.sh
 f32041c30ec81691184497ba3f1dcf1bd20666926eed245d525fcf21ffb382663f887d822b4a063913467a28a832aa957f7b10e05e324b2742d213f8e43adc63  snd-aloop.conf
-36311bbcdda3a4169b621c155fdb21b846812c7e6c765c6e3503bbc5526b6c50c8b68b6a2c33ec0c6339fbed63bd67efa31e1324e083dd0870c9acb12585da11  mbcl.conf
+601205f522e8e56991e957aa43a84750e83f11e35408d07dc68292a8d027b15f80658fe9edd839d12ce48aaf2802bb195824ebd1460e948f7723239f5b786661  mbcl.conf
 9f83b3906a4bc94e04227a5cdf47fb0c811ed896b1504fabeecdd2da31b80a35aaa312a45f0a20a2c589538ff38c71f661bf83ff8a0996ac07a2da6288d8c93f  user-eq.conf
-cf5f4d8aa741c6d35d193761f34765a000f1c5b4c56f32e30a6c609d8a2fd6c5aafa17099a1d54b9fea1cdfa945f0fdea797a59866a8a27a7c0e56a8d76cab3b  biscuit_eq.py
-ff711e050ebde7f72b3110a9759683bc5c325194fbf67cae793889d9cd94aabf00503d295ab306f649419a09740b16698e4ac140ec2be0224315d65f1be68d0e  biscuit-portal.py
+bed2afaaeeeffffdaa1cd52f24663227a8dc57e4d78abf729885afd204daf7abe98c3ed96a2a9b2f0c6d057b2ea72644e676a047cc5d6d6cd669d187f55d593f  biscuit_eq.py
+aedf6ea9a5c760729f1f68c3e4d8b8038cc9dd58ab3e6dd2771545ff4ebfad9262a2ba4078ac96fcedc4a347eece510607b898f5b75360a9ad265573b66a3fb0  biscuit-portal.py
 e59783b0829f5e2e2e055cbbec7d85b865c58208d5b99df21297395f4e59a1d14a1129dd07efb81d5a2f7c554393ec44d1e90b70277fe583dce8589b4e1eda1c  nacl-fast.min.js
-749332b60226859af8e8ad619be1d3e61755b9796af9716f6a8e18d95f76b8a9ad31418945f76de5b7351db9848a28f40eafc9d01a90f538b0e5d72755e9f3cd  biscuit-apps.json
-610fb743dc8fcb24d1d6c2bc39bf41415329a2b540005d0d27eb5c9f4dad9db9fb5f0e36167159cdc5cfa33149b3e7b5e322bd0a9335d290d923e23eba8c6f97  biscuit-reset.conf
-fa2ebef1321fc7704598173587375e8b77686229cc7c527eba83cd3e3c7203cd1176ba3dcb04a6606701fa394f4096c668c6419a97f911b0dde678918616cc45  biscuit-pkgjob.sh
-c00736eafd19ed9a7b99919c367631bc2d3017be3c90b2f283a26f15abbc94fcd0d68dd19548b0de65e76c37c55ae8d9b96010ba8df1bd43722408a15e1ccb62  biscuit-boot-update
-d755c6544cc64c62ef93a48db4220db69356169aeaead18cca49dedabb0aa69ac508903baa559c5135a9d5c466ce9c4b6dce0f676b19b33e06232a70a3d7c0eb  pair-session.sh
+bcf186ff9d18bce3f80b70118750c6b3a7f363285140113105641d3995deb2b2e75a26c6ae65b1439efb2a1bcae853c4c24da634e953583b2047f1e75e417cf3  biscuit-apps.json
+67e1021e79621ca8df5e7de734f4d91ef672b3036ff755dbfcdf153499e58aa1c193c3a02eeda951f2bd944036166c1ffe0cb7bcb624b384cc282a5ea128bf94  biscuit-reset.conf
+9c93d453be39be182f75ff1f4230a3dcee2122c0121441497d6f64329f338678407ff38a99fb040d05b3ee8f8d33d4d0a78a5ac872d3a28ea96f2c5f7d3b0913  biscuit-pkgjob.sh
+90ca285680bb3cc3920bbc3c0d3383781a0ac79e34fcb4f3143eeeda3c9a2253073ba62d13f4b42ff8b6af6c5483045d2f3884c02b8e5b0dc5fe8477b94d8d21  biscuit-boot-update
+fec9ff7adfeab5173d9738cca7d91a4100616c45bbf855da2155f64f2ec26dc3fbff6b0d84f313c06b1050ef6073ecc1bf31c4c88553a27a8b5393a07d4d3586  pair-session.sh
+fd1e11c09909429de58e1a896e958539bf7fd4fb758f09be1e7c8c0dddb020a19c2ce2e98cc31cb6c2edcde72a74f5cf0cd89053f7956426224d20248f961416  biscuit-btlog-filter.awk
 80f7e76cab618ae6c963a652dc1be35421f1c083ac22317b7be57e7889c4213f8ddd3dde7889a584c6aa56527fecaa5348f3c4f5c9a8900e59e3adbb4e277437  device-amazon-biscuit.post-install
-c6fb0a763918038ad6a7e8558c402428d1a1fbef95e5c791bc816630dabe4aa84f41658f8e081e25a153317a5d0e378808253dbe46ed20b439c5067bd202796a  device-amazon-biscuit.post-upgrade
+5b3ce61dbbb32c3d4fe6baf71641a44a0986405eb1b02ff05980a7d56044215f558ac984d3062bb23ba9f866aa8f35fc8c2f05520136a04c9dc6564138b69148  device-amazon-biscuit.post-upgrade
 902c34ab94a28e90e359f7caf292b2b4dc389aa9ccf698fcc10125acc6be2523c035ef56fdde34a6f240e1532b079fb2d455477831aa5aaf96c9f0ba2ef43520  device-amazon-biscuit.pre-upgrade
 6ea110460e9e8ce5ecf007c16380a441c2bb924eb02a06ecdebf94ba779c1782d677fb3c8503cc59ac70c8f2cf717b078a8109485b7780b059128c4d06d64459  biscuit-ring-priorities.json
 2f0bdcbb13c393d0e1e157ebb2b5fbdc2f8dd9cd15fb266b44fa00dd167692871fb32b2f079e0a2629c6b68008bc3ce7ff9e4c28134f8f6ebcb2deca23a1c112  biscuit-profile-assets.json
@@ -1592,7 +1749,7 @@ bc554edbbb044c77d0fc3462e87ceb8366183e835ac188b66531d96a653e532a7a08514ac70c5fdc
 c3c6a64b85f3a38ae22919afa7040ebbe239b73530df8303717b5c2ca29458040af99b3bcddccba77a3dab80fff24eb8f2cc9ea5fbcdf98f7d266d7250a24408  biscuit-echo-reference.h
 ccea3d9564471dd09504ce559b5b4d39f5b297d7e280ab640d8230cb99e7ede0dc6dc49c6758fa9bbee9e735a0eccbece42960d5536025bb829b6fd4486b84c8  biscuit-cvsd.h
 332d64218b9f998e77cd1a3c567b4687bffa08b4fbfcb0cbc5cfac5ff888515b1383dfe15680aae9886736e855b14b54967623a5cc2cac50c5b7eb45f5554923  biscuit-btcall.initd
-9ad092ff14de01850fe5600212e279aa5575d81e0c0746317eb68a5669513793ea1daeb97f86028e7c811f84be3963d5ed4f7381fd082b880e2c4718364031e5  biscuit-mic-stream.sh
+c443aa02cc25f466b13925986f34f807c5f9bf7b605dbb2da636b8ce144cd0625aa4880944ffa4c3d4b81a18fd9e134b24d9f181cd925adc3bd3a9af0a67c212  biscuit-mic-stream.sh
 e2f6eaf49aae4b6820b94dc4a0136bcda6748daba39cb10c83bd111a10b297ddc7ebd37ad81b47329ef1acec19a589520471a2acad21446834f6cff36731d1c2  biscuit-mic-hub.py
 c476a12b7e8cf4fe1333831544c1d6f55c17599aa706f87ba25f6a0ab84645a4accc3b31700ce8f959be9084a3f403b0ac8e16b57e95ff607a1215bb2ee6afb5  biscuit-mic-hub.initd
 52e788e651ecb1c82ad63424d03bfbc543b1836544a84835e29ba3451c4e5dae8ea3b1d6937b220a5b5159a3e26b106464b9e1651fedc4039e35727c9cbb2952  biscuit-direction.py
@@ -1606,61 +1763,62 @@ c476a12b7e8cf4fe1333831544c1d6f55c17599aa706f87ba25f6a0ab84645a4accc3b31700ce8f9
 b4da992bf326228c612c1a2cca291fcd1c8f2c3485cfce3a8066d783e24d82867c24fe8344c5ce27d9f45dfd0b5da53af0db792d91acd1d95fbb8768ee983cef  biscuit-apk-cache-clean
 3f4ee19977929a6426c460b8f614f50a227163e2361a435a04e878f55ded45e2325dc6770d5cc2e75a1e94e051ca6d8c80c011196dbd1ab37b63d0e669d972b2  biscuit-boot-sync
 d7655f5f891d2b2cd67d96938f562234f60b3cc10b62971cb13b2ca3369400f4d9fae766e9925fac1a60ada407611e25b8c32a75e3ac3bb16632fe7436b4b440  biscuit-logcap
+6039f4b634b6e98d264451abde48bdd05858d9ba5f07e6a663175c3f49045a7220519ae275fceac0a04bd2f0f6d3c7f2a73ac4dd7219d0d549488759607c730e  biscuit-hwreport
 7b8f351dc2b97e378f465a641c47f67483de56e026601f394bfce6391431fd8537eab5a842abf6473a29e4e524de08610b756c47e27d7ff6b3905a40feed46c7  biscuit-audio-clock.py
 5b72779e3b15d97521ce232c02ed4e51b29ce69a67286dc9ca521e6ac657bb195bbd8884cd72cfaea3c09be610a657af167c3b4ee4e4da6c8410a36a78dcd417  biscuit-audio-clock.initd
 5ca9aec3528da62f4f8c760778c6ad349600e8143b02c43a066d2c61a2b0c833f5729f1365816c1660c9289bbad1a1f2dd96885050096aa726fb4bffe27a103c  biscuit-audio-policy.py
 5408be5796db729aa77d03d17feddf439a6213c82720865d4a398e512c33cbb4a12a542af70f91adc8ecc09aa7a0654fd828701636baa127b6503b072da8c681  biscuit-call-pump.py
 6945f30ca644439baac6607236111766e7a3a729c72a281cba4d57a8f9a6b64e932d1edc4a5bac1b303ec09849d8f4ace63bbb32d1a7b1045a15f41fd73f282c  biscuit-mic-client.py
 a6b11dbfa56a65e72c1e33ed8305e2408bc4246eada386b0bb8fc379480c3a071927f36265d5af8d456125d668cbd32ab609f2cfd1045896c255b2b7ea298e61  biscuit-mic-restart.py
-241f75a2e118a174b38fd58e5485d7b0b8428b3f0188488ae0cf7666b4c0cedd8448e893fe38e596ec7bc09ec965e096d020523805edcbd95343b2fe109236e9  biscuit_call_profile.py
+9ca9b6f0b8f90774eb9ad3d0ee1cf90f8c49ed0c65938d51162160d20073b983e7c9d6b59deae0e54805d97e7c17aeda05c5fb543dbdf8b772651314c425173b  biscuit_call_profile.py
 a82293043e5387af990228a59ae5de28aa7a425e088f0f49898b9c19798ae714aee53f83d18fe0e2384302dba1833cbe8bc8031e3b3955b37639637a48526431  biscuit-mic-direct.sh
 aa95c3d416b73062178f9021112684cc00e2fcbf276d972d7067adc4c02d8e9f9bbef4ec75c7bfcb5fc6290c08afd08cb10fdf8e775181dc7e676c72c72da46b  biscuit-beam-weights.bin
 92ff0b771b5e6e79d36e37efc5e88c40571dd180cb19efc8a4fd784fd343c83e8b55ff2c12ec303825f540f114b50c75f4398751f83123fa1972f29f9a12d75e  biscuit-apk.rsa.pub
 e53d49b335da2e1255424392a03abbc7cd1b66cccd3cb3836a1c586e5725f08c91502a7e4fb92e59baa1d27a1326bc63aa39a7b819893cfdf64305c45623ceaf  biscuit-beam-weights-stock.bin
 47b4801580ab8cb964bd86e3a37aa96fd8840a3c764d1f6dfe0ec60fd36a979b5b84db060aebd9ca6e7564dcfe01e414242cc80e4bc0f0fd1faa5ca0bf2cdac4  interfaces
 a097a7ebfc11e0ec7723656ef1667e8e4e8b7ed307fd2ae11ff39aea26472a2529e4c45839926c0c9c5278d54e33deb7c07fc799452f0de0126cec5c693c4dee  wlan-defer.conf
-c3f32e88a85cde435532c9a2dc1f047fe352acfb974ebf0ea3c9024cb1d004adac339bc74d0f311a62c862153ad0f4776785f5487a1ce85a48b30cf111352701  biscuit-voice-venv.tar.gz
-e6702e4495d353aa5ed08b71cc7c6085878cc177fd0356e36fd00d0bbc34d4e7b83e220c9c24eb6e71a6d7658f4f6fb3e281a159c47002749978b89bfebb498a  biscuit-sendspin-venv.tar.gz
-80c08408dc9bc7cc445357c49f99308ff3bcf2606c27d54b29d2ef3c40b13f243fa1d0194cf03957ea3e84e9676a2556aa2e483fc1b0cab08ce70651c49f867f  biscuit-sendspin.initd
+9af1315675349a46b3a3c413136bda89c8670771f34870ef4234e4dbdff74e69720b617a90a9e4caa21f0cf01cea8d9ad536ae8f09c926152ea75697189c66bf  biscuit-voice-venv.tar.gz
+939f79179a138265c9d4faeee26858a7f0b687e346823628e21ff4bb981c211bd76ed523a9528a6f74ecd6850bca5090ca672dfb248cc4825ea35ee2b5cc1332  biscuit-sendspin-venv.tar.gz
+0bf94eaa004ec619af7dbffc39a11a858be130d5465ae6e82dc57b387476303edef4dfeae552570f8ee4e1e30518f56b5ae0acb29c597e2c6125b095f047cc2d  biscuit-sendspin.initd
 b5c24cfe5d75d5dbc3024dd09f67c6bb0e1f531d716cddd2de163eccbbccf19142f3a54d19b0a4011b19a9d35416e022de4c6e48833f76bbea562d3b8c6ec875  biscuit-sendspin-watchdog.sh
 13aa842ddcc869c93cd92614adc5e9583532c65cabeb917dea8c4820a05c399d88bb2df2e8e3914f3b8ecdc0fb405534ce5781a07cb76d6596ef78cfeb5960d3  biscuit-sendspin-watchdog.initd
 9c175690a836c505caffbfc1c2f68d2439c1d9712b390e53d305edd780279ccb2c9b460aa8d8e9ab6a4bbb1cce69189bd4f61f06d0f6f689c1849d3a497bbbe7  biscuit-sendspin-volume.sh
 5aec2adf532fa81c8bc072848bba677e0d955c7817e2ebe74c8d332778a9a2ecfb0629ca4a3e18ae5dcb74f66a1a6f9f4924b3d05af4328562dcb30f020fd359  biscuit-sendspin-stream.sh
-b1afde51f35eaa115fd8b0fcf38d633076eef4c36482c12316cdda154a8c25dd4142a851e87e8347b4a2db1ae0bf6ec7d639be0d8e69685ea4ff67642af52519  biscuit_sendspin_viz.py
-b82e4b7f02db22c49aea53e886beda23c2ac0ac6bd031850b35fc232cbcef6aed1f5228052f1e22198cb6afc87f357a7e9bc619b253a010edd4234ecbee03ce8  sendspin-visualizer-roles.diff
-432e916ba9ffbd2c7ac0337f095791045e0e4f216db6927604b5826fa5eb15382e87738dfd545015759d1c04c56bd86c4ccfd9b47ec2760af1e201aeb581151a  sendspin-media-commands.diff
-fc7584549ebf438f8c0b49ac4a5bd64612e4b7b917edc01456ccca89a9927bd9e1a60156daad1e698aca0a90e31f60d20f8abc518d9e19040c71e515190ca07e  sendspin-client-visualizer.diff
-8e57e0a0bb909b6be7fdb2b121f8237d2f9d026c365d1c8930a3c86bdf1594a53ec88a8927dedd5db5260007c1a915a2a2ae068f7d5899fa9abbcb18b7bfcfef  biscuit-sendspin-server.py
-86a38319681429d0c69f62b04838814e7b625bf8e51862f96946dfb028b2fc947ab93bd567e455f5e50ee9df15914f803238ab2894890f6f4e4f73100dc902de  biscuit-lva-processed-mic-profile.patch.txt
-a856b17731c50bb3646c8a89e96f61301cf5a321dec669f9bf37c39cd9e30070e97ced8f45e87200489bb01c8809a9e2b9b7fa2ae8e2c30c0b18fd39c6eb2ca9  biscuit-lva-wake-agc-direct-input.patch.txt
-419ef67aef68f217e65b790be7b9bfc3346992a2681e170a01bdc9b049e13f8764c0fcf70238d8bbb0a36c721484804f2f1c01920c286295f3a309fa7fd34cd8  biscuit-peripheral-discovery.patch.txt
-08c2c3cb4f6e9481064089fa684c09de8b29ac18059e678d60121b330b6ee14dda7d34fd1d7a422e505b0a585a0a0405199ab4708ff9e6a5a5fe9b9d709e400e  biscuit-peripheral-command-events.patch.txt
-a61d0c4cbebfd708dca10d6d47772607b85c29eeb06db46607a46586ee9bcb32315dcb3d093ecc64266f69acb7694f28af17682b54549ca25166ae782e6ce437  biscuit-lva-device-master-volume.patch.txt
-5e800dc640acaa1e370f2e2a2ade620dd25ff9935fa66089b8cc361633e654a8e18693c1ee161239425665c42364c4c2483b6af9094d8ed5d0c3541c8d612978  biscuit-lva-entity-master-volume.patch.txt
-afa8b6f7510f2e262320228b04ea6b0f28819c51ce9aa18ba1565fd1e7263ff71e6d262349a869f8d0515fcd36445d4cea2230d74a26ead467e7425371e22222  biscuit-lva-quiet-broadcast-warning.patch.txt
-5d783e0264af186c609030d097590a184a5d0674f460d7dbac6fb00824d249eb4bb9546996042ccb6b53aaa26b6e7e4216f942b5e4b5f71a8d5bf2062ebd7630  peripheral_api.py
-82a81d7b14057946e7889ddd4a381faeb8f1f41078c8ad7a17ff8417a6c7a58d1c56fc1f55c6f2606fa2497f6c38b2be294d93d52c1821f9fb0855487f9b0aad  entity.py
-ac0b4f3340464b01e10cb6fc4b3ad0ab134f35b592624264a78e9df8cb7d3231ead79bdaed2bb42f4df53f1c0c1fe4077ad97a6cad4b5bac799452e2b5a08819  __main__.py
-ea0454ad6f8cd11e22ec4bf58bdccc5cd31de82d43bc2d4dcb16a03019aae5a526f7e3edd1f18417950175033c1c728b549f2b4fe0a9de691a52b7e685c70260  satellite.py
-b961e8a87e039d249446e448c925abb8cdf31ca80749c619f7a1cbeedeb891cc39e7d86cccb462046235af49e6a6b23a98ca96aa746c2d522e386fb7a31c7374  qualification_v1.py
-1e55f04109efe24b62d09da47139747956e2802d9c95b6dec5459d275b94ac8f452f26beef550dbcf577630c2d2d38eb0b153bbedbe82e96816c92ba42873ae7  peripheral_transport.py
-f1cb07a280c85cd73b6244cdadae8b5d4c7fc4e0062f69b13b4f26bd1512bf1d3701ef26cc06469c95ea1d2c2e20ffe35e6a615584b2367b92cd4f678cb2822b  mpv_player.py
-5f07e0943c3b459edea108b79c89355e95a6e78aa9eabea21e10d49b1186ddc00846a61ab9f651ae618b1175724e2f8fc4945b8d2916fd071f6db0c07df445c4  libmpv.py
-2ca7e4b4a6e91563ff5b0da0896e242dd508245918d7736f8dad112f00c25a1c243d0dbf4a96c7a2314afede0ceb3556fb935981599258bc4975347fa9200cfd  api_server.py
-6c52c9df9bf47a64374af69d7adecb5d7910e4ac04298c20fdb0572462026b819a197ed004dcf6cafd3a055ab1e6ae781268f37d55045d8a591090c4a70b1fd0  biscuit-va-leds.py
+c65a02201ad6ca4fb3526c80138a36c00d04791175cd798936432e2e51f15f28ee98e32203866f58ea97b628b71ea2d2f155cd0408f6089810b8a8e3f78ea549  biscuit_sendspin_viz.py
+9aa27b356abcbd3a8bf44993c9873ffd920cf4d31920150b10654a31ae3f95f3f8453a54f50fa499ee26d99bf87dcb43cdc57eed828c27f71a558dd4a25a0c1f  sendspin-visualizer-roles.diff
+eff0e63b9f017478bec5470419fcc077f0ac587759dc0871374d86743d2baf533acdfabfc04fbbf07b06ad570a8896a1b5668ebde3e776c494a11adc1b0ecdd6  sendspin-client-visualizer.diff
+7e762d7b386eb4b2f91cb284cef89bce8ad46f64717cf7baef53e93673a60d07e3ee3624e90b3988cf6c29f90499df2d8c7e2c621ac3a8cddb82a7a270457049  sendspin-starved-silence.diff
+0df1224bcb649cec8e9706b7b7dd4439d71e0ba2eb7f8f7aa07fad04f068c02a00c8d74a65e9bc4930875e675235a433e14c197302e95bb6a989fa6837fe6ee9  sendspin-volume-feedback.diff
+12e92902e4ceb4c2dd66269fb23efc0ae73d36ffd520a66dd1499c167e45710111d2c5a3d55e0693cedd9f1974b0fe419aece6b54fa79f2005b01e77383a7537  sendspin-stop-fade.diff
+da717df57c671c814640d5b628ffeede42fdde93f33a9e67a0debdf14f7dd225e07ff76c7082edb51d393c783f275f53e83e41cdb6b5198a4276e3d6e16f5a17  biscuit-sendspin-server.py
+d7a823f84596dace4547a07cfb0212ea5c9bf4f1453bf4920542acc38daaec982a5b7db8dffe258a847ab709603e589579535ae7ec4fe30a6ed50cbbb6e7d8fc  peripheral_api.py
+0a7330bae01b4b54c2ffb1ff2d04a4467f1a21253f50f674002a9fd5b1b6bec38e44e8127d0c907ad023bddec74406882b005c4d006951561a524d0f52a6d9ca  entity.py
+28263638bcb214f30aa6f43dffb81e62b04a775c27c351c2c16f5ca56e48533b1ebf6f8d471e2f55cc8431b70c21fc052e0d1a972a52dc1f932884a339b4855a  __main__.py
+dc9ce287470d341190dee323fb190ef64b41ed3864e4992c5984903a440ab02e79236cb9a7b5d7d89a8b5485ea180a88739e3d13c9195f05bdd896c473ff8434  satellite.py
+614e974b14fe400817ccbd47dabe060313c03782752719585ddb5232195f51b61d94687e0e6a07fd5e4a8a34224cc2e7388df8caf960402255b706f92ae16ad6  qualification_v1.py
+d688f744879648bdc593d640c35b9519aa8660c836b95a95465d75e0e30878e83726ca5d281a9321193fa6c55e693bace9fd07dab23d31b6722c2175132b8902  peripheral_transport.py
+877b959b2a89ba413c527567aa9a8216ff738d12ff866c70a42d7ac4e9210b6d8227ff6c1bef7b88bb6960d615882f26cc8e2b45dc2b92228911eb7d87e5d5f6  mpv_player.py
+612c6b0b6a917b38fa4e9f665f8e1ebc05064341462a099f0123f2e385149ea6d6edcb2eca7a467ab726c2c1d5e9806fe45a01e7fc92e2d99479197483c4e3ae  libmpv.py
+630143b6798ceba81132c67f08bf28f33fdf88a4442bcefaddf7620e70b2086cde49ed3344fa400e74965fc7fd9416e6b47082091e0ffcea2abee0e81ea9d91f  api_server.py
+f0d532ad20d27b2cc9202c61daa3306513d41fb7f0bc30c151493dd4b233cc5aabb1fa3d2936a4c07a01f779bc8409fe681d28da3020c62af93b81d45a6e5012  models.py
+12ad0354ffbb027fcd9804fa5da50d1a90d6a4b9480bd8c9244050edc59371f51142190069a48d6209f60cc9720324ba640d2c2962a59ad18c964097825dc30f  pipeline_standard.py
+53ace8e0a167cce9c767d2284c74e69acad2f9918160d42303d13dd6bf6def3207903b43f658636e1416626aa4873e97d3ebf40a73de25cb77130c79f7585859  pipeline_wake_word_verification.py
+355ee6cc03fb5152057b11ba053abe369d73a4d9981ed51c0d1e4bf51941420e85f195e3cbf529ffe163bb16578655040e709df38078ee1821dc8623e138a68f  wake_word_audio.py
+eefce175b21312130e88ac63ff53b59d132a966662932348c8b7a7f61c4582836b76452346ebae46558a9308922598bf46070ee686acf55a2ab83f49474a90eb  wake_word_download.py
+3941020200cbeea16e6fb9f7643fc35fb7992271c5c0ffb867b724840c01d74dd7aa494e841ad01bcf7a26fd0c244a56c20cb6cd7cb828448871ec2237b10894  biscuit-va-leds.py
 56b2e83867d1c9002392c8f2341c0ce67257aeff9619ec282abc7d7e5317b7e9f95043ab0a0b6cc789488889866b03583c9e85c0407f4559641188d713f93f22  biscuit-ring-fx.py
 ba08f5eabaa4ffcba25e7123c4def7ce3e6c574c9dffdefb31c88f54557ead9ffd8190c6fb28c60a6ea23f7bad89b626bc17af50cf3fe54d786cfe4ba6701910  biscuit_ring_config.py
-2865dc7fe8a445d15a7e8229df17a0be393cfbb42014fafd6cadd62d15b7407b64b89832d98d25dd139710e84577499c2ab2d23ce74e5c2baa5433059c465a9e  biscuit_services.py
-a18d893a8c448ec64a618f60dc8e0d77533c3ac678dccd57acf3abc7ceaab8176f945ac77dd7f9e1078ad1d4770b4e2ac67aeb629a2625d478a9e7667e3136fe  biscuit_system.py
-314968dcb29bdec42358c3d7e98c0b25bb40c79c09d78901ebe24d7b626981214d32a4c19496db8768d8873a853fc6d9702b18e66ffbd6ba936cc1c5daad5ccc  biscuit-voice-assistant.initd
+bcf72f1c6c80c57ef2d344d4df3e20f07e623485a9916944fe652408db1f470ea8c5aabf84e1a78a8dbe7c9e7864adab0d0fe6c2ac841aadd52c991ea5e3834f  biscuit_services.py
+003251b6ba8894b4741d76d62da6ba92eb3a1549f81307d6fee74f0caafd16d090d4225795189253ca49bc1aef7bf0884dc05491d667794dcd3f2a4777bb3aec  biscuit_system.py
+054c54fc0dd945fd70b74e57836eb4cd9fbdedbb88d79675b35f3567c97acb693528f1fd18274d7a6775fc134aeba6eb4f421d884cb29c27c7a849d83652b858  biscuit-voice-assistant.initd
 7ab07f402e561ce4859c4a9415721570250a8a08fa931aa29ec08c48cfe9ef830623036abc8a0cefb967cab57a5856f9b39d808790b61b03829f3569a15dc4ce  biscuit-voice-assistant-wait.sh
 d76f7aa7a6accc715af222416a1f3eb31f25ba28a9a32394f96e7f041e2fffc01861f162b063ee42dce5500f35e4ef7510717b14e266361a740c0d08ddd376fb  biscuit-va-leds.initd
 7640267e635f4c979b5b993451faa1b0559b6db217a916fe538d6507616e3aa587a2626929ae2042af12e7c3288ecc518998df2783bbbc64fd30fc09a12648bb  biscuit-pipewire.initd
 35cdf72ca7515333a88af56d06c84bb9a8cde6dff0fbf02fc69ff4dcb14a9bfb130a85a1e6509999fc2a6632cf3e398bfed876cc5f275e024b56ac4e825c1d14  biscuit-mic-pump.initd
 0d9cf798ba57fde449c7b00f82e7daa657379df1f81359298066be23b7bbef377309f77fd4cb4be1bfffcf32f4b66f98af5efe57370e3330d6c0b65f97b8d4ce  10-biscuit-sink.conf
-279865de89ae717980ef1fd626a6778b17f6760a7439d787410ab2dd35ff3fd0021c12c8daab49579b0b1608e81a3705b8370b90a55a3f8d4ef48486f7d99eed  tflite-aarch64-musl.tar.gz
-7628d33c2fdec953ba2a591bbd72f98080dcf59795296e9977dd09bbf0ba86c69ec59c97d05c0b69bd2d117a6256d40c2f62e37dca61ac04e9961adba841635f  biscuit-voice.requirements.lock
-df453cfc81d3d39cbb155269abbd425681cd569f4bd38b1a43f751d742e55fc5aa1589a8361b1bd1245df9bbc854a5c6a87173c9868b4b5dbfa7ac398c409599  biscuit-voice.lock.sha256
+b4be0c85fa486207277db9d23f6f5d3756e64ffb193bc15c5f1242c81c5b43d40ce939af8d8a1b2d61af8f4c8c8af10c764612f3440f638f1fb8c697ccf03bf9  tflite-aarch64-musl.tar.gz
+748a577b2e2c470cb741bcb38fb28a60c12538cad1f308c33d157726f71383e6e1dff8601c9e1d66afac5dc1e63eadfb5a934eff5d19a4470c52ac2af2f93fa0  biscuit-voice.requirements.lock
+c4acbf435e4680c3d6278fc7d345612ab7be6a5a572b76890e234f39c36201fe84cfaacdc0d4765831587b27169968bf85188bca64528094a8b2b773fd005010  biscuit-voice.lock.sha256
 2e5665d4317c8f66b0e632918e0b68328becbc023d5c9ee18dbff36c4693d5d2c3ff1b6ea8374c3ffde8f17589e4c783c24a17a0d0cd66ac96c8b97e38798011  qual-capture.py
-12d384a633778d8b021a45420507526bad4492bb56ced892d2082aa5672a03433f095026f2c3015cf94750c0a6ff1b089ce9e99e21ee063e203ba5080a0afcbd  qual-analyse.py
+7edb19fc577f4e0ed68ed358873a51995b4fb6de6fd3bbdfa1ad3bec2d8b200d430c25bbb3f1590bec7c93f26e5912c0484d715e23ba316b270cf7a1706b4b15  qual-analyse.py
 "

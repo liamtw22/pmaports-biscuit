@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:14 +0000
+Subject: [PATCH] mt8163 biscuit enable afe probe
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0015-mt8163-biscuit-enable-afe-probe.patch (kernel r243)
+---
+ .../boot/dts/mediatek/mt8163-amazon-biscuit.dts      | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index 10a300eac..c23148ecf 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -108,3 +108,15 @@
+ &cpu3 {
+         enable-method = "mediatek,mt8163-smp";
+ };
++
++/*
++ * First audio bring-up step: enable the upstream MT8163 AFE block.
++ * This exposes CPU DAIs only; codec and machine-card support follow later.
++ */
++&audiosys {
++        status = "okay";
++};
++
++&afe {
++        status = "okay";
++};

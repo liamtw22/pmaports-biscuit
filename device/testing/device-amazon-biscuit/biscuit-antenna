@@ -1,0 +1,961 @@
+#!/bin/sh
+# biscuit-antenna: the Wi-Fi antenna switch. busybox ash; runs as root.
+#
+#     /usr/libexec/biscuit-antenna apply
+#     /usr/libexec/biscuit-antenna status
+#     /usr/libexec/biscuit-antenna try a|b|off
+#     /usr/libexec/biscuit-antenna keep | revert
+#     /usr/libexec/biscuit-antenna set a|b|off|auto
+#     /usr/libexec/biscuit-antenna boot-ok
+#
+# Lines 85 and 86 of the SoC's pin controller (ANT_SEL0 and ANT_SEL1) drive
+# an RF switch in front of the MT6625L radio. Nothing sets them at start: both
+# are unclaimed inputs, the switch connects neither antenna path, and the
+# radio hears every band through leakage only. That is "not selected", the
+# state of v1.0 and v1.0.1. Antenna A is line 85 high and 86 low; Antenna B
+# is 85 low and 86 high. "auto" is Antenna A at every start, and then the one
+# that biscuit-antenna-auto finds clearly better (its rules are there). It is
+# the default: with no choice file, an empty one or a word it does not know.
+#
+# One gpioset process (libgpiod 2, -z) holds both lines as outputs under the
+# consumer name biscuit-antenna; /run/biscuit-antenna.state records the
+# choice, the time (seconds since boot), the chip and the holder's pid,
+# written only after gpioset returned 0. The pads keep their level when the
+# holder ends, and a request of the lines as inputs puts them back as found.
+# So nothing but "off" ever requests them as inputs (a read with gpioget
+# would undo the switch), and only "off" calls gpioget. gpioinfo is only a
+# cross-check, in status.
+#
+# apply   wifi.start, after each load of the Wi-Fi driver. Selects the saved
+#         choice, or the trial's while one runs. Never exits non-zero; prints
+#         one line:
+#           antenna: applied a                 (or b; "applied a (on trial)",
+#                                              "applied a (automatic)",
+#                                              "applied a (empty setting,
+#                                              default used)", "applied a
+#                                              (unknown setting, default used)")
+#           antenna: not selected (off)
+#           antenna: not selected (gpio tools missing)
+#           antenna: pin controller not found, switch left as found
+#           antenna: not selected (boot guard: the last N starts ended within five minutes)
+#                                      (the first apply of a guarded boot;
+#                                      later ones: "... (boot guard)")
+#           antenna: not selected (gpioset failed, status N)      (or "timed out")
+#         When this boot's record names the same choice and its holder is
+#         alive, it requests nothing (a second request would find the lines
+#         busy) and prints the same line.
+# status  key=value lines, below. Requests nothing; never runs gpioget or
+#         gpioset.
+# try X   selects X now, for TRIAL_S seconds: a detached watcher goes back to
+#         the saved choice then, unless keep came first. Only keep saves it.
+#         Refused (exit 3) while a Wi-Fi change runs or waits, as
+#         biscuit-netcfg.py refuses a Wi-Fi change while a trial runs.
+# keep    saves the trial's choice and ends the trial.
+# revert  ends the trial and goes back to the saved choice.
+# set X   saves X, ends a trial, and selects X. "set auto" selects Antenna A
+#         and forgets the links lost under it before.
+# boot-ok clears the boot guard's count (apply starts it once per boot,
+#         detached, five minutes after).
+#
+# With the setting auto, whatever selects its antenna (apply, set, the end of
+# a trial) starts biscuit-antenna-auto, detached; whatever selects an antenna
+# ends the one that runs first, with its process group, so that only one
+# process at a time moves the switch. Not started in a boot the guard has left
+# not selected, nor when Antenna A could not be selected. Two verbs are for it
+# alone: "pick a|b" selects and saves nothing (3 unless the setting is auto),
+# "wifi-busy" is 0 while a Wi-Fi change runs or waits, else 1.
+#
+# Exit status: 0 done; 1 not done (the line says why); 2 usage; 3 refused.
+# try and set never touch the boot guard's count.
+#
+# The boot guard. The switch serves the only way into an Echo without a USB
+# cable, and driving these pads from early boot once reset an Echo about a
+# minute after every start. The first apply of each boot (the marker in /run,
+# which every start empties) counts one more start in
+# /opt/persist/antenna.starting and starts one detached boot-ok five minutes
+# later. A start that counts GUARD_LIMIT or more leaves the switch not
+# selected, for the rest of that boot (a marker in /run; boot-ok clears the
+# count, not the marker), and says why once: the later applies of the boot
+# print "antenna: not selected (boot guard)". Counted once per boot: wifi.start
+# loads the driver again on its last attempt and at give-up.
+#
+# Time: every external call a verb waits for runs under timeout, for at most
+# CALL_LIMIT seconds and never past APPLY_LIMIT seconds from the verb's start
+# (STATUS_LIMIT for status), so apply ends within 20 s; it sleeps for no more
+# than 0.2 s at a time. A call that nothing reads (mv, rm, sync, sleep) has its
+# output sent to /dev/null: one that ignores TERM then holds no pipe of
+# wifi.start's open after its timeout has ended this helper. Started detached and not waited for: the boot guard's
+# boot-ok, the trial's watcher, the holder.
+#
+# status keys:
+#   setting=a|b|off|auto     the saved choice, as apply reads it
+#   setting_file=none|empty|ok|unknown
+#   applied=a|b|off|none     this boot's record (none: nothing selected yet)
+#   applied_at=SECONDS       since boot, with a record
+#   chip=gpiochipN           with a record
+#   holder=running|ended|none
+#   held=yes|no|unknown      gpioinfo's consumer of lines 85 and 86
+#   trial=none|a|b|off, and during one trial_previous= and trial_left=SECONDS
+#   With the setting auto, from biscuit-antenna-auto's record:
+#   auto=watching|checking|confirming|stopped|ended|none
+#                            (ended: it should run and does not; none: not
+#                            started)
+#   auto_signal=-NN          dBm, the last reading
+#   auto_hold=none|wifi|update|call|ring|sound|traffic|unknown
+#                            what a look at the other antenna waits for
+#   auto_looks=N auto_changes=N auto_lost=N
+#   auto_result=none|changed|undone|no_gain|lost|in_use|failed
+#   auto_ago=SECONDS         since that result
+#   auto_next=SECONDS        until the next look at the earliest
+#   boot_count=N             starts counted since one stayed up five minutes
+#   boot_limit=N
+#   tools=ok|missing         gpiodetect, gpioset, gpioget and gpioinfo
+#   last=LINE                the last line apply, try, keep, revert or set
+#                            printed in this boot
+#   roam_5g=R1,R2,R3,P1,P2,P3|unreadable
+#                            the Wi-Fi driver's 5 GHz preference, read back
+# No line names a network, an address or a device.
+
+umask 022
+
+# The saved choice: first line a, b, off or auto (case and blanks ignored).
+CHOICE_FILE=/opt/persist/antenna
+STARTING=/opt/persist/antenna.starting
+STATE=/run/biscuit-antenna.state
+COUNTED=/run/biscuit-antenna.counted
+GUARDED=/run/biscuit-antenna.guarded
+TRIAL=/run/biscuit-antenna.trial
+LAST=/run/biscuit-antenna.last
+SELF=/usr/libexec/biscuit-antenna
+AUTO=/usr/libexec/biscuit-antenna-auto
+# Its pid (written here), its record and the links lost under it (its own).
+AUTO_PID=/run/biscuit-antenna.auto.pid
+AUTO_STATE=/run/biscuit-antenna.auto
+AUTO_LOST=/opt/persist/antenna.auto
+UPTIME=/proc/uptime
+ROAM_PARAM=/proc/net/wlan/roam_param
+# A Wi-Fi change from the settings page or set-up, running or waiting: the
+# marks biscuit-netcfg.py's wifi_change_refusal reads.
+WIFI_RUNDIR=/run/biscuit-wifi
+WIFI_GUARD=/run/wifi-trial.active
+WIFI_TRIAL_MARK=/opt/persist/wifi-trial
+WIFI_TRIAL_RESTART=/run/wifi-trial.restart
+WIFI_RESTART_NEEDED=/run/wifi-restart-needed
+WPA_CONF_PREV=/etc/wpa_supplicant/wpa_supplicant.conf.prev
+SETUP_LOCK=/run/biscuit-setup.lock
+
+CHIP_LABEL=1000b000.pinctrl
+LINE_1=85
+LINE_2=86
+CONSUMER=biscuit-antenna
+TRIAL_S=90
+BOOT_OK_S=300
+GUARD_LIMIT=3
+CALL_LIMIT=10
+APPLY_LIMIT=18
+STATUS_LIMIT=8
+POLL_S=1
+
+TAB=$(printf '\t')
+CR=$(printf '\r')
+HAVE_TIMEOUT=no
+command -v timeout >/dev/null 2>&1 && HAVE_TIMEOUT=yes
+# Whole seconds since boot after which nothing more is started (apply, status).
+APPLY_END=""
+
+# UP: whole seconds since boot; false when the clock cannot be read.
+up_s() {
+	UP=""
+	[ -r "$UPTIME" ] || return 1
+	{ read -r UP _rest < "$UPTIME"; } 2>/dev/null
+	UP=${UP%%.*}
+	case "$UP" in
+	""|*[!0-9]*) UP=""; return 1 ;;
+	esac
+	return 0
+}
+
+# "$@" under timeout: CALL_LIMIT seconds at most, and not past APPLY_END.
+# 124, without running it, when no time is left.
+tcall() {
+	_lim=$CALL_LIMIT
+	if [ -n "$APPLY_END" ] && up_s; then
+		_left=$((APPLY_END - UP))
+		[ "$_left" -ge 1 ] || return 124
+		[ "$_left" -lt "$_lim" ] && _lim=$_left
+	fi
+	if [ "$HAVE_TIMEOUT" = yes ]; then
+		timeout "$_lim" "$@"
+	else
+		"$@"
+	fi
+}
+
+past_end() {
+	[ -n "$APPLY_END" ] && up_s && [ "$UP" -ge "$APPLY_END" ]
+}
+
+# APPLY_END from now: SECONDS (APPLY_LIMIT by default).
+start_clock() { # [SECONDS]
+	APPLY_END=""
+	up_s && APPLY_END=$((UP + ${1:-$APPLY_LIMIT}))
+}
+
+# One line on stdout, and the same in $LAST for status.
+say() {
+	printf '%s\n' "$1"
+	{ printf '%s\n' "$1" > "$LAST"; } 2>/dev/null
+}
+
+# NORM: $1 without spaces, tabs and CRs, as a, b, off or auto when it is one
+# of them in any case; anything over 16 characters as it is.
+norm() {
+	NORM=$1
+	[ "${#NORM}" -le 16 ] || return 0
+	_in=$1
+	NORM=""
+	while [ -n "$_in" ]; do
+		_c=${_in%"${_in#?}"}
+		_in=${_in#?}
+		case "$_c" in
+		" "|"$TAB"|"$CR") ;;
+		*) NORM=$NORM$_c ;;
+		esac
+	done
+	case "$NORM" in
+	[aA]) NORM=a ;;
+	[bB]) NORM=b ;;
+	[oO][fF][fF]) NORM=off ;;
+	[aA][uU][tT][oO]) NORM=auto ;;
+	esac
+}
+
+# CHOICE (a, b, off or auto) and HOW (none, empty, ok, unknown) from the choice
+# file; FIRST, the antenna the choice begins with.
+read_choice() {
+	CHOICE=auto
+	FIRST=a
+	HOW=none
+	[ -e "$CHOICE_FILE" ] || return 0
+	HOW=unknown
+	[ -r "$CHOICE_FILE" ] || return 0
+	_l=""
+	{ IFS= read -r _l < "$CHOICE_FILE"; } 2>/dev/null
+	norm "$_l"
+	case "$NORM" in
+	"") HOW=empty ;;
+	a|b|off) CHOICE=$NORM; FIRST=$NORM; HOW=ok ;;
+	auto) CHOICE=auto; HOW=ok ;;
+	esac
+}
+
+# The choice file written whole: beside it, then renamed, then synced.
+save_choice() { # CHOICE
+	{ printf '%s\n' "$1" > "$CHOICE_FILE.tmp"; } 2>/dev/null || return 1
+	tcall mv -f "$CHOICE_FILE.tmp" "$CHOICE_FILE" >/dev/null 2>&1 || return 1
+	tcall sync >/dev/null 2>&1
+	return 0
+}
+
+# This boot's record: S_CHOICE, S_TIME, S_CHIP, S_PID; false without one.
+read_state() {
+	S_CHOICE=""
+	S_TIME=""
+	S_CHIP=""
+	S_PID=""
+	[ -f "$STATE" ] || return 1
+	while IFS='=' read -r _k _v; do
+		case "$_k" in
+		choice) S_CHOICE=$_v ;;
+		time) S_TIME=$_v ;;
+		chip) S_CHIP=$_v ;;
+		pid) S_PID=$_v ;;
+		esac
+	done < "$STATE"
+	case "$S_CHOICE" in
+	a|b|off) return 0 ;;
+	esac
+	return 1
+}
+
+write_state() { # CHOICE CHIP PID
+	up_s
+	{ printf 'choice=%s\ntime=%s\nchip=%s\npid=%s\n' "$1" "$UP" "$2" "$3" > "$STATE"; } 2>/dev/null
+}
+
+# The trial in FILE ($TRIAL by default): T_ID, T_CHOICE, T_PREV, T_END;
+# false without one, or when it does not read whole.
+read_trial() { # [FILE]
+	T_ID=""
+	T_CHOICE=""
+	T_PREV=""
+	T_END=""
+	_tf=${1:-$TRIAL}
+	[ -f "$_tf" ] || return 1
+	while IFS='=' read -r _k _v; do
+		case "$_k" in
+		id) T_ID=$_v ;;
+		choice) T_CHOICE=$_v ;;
+		previous) T_PREV=$_v ;;
+		deadline) T_END=$_v ;;
+		esac
+	done < "$_tf"
+	case "$T_CHOICE" in a|b|off) ;; *) return 1 ;; esac
+	case "$T_PREV" in a|b|off|auto) ;; *) return 1 ;; esac
+	case "$T_END" in ""|*[!0-9]*) return 1 ;; esac
+	[ -n "$T_ID" ]
+}
+
+# The trial moved aside, so that one of keep, revert, set and the watcher
+# acts on it and the others find none. CLAIMED is where it is now.
+claim_trial() {
+	CLAIMED=$TRIAL.$$
+	tcall mv "$TRIAL" "$CLAIMED" >/dev/null 2>&1 || return 1
+	read_trial "$CLAIMED"
+	return 0
+}
+
+# True when PID is a live gpioset process.
+holder_ok() { # PID
+	case "$1" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	_cm=""
+	{ read -r _cm < "/proc/$1/comm"; } 2>/dev/null
+	[ "$_cm" = gpioset ] || return 1
+	kill -0 "$1" 2>/dev/null || return 1
+	_st=""
+	{ read -r _st < "/proc/$1/stat"; } 2>/dev/null
+	case "$_st" in
+	*") Z "*|*") X "*) return 1 ;;
+	esac
+	return 0
+}
+
+# HOLDERS: the pids of the gpioset processes that hold lines for this
+# helper (its consumer name on their command line).
+find_holders() {
+	HOLDERS=""
+	for _d in /proc/[0-9]*; do
+		_p=${_d#/proc/}
+		holder_ok "$_p" || continue
+		_cl=$(tcall tr '\0' ' ' 2>/dev/null < "$_d/cmdline")
+		case "$_cl" in
+		*" -C $CONSUMER "*) HOLDERS="$HOLDERS $_p" ;;
+		esac
+	done
+	HOLDERS=${HOLDERS# }
+}
+
+# True once none of HOLDERS is alive, waiting up to TICKS tenths of a second.
+holders_gone() { # TICKS
+	_t=0
+	while :; do
+		_alive=no
+		for _p in $HOLDERS; do
+			holder_ok "$_p" && _alive=yes
+		done
+		[ "$_alive" = no ] && return 0
+		[ "$_t" -ge "$1" ] && return 1
+		past_end && return 1
+		sleep 0.1 >/dev/null 2>&1
+		_t=$((_t + 1))
+	done
+}
+
+# The lines let go, so that they can be requested again. The pads keep the
+# level they were held at until then.
+stop_holders() {
+	find_holders
+	[ -n "$HOLDERS" ] || return 0
+	kill $HOLDERS 2>/dev/null
+	holders_gone 20 && return 0
+	kill -9 $HOLDERS 2>/dev/null
+	holders_gone 10
+}
+
+# CHIP: the pin controller's gpiochip, by its label and with more than 86
+# lines, from gpiodetect ("gpiochip0 [1000b000.pinctrl] (155 lines)"). Never
+# a chip by its number alone: the numbers follow the order of probing.
+# 1: no such chip; 2: gpiodetect failed (DETECT_RC).
+find_chip() {
+	CHIP=""
+	DETECT_RC=0
+	_det=$(tcall gpiodetect </dev/null 2>/dev/null)
+	DETECT_RC=$?
+	[ "$DETECT_RC" -eq 0 ] || return 2
+	while read -r _n _lb _cnt _r; do
+		[ "$_lb" = "[$CHIP_LABEL]" ] || continue
+		_cnt=${_cnt#"("}
+		case "$_cnt" in
+		""|*[!0-9]*) continue ;;
+		esac
+		[ "$_cnt" -gt "$LINE_2" ] || continue
+		case "$_n" in
+		gpiochip[0-9]|gpiochip[0-9][0-9]|gpiochip[0-9][0-9][0-9]) ;;
+		*) continue ;;
+		esac
+		CHIP=$_n
+		return 0
+	done <<EOF
+$_det
+EOF
+	return 1
+}
+
+# True when PID is a running biscuit-antenna-auto.
+auto_ok() { # PID
+	case "$1" in
+	""|*[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$1" 2>/dev/null || return 1
+	_cl=$(tcall tr '\0' ' ' 2>/dev/null < "/proc/$1/cmdline")
+	case "$_cl" in
+	*biscuit-antenna-auto*) return 0 ;;
+	esac
+	return 1
+}
+
+read_auto_pid() {
+	A_PID=""
+	[ -r "$AUTO_PID" ] && { read -r A_PID < "$AUTO_PID"; } 2>/dev/null
+}
+
+# Ends biscuit-antenna-auto and whatever it runs just now (it leads a process
+# group of its own), so that nobody else moves the switch from here on.
+stop_auto() {
+	read_auto_pid
+	if auto_ok "$A_PID"; then
+		kill -TERM "-$A_PID" 2>/dev/null
+		_t=0
+		while auto_ok "$A_PID"; do
+			if [ "$_t" -ge 20 ] || past_end; then
+				kill -KILL "-$A_PID" 2>/dev/null
+				break
+			fi
+			sleep 0.1 >/dev/null 2>&1
+			_t=$((_t + 1))
+		done
+	fi
+	[ -e "$AUTO_PID" ] || [ -e "$AUTO_STATE" ] || return 0
+	tcall rm -f "$AUTO_PID" "$AUTO_STATE" >/dev/null 2>&1
+}
+
+# Starts it when the setting is auto and Antenna A has just been selected.
+start_auto() {
+	[ "$CHOICE" = auto ] && [ -x "$AUTO" ] || return 0
+	setsid "$AUTO" </dev/null >/dev/null 2>&1 &
+	{ printf '%s\n' "$!" > "$AUTO_PID"; } 2>/dev/null
+}
+
+failed_why() { # TOOL STATUS
+	case "$2" in
+	124|137|143) RES_WHY="$1 timed out" ;;
+	*) RES_WHY="$1 failed, status $2" ;;
+	esac
+}
+
+# Select CHOICE now. RES_OK yes or no; RES_LINE the line to print; RES_WHY,
+# when not, why.
+do_request() { # CHOICE
+	RES_OK=no
+	RES_WHY=""
+	case "$1" in
+	a) _tool=gpioset; _v1=1; _v2=0 ;;
+	b) _tool=gpioset; _v1=0; _v2=1 ;;
+	off) _tool=gpioget ;;
+	*)
+		RES_WHY="unknown setting"
+		RES_LINE="antenna: not selected ($RES_WHY)"
+		return 1 ;;
+	esac
+	if ! command -v gpiodetect >/dev/null 2>&1 || ! command -v "$_tool" >/dev/null 2>&1; then
+		RES_WHY="gpio tools missing"
+		RES_LINE="antenna: not selected ($RES_WHY)"
+		return 1
+	fi
+	find_chip
+	case $? in
+	0) ;;
+	1)
+		RES_WHY="pin controller not found"
+		RES_LINE="antenna: pin controller not found, switch left as found"
+		return 1 ;;
+	*)
+		failed_why gpiodetect "$DETECT_RC"
+		RES_LINE="antenna: not selected ($RES_WHY)"
+		return 1 ;;
+	esac
+	stop_holders
+	tcall rm -f "$STATE" >/dev/null 2>&1
+	if [ "$1" = off ]; then
+		# The one request of the lines as inputs: it puts the pads back as
+		# they were found, and lets them go.
+		tcall gpioget -c "$CHIP" -C "$CONSUMER" "$LINE_1" "$LINE_2" </dev/null >/dev/null 2>&1
+	else
+		# Held until the holder ends; its three streams go nowhere, so that
+		# it keeps no log file or pipe of its caller open.
+		tcall gpioset -c "$CHIP" -C "$CONSUMER" -z "$LINE_1=$_v1" "$LINE_2=$_v2" \
+			</dev/null >/dev/null 2>&1
+	fi
+	_rc=$?
+	if [ "$_rc" -ne 0 ]; then
+		failed_why "$_tool" "$_rc"
+		RES_LINE="antenna: not selected ($RES_WHY)"
+		return 1
+	fi
+	_hp=""
+	if [ "$1" != off ]; then
+		find_holders
+		_hp=${HOLDERS%% *}
+	fi
+	write_state "$1" "$CHIP" "$_hp"
+	RES_OK=yes
+	if [ "$1" = off ]; then
+		RES_LINE="antenna: not selected (off)"
+	else
+		RES_LINE="antenna: applied $1"
+	fi
+	return 0
+}
+
+# The boot guard's count, once per boot. COUNT: the starts counted since the
+# Echo last stayed up BOOT_OK_S seconds, this one included.
+count_boot() {
+	_c=""
+	[ -r "$STARTING" ] && { read -r _c < "$STARTING"; } 2>/dev/null
+	case "$_c" in
+	""|*[!0-9]*) _c=0 ;;
+	esac
+	[ "${#_c}" -le 2 ] || _c=99
+	COUNT=$_c
+	[ -e "$COUNTED" ] && return 0
+	COUNT=$((_c + 1))
+	[ "$COUNT" -le 99 ] || COUNT=99
+	{ printf '%s\n' "$COUNT" > "$STARTING.tmp"; } 2>/dev/null &&
+		tcall mv -f "$STARTING.tmp" "$STARTING" >/dev/null 2>&1 &&
+		tcall sync >/dev/null 2>&1
+	{ printf '' > "$COUNTED"; } 2>/dev/null
+	setsid sh -c "sleep $BOOT_OK_S; exec '$SELF' boot-ok" </dev/null >/dev/null 2>&1 &
+}
+
+do_apply() {
+	start_clock
+	read_choice
+	_want=$FIRST
+	_note=""
+	[ "$CHOICE" = auto ] && _note=" (automatic)"
+	case "$HOW" in
+	empty) _note=" (empty setting, default used)" ;;
+	unknown) _note=" (unknown setting, default used)" ;;
+	esac
+	_auto=$CHOICE
+	if read_trial; then
+		_want=$T_CHOICE
+		_note=" (on trial)"
+		_auto=no
+	fi
+	count_boot
+	# (A trial's watcher starts it again at the trial's end.)
+	stop_auto
+	# Applied already in this boot, and held: request nothing.
+	if read_state && [ "$S_CHOICE" = "$_want" ] &&
+		{ [ "$_want" = off ] || holder_ok "$S_PID"; }; then
+		if [ "$_want" = off ]; then
+			say "antenna: not selected (off)"
+		else
+			say "antenna: applied $_want$_note"
+			[ "$_auto" = auto ] && start_auto
+		fi
+		exit 0
+	fi
+	# The guard's decision holds for the whole boot: its marker in /run stays
+	# after boot-ok has cleared the count, and the full line is said once.
+	if [ -e "$GUARDED" ]; then
+		say "antenna: not selected (boot guard)"
+		exit 0
+	fi
+	if [ "$COUNT" -ge "$GUARD_LIMIT" ]; then
+		{ printf '' > "$GUARDED"; } 2>/dev/null
+		say "antenna: not selected (boot guard: the last $((COUNT - 1)) starts ended within five minutes)"
+		exit 0
+	fi
+	if do_request "$_want" && [ "$_want" != off ]; then
+		RES_LINE="$RES_LINE$_note"
+	fi
+	say "$RES_LINE"
+	[ "$RES_OK" = yes ] && [ "$_auto" = auto ] && start_auto
+	exit 0
+}
+
+# A Wi-Fi change from the settings page or set-up runs, or waits for a
+# restart: true.
+wifi_busy() {
+	[ -d "$SETUP_LOCK" ] && return 0
+	[ -e "$WPA_CONF_PREV" ] && return 0
+	[ -e "$WIFI_TRIAL_MARK" ] && return 0
+	[ -e "$WIFI_TRIAL_RESTART" ] && return 0
+	[ -s "$WIFI_RESTART_NEEDED" ] && return 0
+	if [ -s "$WIFI_GUARD" ]; then
+		_g=""
+		{ read -r _g < "$WIFI_GUARD"; } 2>/dev/null
+		case "$_g" in
+		""|*[!0-9]*) ;;
+		*)
+			_gc=$(tcall tr '\0' ' ' 2>/dev/null < "/proc/$_g/cmdline")
+			case "$_gc" in
+			*wifi.start*) return 0 ;;
+			esac ;;
+		esac
+	fi
+	# The page's change job: its record says running (or it was cut off),
+	# or it holds its lock.
+	if [ -f "$WIFI_RUNDIR/change" ] &&
+		tcall grep -q '"state": *"running"' "$WIFI_RUNDIR/change" >/dev/null 2>&1; then
+		return 0
+	fi
+	if [ -e "$WIFI_RUNDIR/lock" ] && command -v flock >/dev/null 2>&1; then
+		tcall flock -n -x "$WIFI_RUNDIR/lock" true >/dev/null 2>&1
+		# 1: held by another; 124: no answer in time. 126 or 127 (flock
+		# cannot run) counts as no flock at all.
+		case $? in
+		0|126|127) ;;
+		*) return 0 ;;
+		esac
+	fi
+	return 1
+}
+
+do_try() { # WORD
+	norm "$1"
+	_want=$NORM
+	case "$_want" in
+	a|b|off) ;;
+	*) echo "usage: biscuit-antenna try a|b|off" >&2; exit 2 ;;
+	esac
+	start_clock
+	read_choice
+	up_s || UP=0
+	_id=$UP.$$
+	# Written before the Wi-Fi marks are read, so that a change the page
+	# starts from now on is refused (biscuit-netcfg.py), and one that started
+	# before is seen here.
+	if ! { printf 'id=%s\nchoice=%s\nprevious=%s\ndeadline=%s\n' "$_id" "$_want" "$CHOICE" \
+			"$((UP + TRIAL_S))" > "$TRIAL.tmp"; } 2>/dev/null ||
+		! tcall mv -f "$TRIAL.tmp" "$TRIAL" >/dev/null 2>&1; then
+		say "antenna: not changed (the trial could not be recorded)"
+		exit 1
+	fi
+	if wifi_busy; then
+		read_trial && [ "$T_ID" = "$_id" ] && tcall rm -f "$TRIAL" >/dev/null 2>&1
+		say "antenna: refused (a Wi-Fi change is running or waiting)"
+		exit 3
+	fi
+	# Before the request: whatever happens to this process, the trial ends.
+	setsid "$SELF" trial-watch "$_id" </dev/null >/dev/null 2>&1 &
+	stop_auto
+	if do_request "$_want"; then
+		say "antenna: trying $_want for $TRIAL_S s; back to $CHOICE unless kept"
+		exit 0
+	fi
+	_why=$RES_WHY
+	claim_trial && tcall rm -f "$CLAIMED" >/dev/null 2>&1
+	go_back
+	say "antenna: not changed ($_why); ${BACK_LINE#antenna: }"
+	exit 1
+}
+
+do_keep() {
+	start_clock
+	CLAIMED=""
+	if ! claim_trial || [ -z "$T_CHOICE" ]; then
+		[ -n "$CLAIMED" ] && tcall rm -f "$CLAIMED" >/dev/null 2>&1
+		say "antenna: no trial to keep"
+		exit 1
+	fi
+	_kept=$T_CHOICE
+	if save_choice "$_kept"; then
+		tcall rm -f "$CLAIMED" >/dev/null 2>&1
+		say "antenna: kept $_kept"
+		exit 0
+	fi
+	tcall rm -f "$CLAIMED" >/dev/null 2>&1
+	go_back
+	say "antenna: not kept (the setting could not be saved); ${BACK_LINE#antenna: }"
+	exit 1
+}
+
+# Back to the saved choice. RES_OK and the line as do_request's.
+go_back() {
+	read_choice
+	stop_auto
+	if do_request "$FIRST"; then
+		BACK_LINE="antenna: back to $CHOICE"
+		start_auto
+	else
+		BACK_LINE="antenna: back to $CHOICE failed ($RES_WHY)"
+	fi
+}
+
+do_revert() {
+	start_clock
+	CLAIMED=""
+	if ! claim_trial; then
+		say "antenna: no trial to undo"
+		exit 1
+	fi
+	tcall rm -f "$CLAIMED" >/dev/null 2>&1
+	go_back
+	say "$BACK_LINE"
+	[ "$RES_OK" = yes ] && exit 0
+	exit 1
+}
+
+# The detached watcher of one trial (ID): at its deadline, unless keep,
+# revert, set or a newer trial came first, back to the saved choice.
+do_watch() { # ID
+	[ -n "$1" ] || exit 2
+	_polls=0
+	while :; do
+		read_trial || exit 0
+		[ "$T_ID" = "$1" ] || exit 0
+		if up_s; then
+			[ "$UP" -ge "$T_END" ] && break
+		elif [ "$_polls" -ge "$TRIAL_S" ]; then
+			# No clock: one poll a second.
+			break
+		fi
+		_polls=$((_polls + 1))
+		sleep "$POLL_S"
+	done
+	start_clock
+	claim_trial || exit 0
+	if [ "$T_ID" != "$1" ]; then
+		# A newer trial took its place meanwhile: it stays.
+		[ -e "$TRIAL" ] || tcall mv "$CLAIMED" "$TRIAL" >/dev/null 2>&1
+		tcall rm -f "$CLAIMED" >/dev/null 2>&1
+		exit 0
+	fi
+	tcall rm -f "$CLAIMED" >/dev/null 2>&1
+	go_back
+	say "$BACK_LINE (the trial ended without keep)"
+	exit 0
+}
+
+do_set() { # WORD
+	norm "$1"
+	_want=$NORM
+	case "$_want" in
+	a|b|off|auto) ;;
+	*) echo "usage: biscuit-antenna set a|b|off|auto" >&2; exit 2 ;;
+	esac
+	start_clock
+	if ! save_choice "$_want"; then
+		say "antenna: not set (the setting could not be saved)"
+		exit 1
+	fi
+	CLAIMED=""
+	[ -e "$TRIAL" ] && claim_trial && tcall rm -f "$CLAIMED" >/dev/null 2>&1
+	stop_auto
+	tcall rm -f "$AUTO_LOST" "$AUTO_LOST.tmp" >/dev/null 2>&1
+	read_choice
+	if do_request "$FIRST" && [ "$CHOICE" = auto ]; then
+		RES_LINE="$RES_LINE (automatic)"
+		start_auto
+	fi
+	say "$RES_LINE"
+	[ "$RES_OK" = yes ] && exit 0
+	exit 1
+}
+
+# For biscuit-antenna-auto alone: selects, and saves nothing.
+do_pick() { # WORD
+	case "$1" in
+	a|b) ;;
+	*) echo "usage: biscuit-antenna pick a|b" >&2; exit 2 ;;
+	esac
+	start_clock
+	read_choice
+	[ "$CHOICE" = auto ] && [ ! -e "$TRIAL" ] || exit 3
+	do_request "$1"
+	printf '%s\n' "$RES_LINE"
+	[ "$RES_OK" = yes ] && exit 0
+	exit 1
+}
+
+boot_ok() {
+	tcall rm -f "$STARTING" "$STARTING.tmp" >/dev/null 2>&1
+	tcall sync >/dev/null 2>&1
+	exit 0
+}
+
+# R1,R2,R3,P1,P2,P3 from the driver's read-back ("rssiRangeHi:-60" and so
+# on), or false. One read() of the file: the driver answers only the first.
+roam_read() {
+	ROAM=""
+	_rp=$(tcall cat "$ROAM_PARAM" 2>/dev/null) || return 1
+	_r1=""; _r2=""; _r3=""; _p1=""; _p2=""; _p3=""
+	# (Blanks around the colon, if a driver prints them, are field breaks.)
+	while IFS=": $TAB" read -r _k _v; do
+		case "$_v" in
+		""|*[!0-9-]*) continue ;;
+		esac
+		case "$_k" in
+		rssiRangeHi) _r1=$_v ;;
+		rssiRangeMed) _r2=$_v ;;
+		rssiRangeLo) _r3=$_v ;;
+		pref5GhzHi) _p1=$_v ;;
+		pref5GhzMed) _p2=$_v ;;
+		pref5GhzLow) _p3=$_v ;;
+		esac
+	done <<EOF
+$_rp
+EOF
+	[ -n "$_r1" ] && [ -n "$_r2" ] && [ -n "$_r3" ] && [ -n "$_p1" ] && [ -n "$_p2" ] && [ -n "$_p3" ] ||
+		return 1
+	ROAM="$_r1,$_r2,$_r3,$_p1,$_p2,$_p3"
+}
+
+# What biscuit-antenna-auto recorded, word by word: a number is a number, and
+# a word one of its own.
+auto_status() {
+	_as=none; _an=""; _ah=""; _al=""; _ac=""; _ar=""; _aa=""; _ax=""; _ao=""
+	if [ -f "$AUTO_STATE" ]; then
+		while IFS='=' read -r _k _v; do
+			case "$_k=$_v" in
+			state=watching|state=checking|state=confirming|state=stopped) _as=$_v ;;
+			hold=none|hold=wifi|hold=update|hold=call|hold=ring|hold=sound|hold=traffic|hold=unknown)
+				_ah=$_v ;;
+			result=none|result=changed|result=undone|result=no_gain|result=lost|result=in_use|result=failed)
+				_ar=$_v ;;
+			signal=-[1-9][0-9]|signal=-1[01][0-9]) _an=$_v ;;
+			*=|*=*[!0-9]*) ;;
+			looks=*) _al=$_v ;;
+			changes=*) _ac=$_v ;;
+			result_at=*) _aa=$_v ;;
+			next_at=*) _ax=$_v ;;
+			lost=*) _ao=$_v ;;
+			esac
+		done < "$AUTO_STATE"
+	fi
+	read_auto_pid
+	case "$_as" in
+	stopped) ;;
+	*)
+		if auto_ok "$A_PID"; then
+			# Just started: no record yet.
+			[ "$_as" = none ] && _as=watching
+		elif [ -n "$A_PID" ]; then
+			_as=ended
+		fi ;;
+	esac
+	echo "auto=$_as"
+	[ "$_as" != none ] || return 0
+	[ -z "$_an" ] || echo "auto_signal=$_an"
+	[ -z "$_ah" ] || echo "auto_hold=$_ah"
+	[ -z "$_al" ] || echo "auto_looks=$_al"
+	[ -z "$_ac" ] || echo "auto_changes=$_ac"
+	[ -z "$_ao" ] || echo "auto_lost=$_ao"
+	[ -z "$_ar" ] || echo "auto_result=$_ar"
+	up_s || return 0
+	if [ -n "$_aa" ] && [ "$_ar" != none ] && [ "$UP" -ge "$_aa" ]; then
+		echo "auto_ago=$((UP - _aa))"
+	fi
+	if [ -n "$_ax" ] && [ "$_as" = watching ]; then
+		_ax=$((_ax - UP))
+		[ "$_ax" -ge 0 ] || _ax=0
+		echo "auto_next=$_ax"
+	fi
+}
+
+do_status() {
+	start_clock "$STATUS_LIMIT"
+	read_choice
+	echo "setting=$CHOICE"
+	echo "setting_file=$HOW"
+	if read_state; then
+		echo "applied=$S_CHOICE"
+		echo "applied_at=$S_TIME"
+		echo "chip=$S_CHIP"
+		if [ "$S_CHOICE" = off ]; then
+			echo "holder=none"
+		elif holder_ok "$S_PID"; then
+			echo "holder=running"
+		else
+			echo "holder=ended"
+		fi
+	else
+		echo "applied=none"
+		echo "holder=none"
+	fi
+	_held=unknown
+	case "$S_CHIP" in
+	gpiochip[0-9]|gpiochip[0-9][0-9]|gpiochip[0-9][0-9][0-9])
+		if command -v gpioinfo >/dev/null 2>&1; then
+			_gi=$(tcall gpioinfo -c "$S_CHIP" "$LINE_1" "$LINE_2" </dev/null 2>/dev/null)
+			if [ $? -eq 0 ]; then
+				_n=0
+				while IFS= read -r _gl; do
+					case "$_gl" in
+					*"consumer=\"$CONSUMER\""*|*"consumer=$CONSUMER") _n=$((_n + 1)) ;;
+					esac
+				done <<EOF
+$_gi
+EOF
+				_held=no
+				[ "$_n" -eq 2 ] && _held=yes
+			fi
+		fi ;;
+	esac
+	echo "held=$_held"
+	if read_trial; then
+		_tl=0
+		up_s && [ "$T_END" -gt "$UP" ] && _tl=$((T_END - UP))
+		echo "trial=$T_CHOICE"
+		echo "trial_previous=$T_PREV"
+		echo "trial_left=$_tl"
+	else
+		echo "trial=none"
+	fi
+	[ "$CHOICE" = auto ] && auto_status
+	_c=""
+	[ -r "$STARTING" ] && { read -r _c < "$STARTING"; } 2>/dev/null
+	case "$_c" in
+	""|*[!0-9]*) _c=0 ;;
+	esac
+	echo "boot_count=$_c"
+	echo "boot_limit=$GUARD_LIMIT"
+	_tools=ok
+	for _t in gpiodetect gpioset gpioget gpioinfo; do
+		command -v "$_t" >/dev/null 2>&1 || _tools=missing
+	done
+	echo "tools=$_tools"
+	_l=""
+	[ -r "$LAST" ] && { IFS= read -r _l < "$LAST"; } 2>/dev/null
+	echo "last=$_l"
+	if roam_read; then
+		echo "roam_5g=$ROAM"
+	else
+		echo "roam_5g=unreadable"
+	fi
+	exit 0
+}
+
+case "${1:-}" in
+apply) do_apply ;;
+status) do_status ;;
+try) do_try "${2:-}" ;;
+keep) do_keep ;;
+revert) do_revert ;;
+set) do_set "${2:-}" ;;
+boot-ok) boot_ok ;;
+trial-watch) do_watch "${2:-}" ;;
+pick) do_pick "${2:-}" ;;
+wifi-busy)
+	start_clock "$STATUS_LIMIT"
+	wifi_busy && exit 0
+	exit 1 ;;
+*)
+	echo "usage: biscuit-antenna apply | status | try a|b|off | keep | revert | set a|b|off|auto | boot-ok" >&2
+	exit 2 ;;
+esac

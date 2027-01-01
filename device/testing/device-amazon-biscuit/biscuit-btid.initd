@@ -17,6 +17,41 @@ description="Announce Biscuit's real Bluetooth device identity"
 CONF=/etc/bluetooth/main.conf
 WANT="DeviceID = bluetooth:0171:0110:0100"
 
+# What BlueZ does when a phone it already has a bond with pairs again, which is
+# what happens after "forget this device" on the phone alone. The default,
+# never, refuses, and the phone says "incorrect PIN or passkey". confirm asks
+# the pairing agent, which biscuit-pair-session answers only while a pairing
+# window is open. Not always: BlueZ would then accept it with no window open,
+# from anything that uses a known phone's address. A value the owner has set
+# (a line that is not commented out) is left alone. Without this line pairing
+# works as before, so failing to write it is no reason to fail the service.
+set_repairing() {
+	grep -qE "^[[:space:]]*JustWorksRepairing[[:space:]]*=" "$CONF" && return 0
+	if grep -qE "^[[:space:]]*#[[:space:]]*JustWorksRepairing[[:space:]]*=" "$CONF"; then
+		sed -i "s|^[[:space:]]*#[[:space:]]*JustWorksRepairing[[:space:]]*=.*|JustWorksRepairing = confirm|" "$CONF"
+	else
+		sed -i "s|^\[General\][[:space:]]*$|&\nJustWorksRepairing = confirm|" "$CONF"
+	fi
+}
+
+# bluetoothd is started again when it dies. bluez's own service starts it once,
+# so after a crash there was no Bluetooth until a restart of the Echo. bluealsa,
+# biscuit-btaudio and the others find the new one by themselves. The file is
+# bluez-openrc's to ship, and it ships none, so the lines are added here; a
+# "supervisor=" line the owner has put there (an empty one turns this off) is
+# left alone. Not for ever: ten times in ten minutes, then it stays down.
+RCCONF=/etc/conf.d/bluetooth
+set_supervisor() {
+	grep -qsE "^[[:space:]]*supervisor=" "$RCCONF" && return 0
+	cat >> "$RCCONF" <<-EOF
+		# Added by biscuit-btid: start bluetoothd again when it dies.
+		supervisor=supervise-daemon
+		respawn_delay=2
+		respawn_max=10
+		respawn_period=600
+	EOF
+}
+
 depend() {
 	before bluetooth
 	need localmount
@@ -29,6 +64,9 @@ start() {
 		eend 0 "no $CONF; bluez not installed"
 		return 0
 	fi
+
+	set_repairing || ewarn "could not set JustWorksRepairing in $CONF"
+	set_supervisor || ewarn "could not write $RCCONF"
 
 	if grep -q "^${WANT}$" "$CONF"; then
 		eend 0 "already set"

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Bring Wi-Fi up at boot, and do not stop until there is actually an address.
+# Bring Wi-Fi up at boot on the saved network, and hand over to setup mode
+# when it cannot be joined.
 #
 # Runs from /etc/local.d, because the "local" service is already in the default
 # runlevel and it runs late enough that wlan0 exists (the module autoloads via
@@ -15,8 +16,11 @@
 # attempt is only counted as success once udhcpc returns an address, and a
 # failed attempt blacklists that BSS and tries again.
 #
-# This is what keeps the device reachable when it is not plugged into the
-# development host, so it retries rather than giving up.
+# Four attempts, then setup mode, so that a changed password or a new router
+# can be fixed from a phone. An access point that accepts the key but gives no
+# address is first asked again until DHCP_WAIT seconds after that first
+# association (0: not at all): a router's DHCP server can start minutes after
+# its radio, as after a power cut.
 
 CONF=/etc/wpa_supplicant/wpa_supplicant.conf
 # A network setup saved to be tried at this start (biscuit-setup.sh
@@ -41,8 +45,41 @@ LOG=/var/log/wifi-start.log
 # existing file's mode.)
 { touch "$LOG"; chmod 640 "$LOG"; chgrp wheel "$LOG"; } 2>/dev/null
 ATTEMPTS=4
+# The driver's 5 GHz preference ("roam_5g_bias R1,R2,R3,P1,P2,P3" in
+# ROAM_PARAM: a 5 GHz access point heard above R1 dBm gets P1 more, above R2
+# P2, above R3 P3), written after each load of the driver while an antenna is
+# selected (radio_after_load). Empty: not written, the driver's own values.
+# The plan's starting point is -65,-72,-78,25,20,20; the value shipped is to
+# be set from the far-spot measurement, not before (question B6). A value in
+# ROAM_5G_OVERRIDE, of the same shape, is used instead: for that measurement
+# only.
+ROAM_5G_BIAS=""
+# An access point that accepts the key (wpa_state COMPLETED: with a WPA2
+# passphrase the 4-way handshake passed, so the saved password is right) but
+# gives no address is asked again until this many seconds after that first
+# association, before the start gives up: a router's DHCP server can start
+# minutes after its radio. On 2026-11-23 four quick attempts ended 154 s
+# after wlan0 came up, the router's radio on and its DHCP server not yet.
+# 0 turns the wait off: four attempts, as before.
+DHCP_WAIT=300
+# However fast the attempts go, no more than this many.
+MAX_ATTEMPTS=40
+# Seconds since boot, for DHCP_WAIT.
+UPTIME=/proc/uptime
+# Tells the setup session this start asks for that the give-up below asked
+# for it (biscuit-setup.sh GIVEUP_MARK): the uptime of the give-up, one
+# number, root only.
+GIVEUP_MARK=/run/biscuit-setup.giveup
 
 log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
+
+# Whole seconds since boot; false, printing nothing, when they cannot be read
+# (the loop below then ends after ATTEMPTS attempts, as before).
+now() {
+	_u=$(cut -d. -f1 "$UPTIME" 2>/dev/null)
+	case "$_u" in ""|*[!0-9]*) return 1 ;; esac
+	echo "$_u"
+}
 
 # biscuit-ring.py plays the ring animations; this is its documented FIFO.
 # Silent no-op when the ring service is not up, so Wi-Fi never depends on it.
@@ -217,24 +254,75 @@ load_driver || {
 	exit 1
 }
 
-# Match stock's regulatory domain and power-save posture.
+# The country the owner confirmed at set-up (biscuit-setup.sh join()); US,
+# as stock has it, when none is saved.
 #
-# Stock reports "Country: US" from /proc/net/wlan/country and carries
-# persist.sys.wifi.country_code=US. We were leaving the driver on its built-in
-# default, which constrains the usable channels and transmit power. It is the
-# same driver and the same writable proc entry on both sides, so this is
-# parity rather than a guess.
+# The driver keeps a channel list and power limits of its own for each
+# country, and drops every network outside that list from its scans
+# (rlmDomainIsLegalChannel). It takes its country from this proc entry only:
+# `iw reg set` and country= in wpa_supplicant.conf reach the kernel, not the
+# driver. This used to write US whatever was chosen, and the US list ends at
+# 2.4 GHz channel 11, so an Echo elsewhere never found a network on channel
+# 12 or 13. The driver keeps only US, CA, JP, IN, DE, FR, IT, ES, GB and AT as
+# they are given (rlm_get_support_country, before its table of groups is
+# read); every other country gets its world list, which has 1 to 13 and every
+# 5 GHz channel. Canada and Mexico are given as US: the driver's own list for
+# Canada ends at 11 too and lacks 120 to 128, which the Echo could use until
+# now, and Mexico stays as it was.
+REGION_SAVED=/opt/persist/region
+DRV_COUNTRY=/proc/net/wlan/country
+saved_country() {
+	_sc=$(cat "$REGION_SAVED" 2>/dev/null)
+	case "$_sc" in
+	[A-Z][A-Z]) echo "$_sc" ;;
+	*) echo US ;;
+	esac
+}
+
+# Whose list the driver uses for a country. This and set_country are the same
+# in biscuit-setup.sh.
+drv_list() { case "$1" in CA|MX) echo US ;; *) echo "$1" ;; esac; }
+# Give the driver a country; false when it refused it.
+#
+# The kernel gets it first, with iw: the driver passes what it is given on to
+# the kernel, which keeps only the channels two different countries share, and
+# from then on ignores a country set by hand. Afterwards the kernel is taken
+# to its world rules and then to the owner's country: the driver switches on
+# every channel of its own list, and only a change of country makes the kernel
+# switch off again those the country does not allow (the driver's world list
+# is wider than some countries' rules).
+set_country() { # CC
+	_drv=$(drv_list "$1")
+	iw reg set $_drv 2>/dev/null
+	{ echo $_drv > "$DRV_COUNTRY"; } 2>/dev/null
+	_rc=$?
+	iw reg set 00 2>/dev/null && iw reg set "$1" 2>/dev/null
+	return $_rc
+}
+
+# The country, and stock's power-save posture.
 #
 # Power save: Biscuit is mains-powered and stock runs DTIM Skip Count 0, so
 # there is nothing to win by letting the station doze between beacons, and
 # dozing is a routine cause of intermittent reachability.
 #
-# Neither setting has been measured as a fix for anything here - they are cheap
-# parity with stock, not a diagnosis. Both are non-fatal if unsupported.
+# Power save off has not been measured as a fix for anything here - it is
+# cheap parity with stock, not a diagnosis. Both are non-fatal if unsupported.
 set_radio_defaults() {
-	if [ -w /proc/net/wlan/country ]; then
-		if echo US > /proc/net/wlan/country 2>/dev/null; then
-			log "regulatory domain set to US"
+	if [ -w "$DRV_COUNTRY" ]; then
+		_cc=$(saved_country)
+		# US as it always was: the driver's US list holds no channel that the
+		# kernel's US rules forbid.
+		_ok=no
+		if [ "$_cc" = US ]; then
+			{ echo US > "$DRV_COUNTRY"; } 2>/dev/null && _ok=yes
+		else
+			set_country "$_cc" && _ok=yes
+		fi
+		if [ $_ok = yes ]; then
+			log "regulatory domain set to $_cc"
+		else
+			log "regulatory domain: the driver refused $_cc"
 		fi
 	fi
 	if command -v iw >/dev/null 2>&1; then
@@ -243,7 +331,137 @@ set_radio_defaults() {
 		fi
 	fi
 }
-set_radio_defaults
+
+# The antenna switch. biscuit-antenna selects the saved antenna (A when none
+# is saved) and prints one line, which goes to the log; it holds the switch
+# from then on, and a second apply after a reload finds it held. Whatever it
+# does or fails to do, the start goes on: no exit here, at most 20 s, and
+# nothing in the join below reads the switch. ANTENNA_ON is yes only while
+# an antenna is selected (the 5 GHz preference below needs one).
+ANTENNA=/usr/libexec/biscuit-antenna
+ANTENNA_ON=no
+antenna_apply() {
+	ANTENNA_ON=no
+	if [ ! -x "$ANTENNA" ]; then
+		log "antenna: $ANTENNA missing; switch left as found"
+		return 0
+	fi
+	if command -v timeout >/dev/null 2>&1; then
+		_al=$(timeout 20 "$ANTENNA" apply </dev/null 2>/dev/null) || true
+	else
+		_al=$("$ANTENNA" apply </dev/null 2>/dev/null) || true
+	fi
+	# Its first line only, and not a long one.
+	_al=${_al%%"
+"*}
+	[ "${#_al}" -le 200 ] || _al="antenna: an answer too long to log from $ANTENNA"
+	case "$_al" in
+	"antenna: applied a"|"antenna: applied b"|"antenna: applied a ("*|"antenna: applied b ("*)
+		ANTENNA_ON=yes ;;
+	esac
+	log "${_al:-antenna: no answer from $ANTENNA}"
+	return 0
+}
+
+# True when $1 has the shape of ROAM_5G_BIAS: R1,R2,R3,P1,P2,P3, whole
+# numbers without leading zeros, R1 > R2 > R3 within -100..-30 (dBm) and each
+# P within 0..255 (the driver keeps 8 bits of each).
+bias_shape() {
+	[ "${#1}" -le 32 ] || return 1
+	case "$1" in
+	""|*[!0-9,-]*|,*|*,|*,,*) return 1 ;;
+	esac
+	_bs=$1,
+	_bn=0
+	_bp=""
+	while [ -n "$_bs" ]; do
+		_bf=${_bs%%,*}
+		_bs=${_bs#*,}
+		_bn=$((_bn + 1))
+		if [ "$_bn" -le 3 ]; then
+			case "$_bf" in
+			-[1-9][0-9]|-100) ;;
+			*) return 1 ;;
+			esac
+			[ "$_bf" -le -30 ] || return 1
+			[ -z "$_bp" ] || [ "$_bf" -lt "$_bp" ] || return 1
+			_bp=$_bf
+		else
+			case "$_bf" in
+			[0-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;;
+			*) return 1 ;;
+			esac
+			[ "$_bf" -le 255 ] || return 1
+		fi
+	done
+	[ "$_bn" -eq 6 ]
+}
+
+# The 5 GHz preference, after a load and before the first connect on it (the
+# driver keeps it in the loaded module only; moving bands on a live link
+# needs a disconnect). Only while an antenna is selected: the floor R3 is
+# chosen with the antenna on. Logs what the driver reads back.
+ROAM_PARAM=/proc/net/wlan/roam_param
+ROAM_5G_OVERRIDE=/etc/biscuit/roam-5g-bias
+roam_bias() {
+	_rb=$ROAM_5G_BIAS
+	_rf=ROAM_5G_BIAS
+	if [ -s "$ROAM_5G_OVERRIDE" ]; then
+		_ro=""
+		{ read -r _ro < "$ROAM_5G_OVERRIDE"; } 2>/dev/null
+		if bias_shape "$_ro"; then
+			_rb=$_ro
+			_rf=$ROAM_5G_OVERRIDE
+		else
+			log "roam 5g bias: $ROAM_5G_OVERRIDE is not R1,R2,R3,P1,P2,P3; not used"
+		fi
+	fi
+	[ -n "$_rb" ] || return 0
+	if [ "$ANTENNA_ON" != yes ]; then
+		log "roam 5g bias: not written (no antenna selected)"
+		return 0
+	fi
+	if ! bias_shape "$_rb"; then
+		log "roam 5g bias: $_rf is not R1,R2,R3,P1,P2,P3; not written"
+		return 0
+	fi
+	if ! { echo "roam_5g_bias $_rb" > "$ROAM_PARAM"; } 2>/dev/null; then
+		log "roam 5g bias: $ROAM_PARAM refused $_rb"
+		return 0
+	fi
+	# The proc file answers its first read only: one cat, then the lines.
+	_rp=$(cat "$ROAM_PARAM" 2>/dev/null)
+	_r1=""; _r2=""; _r3=""; _p1=""; _p2=""; _p3=""
+	while IFS=": 	" read -r _rk _rv; do
+		case "$_rv" in
+		""|*[!0-9-]*) continue ;;
+		esac
+		case "$_rk" in
+		rssiRangeHi) _r1=$_rv ;;
+		rssiRangeMed) _r2=$_rv ;;
+		rssiRangeLo) _r3=$_rv ;;
+		pref5GhzHi) _p1=$_rv ;;
+		pref5GhzMed) _p2=$_rv ;;
+		pref5GhzLow) _p3=$_rv ;;
+		esac
+	done <<EOF
+$_rp
+EOF
+	_rr="$_r1,$_r2,$_r3,$_p1,$_p2,$_p3"
+	[ "$_rr" = ",,,,," ] && _rr="nothing"
+	log "roam 5g bias: wrote $_rb ($_rf); the driver reads back $_rr"
+	return 0
+}
+
+# After each load of the driver (a reload makes a new instance, which has
+# lost all of it): the antenna, then the regulatory domain and power save,
+# then the 5 GHz preference.
+radio_after_load() {
+	antenna_apply
+	set_radio_defaults
+	roam_bias
+}
+radio_after_load
 
 # Bring Bluetooth up now that the Wi-Fi driver is loaded.
 #
@@ -571,8 +789,28 @@ ip link set $IFACE up
 # the success and give-up paths below - never left looping.
 ring "play $WIFI_ANIM"
 
+# When the loop may end: after ATTEMPTS attempts (the last one's driver
+# reload included), unless an access point accepted the key and has not yet
+# had DHCP_WAIT seconds since it first did. Ended at ATTEMPTS, as before,
+# when the time cannot be read, when the helper is missing (its old udhcpc
+# call would leave a client in the background at every attempt), when wlan0
+# has gone (the give-up below reloads the driver), and while a setup session
+# holds its lock (no owner account: it runs beside this loop). Never more
+# than MAX_ATTEMPTS.
+assoc_t=""
+may_give_up() {
+	[ "$attempt" -ge "$ATTEMPTS" ] || return 1
+	[ "$attempt" -ge "$MAX_ATTEMPTS" ] && return 0
+	[ -d /sys/class/net/$IFACE ] || return 0
+	[ -d "$SETUP_LOCK" ] && return 0
+	[ -x "$DHCP" ] || return 0
+	[ -n "$assoc_t" ] || return 0
+	_n=$(now) || return 0
+	[ $((_n - assoc_t)) -ge "$DHCP_WAIT" ]
+}
+
 attempt=1
-while [ $attempt -le $ATTEMPTS ]; do
+while :; do
 	pgrep wpa_supplicant >/dev/null 2>&1 || \
 		wpa_supplicant -B -i $IFACE -c "$CONF" -D nl80211 >/dev/null 2>&1
 
@@ -587,15 +825,17 @@ while [ $attempt -le $ATTEMPTS ]; do
 	done
 
 	if [ "$state" = "COMPLETED" ]; then
+		[ -n "$assoc_t" ] || assoc_t=$(now)
 		bssid=$(wpa_cli -i $IFACE status 2>/dev/null | sed -n 's/^bssid=//p')
 		freq=$(wpa_cli -i $IFACE status 2>/dev/null | sed -n 's/^freq=//p')
+		case "$freq" in ""|*[!0-9]*) freq="?" ;; esac
 		# Up to four discovers three seconds apart, as before. A server that
 		# needs longer fails the attempt: no client is left asking in the
 		# background (see wlan_dhcp).
 		wlan_dhcp start
 
 		if have_ip; then
-			log "up: $(ip -o -4 addr show $IFACE | awk '{print $4}') bssid=$bssid freq=$freq attempt=$attempt"
+			log "up: freq=$freq attempt=$attempt"
 			ring "stop $WIFI_ANIM"
 			[ "$trial" = yes ] && trial_kept
 			exit 0
@@ -605,7 +845,11 @@ while [ $attempt -le $ATTEMPTS ]; do
 		# Associated but no address: this BSS is not usable. Blacklist it so
 		# the next attempt picks a different one, rather than looping onto
 		# the same dead AP.
-		log "attempt $attempt: associated to $bssid ($freq MHz) but no DHCP - blacklisting"
+		if [ "$attempt" -le "$ATTEMPTS" ]; then
+			log "attempt $attempt: associated ($freq MHz) but no DHCP - blacklisting"
+		else
+			log "attempt $attempt: associated, still no address"
+		fi
 		[ -n "$bssid" ] && wpa_cli -i $IFACE blacklist "$bssid" >/dev/null 2>&1
 		wpa_cli -i $IFACE reassociate >/dev/null 2>&1
 	else
@@ -630,15 +874,28 @@ while [ $attempt -le $ATTEMPTS ]; do
 		[ "$trial" = yes ] && trial_failed "not connected (state=$state)" no_join
 		pkill wpa_supplicant
 		sleep 2
-		if [ $attempt -lt $ATTEMPTS ]; then
+		# After ATTEMPTS, as trial_failed does: until the old one has exited
+		# and let go of its control socket, a new supplicant does not start.
+		if [ "$attempt" -gt "$ATTEMPTS" ]; then
+			_i=0
+			while pgrep wpa_supplicant >/dev/null 2>&1 && [ $_i -lt 10 ]; do
+				sleep 1
+				_i=$((_i + 1))
+			done
+		fi
+		if [ $attempt -ne $ATTEMPTS ]; then
 			log "attempt $attempt: association failed (state=$state) - restarting supplicant"
 		else
 			log "attempt $attempt: association failed (state=$state) - reloading driver"
 			load_driver || log "driver reload failed; $IFACE is gone"
+			[ -d /sys/class/net/$IFACE ] && radio_after_load
 		fi
 		[ -d /sys/class/net/$IFACE ] && ip link set $IFACE up 2>/dev/null
 	fi
 
+	may_give_up && break
+	[ "$attempt" -eq "$ATTEMPTS" ] &&
+		log "attempt $attempt: the network accepted the key but gave no address; asking for one until ${DHCP_WAIT}s after the first association"
 	attempt=$((attempt + 1))
 done
 
@@ -647,7 +904,7 @@ done
 # a reflash, so fall back into setup mode and let them be re-entered from a
 # phone. The USB network at 172.16.42.1 is a fallback beneath that only when a
 # network USB mode was chosen; the default since r272 is charging only.
-log "giving up after $ATTEMPTS attempts; falling back to setup mode"
+log "giving up after $attempt attempts; falling back to setup mode"
 ring "stop $WIFI_ANIM"
 ring "play $WIFI_ERR_ANIM 4"
 
@@ -666,6 +923,7 @@ ring "play $WIFI_ERR_ANIM 4"
 if [ ! -d /sys/class/net/$IFACE ]; then
 	log "$IFACE missing at give-up; reloading so it can still be configured"
 	load_driver || log "$IFACE could not be restored; a power cycle is needed"
+	[ -d /sys/class/net/$IFACE ] && radio_after_load
 fi
 if [ -d /sys/class/net/$IFACE ]; then
 	ip link set $IFACE up 2>/dev/null
@@ -680,5 +938,14 @@ if [ -d /sys/class/net/$IFACE ]; then
 	fi
 fi
 
-enter_setup "saved credentials failed after $ATTEMPTS attempts"
+# The setup session that takes this may close its network early when the
+# Echo gets back on a saved network meanwhile (biscuit-setup.sh GIVEUP_MARK).
+# Not while a setup session holds its lock: a person asked for that one, or
+# it runs for want of an owner account, and the session the restart below
+# starts in its place keeps its whole window, as before.
+if [ ! -d "$SETUP_LOCK" ]; then
+	_gu=$(now) && ( umask 077; echo "$_gu" > "$GIVEUP_MARK.tmp" ) 2>/dev/null &&
+		mv -f "$GIVEUP_MARK.tmp" "$GIVEUP_MARK" 2>/dev/null
+fi
+enter_setup "saved credentials failed after $attempt attempts"
 

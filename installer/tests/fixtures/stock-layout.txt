@@ -1,0 +1,25 @@
+# The stock amonet v2 partition table of an Echo Dot 2 (biscuit), as
+# zip/biscuit-tool.c knows it (PREFIX and STOCK_DATA): the geometry only.
+# make-fixture.py builds the fixture eMMC from this, with GUIDs it draws at
+# random each time; no unit's own table is kept here.
+#
+# total SECTORS          the whole eMMC
+# NAME FIRST LAST        one partition, in 512-byte sectors; LAST "end" is
+#                        the last usable sector (total - 34)
+total 7634944
+kb 2048 4095
+dkb 4096 6143
+lk_a 32768 34815
+tee1 49152 59391
+lk_b 65536 67583
+tee2 81920 92159
+expdb 98304 118783
+misc 118784 119808
+persist 131072 163839
+boot_a 163840 196607
+boot_b 196608 229375
+recovery 229376 262143
+system_a 294912 1867775
+system_b 1867776 3440639
+cache 3440640 5046271
+userdata 5046272 end

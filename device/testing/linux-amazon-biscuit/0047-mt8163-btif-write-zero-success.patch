@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:58 +0000
+Subject: [PATCH] mt8163 btif write zero success
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0068-mt8163-btif-write-zero-success.patch (kernel r243)
+---
+ drivers/misc/mt8163-btif.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/mt8163-btif.c b/drivers/misc/mt8163-btif.c
+index 50627c91f..ac61af7b2 100644
+--- a/drivers/misc/mt8163-btif.c
++++ b/drivers/misc/mt8163-btif.c
+@@ -183,7 +183,11 @@ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ 	if (valid && valid < BTIF_TX_FIFO_THRESHOLD)
+ 		writel(DMA_ENABLE, tx->base + DMA_FLUSH);
+ 
+-	ret = len;
++	/*
++	 * This API reports only success (0) or a negative errno.  In particular,
++	 * the STP/WMT client must wait for the controller response after enqueue.
++	 */
++	ret = 0;
+ out:
+ 	mutex_unlock(&btif->tx_lock);
+ 	return ret;

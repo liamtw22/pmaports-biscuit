@@ -1,0 +1,10 @@
+# Paths `apk audit --system` shows on a healthy Echo. assert-audit.sh ignores
+# them. One line each, as the audit writes it, "<status letter> <path>"; letter
+# and path are both compared whole. Give the reason above each entry.
+
+# Alpine's wpa_supplicant package ships this file (755), and
+# biscuit-persist.initd (bind_dir wpa_supplicant /etc/wpa_supplicant) mounts the
+# persist folder over /etc/wpa_supplicant at every start, which hides it, so apk
+# reports it missing ("X"). The port does not use wpa_cli.sh. No code change
+# (read-build 8, option (a)).
+X etc/wpa_supplicant/wpa_cli.sh

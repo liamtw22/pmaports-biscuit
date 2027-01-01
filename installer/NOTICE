@@ -361,15 +361,16 @@ in /lib/apk/db/installed: its exact version (the "V:" line), its licence (the
                      https://gitlab.alpinelinux.org/alpine/aports
   postmarketOS       the APKBUILD for that version in postmarketOS's
   packages           pmaports, and the source files it names:
-                     https://gitlab.postmarketos.org/postmarketOS/pmaports
+                     https://gitlab.nura.eco/nura/pmaports
   this project's     https://github.com/liamtw22/pmaports-biscuit at tag
   packages           rNNN: device-amazon-biscuit and its subpackages,
                      linux-amazon-biscuit (the Linux kernel, GPL-2.0) and its
-                     patches, and the patched boot-deploy 0.25.0-r10
-                     (since v1.0.1; 0.24.0-r1 in v1.0;
+                     patches, and the patched boot-deploy 0.25.0-r11
+                     (from v1.1; 0.25.0-r10 in v1.0.1; 0.24.0-r1 in v1.0;
                      GPL-2.0-or-later) in base-pmaports/. The kernel is also
                      a git tree, in https://github.com/liamtw22/linux-mtk
-                     (branch biscuit-r<kernel release>).
+                     (branch biscuit-<kernel version>, biscuit-7.3.10 for v1.1;
+                     biscuit-r247 for v1.0.1, biscuit-r243 for v1.0).
 
 The same GitHub release as the zips carries the complete source of the
 kernel in the image, as linux-amazon-biscuit-r<kernel release>-source.tar.gz,

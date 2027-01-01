@@ -1,7 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:04 +0000
+Subject: [PATCH] mt6323 regulator probe synchronous
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0002-mt6323-regulator-probe-synchronous.patch (kernel r243)
+---
+ drivers/regulator/mt6323-regulator.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/regulator/mt6323-regulator.c b/drivers/regulator/mt6323-regulator.c
+index bac226812..61b0d5de3 100644
 --- a/drivers/regulator/mt6323-regulator.c
 +++ b/drivers/regulator/mt6323-regulator.c
-@@ -408,9 +408,8 @@
- 
+@@ -409,7 +409,6 @@ MODULE_DEVICE_TABLE(platform, mt6323_platform_ids);
  static struct platform_driver mt6323_regulator_driver = {
  	.driver = {
  		.name = "mt6323-regulator",
@@ -9,4 +22,3 @@
  	},
  	.probe = mt6323_regulator_probe,
  	.id_table = mt6323_platform_ids,
- };

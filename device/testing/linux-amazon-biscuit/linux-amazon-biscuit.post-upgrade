@@ -1,0 +1,68 @@
+#!/bin/sh
+# Put the modules of the kernel release this upgrade replaced back under their
+# own name.
+#
+# The pre-upgrade script set them aside with hard links into
+# /lib/modules/.$_tag-keep/<release> before apk changed any file (see there for
+# why: a put-back of the previous boot image starts the previous kernel, which
+# needs its own modules). apk has now replaced the files and removed the old
+# package's ones. This runs before the triggers, so the set is back, with its
+# modules.order, when kmod's trigger looks at the directory: the trigger then
+# runs depmod for it instead of deleting what is left. If the directory has its
+# modules.order already (the release did not change after all, or a package
+# owns it), the copy is simply removed.
+#
+# This must never fail an upgrade: every step is guarded and the script ends
+# with exit 0. A copy that an earlier, interrupted upgrade left behind is put
+# back the same way.
+#
+# BISCUIT_KMOD_ROOT is for the host test (module-keep-test.sh) only; it is
+# empty on the device.
+_r=${BISCUIT_KMOD_ROOT-}
+_tag=linux-amazon-biscuit
+
+# >>> shared with linux-amazon-biscuit.pre-upgrade: keep the two identical
+keep_log() {
+	command -v logger >/dev/null 2>&1 && logger -t "$_tag" "$*" 2>/dev/null
+	return 0
+}
+
+# The real modules directory (/lib is a link to usr/lib on this device), or
+# nothing if it is not one.
+keep_moddir() {
+	_d=$(cd -P "$_r/lib/modules" 2>/dev/null && pwd -P) || return 1
+	case $_d in
+	"$_r"/lib/modules|"$_r"/*/lib/modules) echo "$_d" ;;
+	*) return 1 ;;
+	esac
+}
+
+# A copy in the keep directory goes back under its own name, unless that
+# directory has its modules.order: then a package has put its files there (or
+# the copy is back already), and the copy is not needed.
+keep_settle() {
+	[ -d "$_k" ] || return 0
+	for _c in "$_k"/*; do
+		[ -d "$_c" ] && [ ! -h "$_c" ] || continue
+		_n=${_c##*/}
+		if [ -e "$_m/$_n/modules.order" ]; then
+			rm -rf "$_c" 2>/dev/null
+			continue
+		fi
+		rm -rf "$_k/.stale" 2>/dev/null
+		if [ -e "$_m/$_n" ] || [ -h "$_m/$_n" ]; then
+			if ! mv "$_m/$_n" "$_k/.stale" 2>/dev/null; then
+				keep_log "could not put the modules of $_n back"
+				continue
+			fi
+		fi
+		mv "$_c" "$_m/$_n" 2>/dev/null || keep_log "could not put the modules of $_n back"
+	done
+	rm -rf "$_k/.stale" 2>/dev/null
+	rmdir "$_k" 2>/dev/null
+	return 0
+}
+# <<< shared
+
+_m=$(keep_moddir) && _k=$_m/.$_tag-keep && keep_settle
+exit 0

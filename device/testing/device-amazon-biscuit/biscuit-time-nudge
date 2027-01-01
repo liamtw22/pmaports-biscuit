@@ -1,0 +1,38 @@
+#!/bin/sh
+# Tells chronyd that a network has just come up. Installed as
+# /etc/udhcpc/post-bound/50-biscuit-time: busybox's udhcpc script
+# (/usr/share/udhcpc/default.script) runs every executable file of that
+# directory after it has set the address, the route and /etc/resolv.conf of a
+# new lease. That is at every start, after setup and after a change of
+# network, whichever script started the client (biscuit-wlan-dhcp, or the
+# plain udhcpc call wifi.start and biscuit-setup.sh fall back to).
+#
+# Why. chronyd is started before Wi-Fi is, so its first look-up of its time
+# servers' names fails. It tries again by itself, but only after 28 s, then
+# 56 s, 112 s, 224 s, and from then on every seven and a half minutes (Alpine's
+# build; chrony's own limit is an hour). An Echo whose network came late - a
+# router that starts slower than the Echo after a power cut, or a join made in
+# setup mode - could sit that long without the time while the network is
+# there. Without the time nothing that checks a certificate works.
+#
+# What "onoffline" does (chrony 4.8 and 4.9, ntp_sources.c,
+# NSR_SetConnectivity): chronyd looks up, now, every name it has not resolved
+# yet, and marks each server whose address it knows as usable or not by
+# whether a route to it exists. The command itself sends nothing to a time
+# server. A server that becomes usable starts with its quick first
+# measurements (iburst), so the clock is set a few seconds later.
+#
+# It must never delay or fail the DHCP client:
+# - the command runs in the background, with no file of the caller left open;
+# - it is given chronyd's own socket and nothing else, so with chronyd not
+#   answering it gives up (after 7 s at most) instead of also trying UDP,
+#   which Alpine's chrony.conf turns off (cmdport 0);
+# - with no chronyd socket, or no chronyc, nothing is run;
+# - this file always exits 0.
+SOCK=/run/chrony/chronyd.sock
+CHRONYC=/usr/bin/chronyc
+
+[ -S "$SOCK" ] || exit 0
+[ -x "$CHRONYC" ] || exit 0
+"$CHRONYC" -h "$SOCK" onoffline </dev/null >/dev/null 2>&1 &
+exit 0

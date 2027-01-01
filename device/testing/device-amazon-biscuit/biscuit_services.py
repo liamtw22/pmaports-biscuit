@@ -19,7 +19,7 @@ REGISTRY = {
     'sendspin': dict(label='Music speaker', service='biscuit-sendspin',
                      package='device-amazon-biscuit-sendspin', settings='sound',
                      data='/opt/persist/sendspin/server-url',
-                     reset='Forgets the Music Assistant server it last connected to. It finds one on the network again.'),
+                     reset='Forgets the Music Assistant server it last found. It finds one on the network again. An address typed on the Home Assistant page is kept.'),
     'direction': dict(label='Direction light', service='biscuit-direction',
                       settings='ring', description='Locates sound for the light ring. This is separate from wake-word detection.'),
 }
@@ -147,6 +147,65 @@ def start(body, package_job=None):
         finally: LOCK.release()
     threading.Thread(target=worker,daemon=True).start()
     return dict(ok=True,message='Operation started.')
+
+# ---------------------------------------------------------------------------
+# Restarts the settings page asks for after it saved a file that a service
+# reads only when it starts: the music player's stream choice and typed
+# server address, and the voice assistant's encryption key and its require
+# flag. Fixed actions: the page names one of these words, never a service,
+# and nothing from a request reaches the command.
+#
+# --ifstarted: an app that is paused or off stays so, and reads the file when
+# it next starts. One restart per service at a time, in a thread of its own:
+# the page's answer does not wait for the player's start (it waits up to 20 s
+# for PipeWire and 5 s for its server search), and a second change saved
+# while a restart runs gets one more restart once that one has ended, so it
+# is not lost to a service that is still starting.
+# ---------------------------------------------------------------------------
+INIT_D = Path('/etc/init.d')
+SETTINGS_RESTARTS = {'player': 'sendspin', 'voice': 'voice'}
+_restarting = {}
+_restarting_lock = threading.Lock()
+
+def _restart_loop(service):
+    while True:
+        try:
+            subprocess.run(['rc-service', '--ifstarted', service, 'restart'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120, start_new_session=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        with _restarting_lock:
+            if _restarting.get(service) == 'again':
+                _restarting[service] = 'running'
+                continue
+            _restarting.pop(service, None)
+            return
+
+def restart_for_settings(action):
+    """Restart the service behind one fixed action ('player' or 'voice'). True when a
+    restart was started or queued; False when its app is not installed or
+    not running, which then needs none."""
+    if action not in SETTINGS_RESTARTS:
+        raise ValueError('Unknown action.')
+    service = REGISTRY[SETTINGS_RESTARTS[action]]['service']
+    if not (INIT_D / service).is_file() or service not in running_services():
+        return False
+    with _restarting_lock:
+        if service in _restarting:
+            _restarting[service] = 'again'
+            return True
+        _restarting[service] = 'running'
+    threading.Thread(target=_restart_loop, args=(service,), daemon=True).start()
+    return True
+
+def restart_player():
+    """The music player, after its stream choice or typed server changed."""
+    return restart_for_settings('player')
+
+def restart_voice():
+    """The voice assistant, after its encryption key or require flag changed."""
+    return restart_for_settings('voice')
 
 # ---------------------------------------------------------------------------
 # Any service, for the Apps and Processes pages

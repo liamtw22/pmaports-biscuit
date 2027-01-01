@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:10 +0000
+Subject: [PATCH] mt8163 btif stock tx publication
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0080-mt8163-btif-stock-tx-publication.patch (kernel r243)
+[k245: the large-TX trace dumps this commit added (before and after
+ publication, and the deferred-flush message) are folded out with the
+ routine traces of "mt8163 btif wmt transport trace".]
+---
+ drivers/misc/mt8163-btif.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/misc/mt8163-btif.c b/drivers/misc/mt8163-btif.c
+index d4a9be9f4..3972ae64f 100644
+--- a/drivers/misc/mt8163-btif.c
++++ b/drivers/misc/mt8163-btif.c
+@@ -215,11 +215,12 @@ void mt8163_btif_dump_state(struct mt8163_btif *btif, const char *tag)
+ 		return;
+ 
+ 	dev_warn(btif->dev,
+-		 "BTIF trace %s: core dma_en=%#x handshake=%#x; tx en=%#x int=%#x flag=%#x valid=%u left=%u wpt=%#x rpt=%#x; rx en=%#x int=%#x flag=%#x valid=%u left=%u wpt=%#x rpt=%#x\n",
++		 "BTIF trace %s: core dma_en=%#x handshake=%#x; tx en=%#x int=%#x flag=%#x flush=%#x valid=%u left=%u wpt=%#x rpt=%#x; rx en=%#x int=%#x flag=%#x valid=%u left=%u wpt=%#x rpt=%#x\n",
+ 		 tag, readl(btif->base + BTIF_DMA_EN),
+ 		 readl(btif->base + BTIF_HANDSHAKE),
+ 		 readl(btif->tx.base + DMA_EN), readl(btif->tx.base + DMA_INT_EN),
+ 		 readl(btif->tx.base + DMA_INT_FLAG),
++		 readl(btif->tx.base + DMA_FLUSH),
+ 		 readl(btif->tx.base + DMA_VFF_VALID) & DMA_PTR_MASK,
+ 		 readl(btif->tx.base + DMA_VFF_LEFT) & DMA_PTR_MASK,
+ 		 readl(btif->tx.base + DMA_VFF_WPT),
+@@ -236,7 +237,7 @@ EXPORT_SYMBOL_GPL(mt8163_btif_dump_state);
+ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ {
+ 	struct mt8163_btif_dma *tx;
+-	u32 left, valid, wpt, offset, wrap;
++	u32 flush, left, valid, wpt, offset, wrap;
+ 	size_t first;
+ 	int ret = 0;
+ 
+@@ -258,6 +259,12 @@ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ 
+ 	/* Keep the completion handler out of a concurrent flush while queuing. */
+ 	mt8163_btif_tx_irq_enable(tx, false);
++	readl(tx->base + DMA_INT_EN);
++	flush = readl(tx->base + DMA_FLUSH);
++	if (flush & DMA_ENABLE) {
++		ret = -EAGAIN;
++		goto out_restore_irq;
++	}
+ 
+ 	wpt = readl(tx->base + DMA_VFF_WPT);
+ 	offset = wpt & DMA_PTR_MASK;
+@@ -267,8 +274,8 @@ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ 	if (first != len)
+ 		memcpy(tx->fifo, buf + first, len - first);
+ 
+-	/* Publish the payload before handing its updated WPT to APDMA. */
+-	dma_wmb();
++	/* Match stock's full barrier before handing the updated WPT to APDMA. */
++	wmb();
+ 	offset += len;
+ 	if (offset >= DMA_VFIFO_SIZE) {
+ 		offset -= DMA_VFIFO_SIZE;
+@@ -277,18 +284,22 @@ int mt8163_btif_write(struct mt8163_btif *btif, const u8 *buf, size_t len)
+ 
+ 	/* A completed flush clears DMA_EN; make the engine live before WPT. */
+ 	writel(DMA_ENABLE, tx->base + DMA_EN);
++	readl(tx->base + DMA_EN);
+ 	writel(offset | wrap, tx->base + DMA_VFF_WPT);
++	readl(tx->base + DMA_VFF_WPT);
+ 
+ 	valid = readl(tx->base + DMA_VFF_VALID) & DMA_PTR_MASK;
+ 	if (valid && valid < BTIF_TX_FIFO_THRESHOLD)
+ 		writel(DMA_ENABLE, tx->base + DMA_FLUSH);
+-	mt8163_btif_tx_irq_enable(tx, true);
+ 
+ 	/*
+ 	 * This API reports only success (0) or a negative errno.  In particular,
+ 	 * the STP/WMT client must wait for the controller response after enqueue.
+ 	 */
+ 	ret = 0;
++out_restore_irq:
++	mt8163_btif_tx_irq_enable(tx, true);
++	readl(tx->base + DMA_INT_EN);
+ out:
+ 	mutex_unlock(&btif->tx_lock);
+ 	return ret;

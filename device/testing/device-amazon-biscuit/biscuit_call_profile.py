@@ -10,7 +10,13 @@ import re
 
 STOCK_FILE = '/opt/persist/call-stock.json'
 PROFILE_LABELS = ['Open-source defaults', 'Stock-derived tuning']
-OPEN = dict(tail=3840, target_db=-20.0, max_gain_db=30, rise_db=3, fall_db=6,
+# rise_db is how fast the gain may climb on speech the AGC measures (frames above
+# its -55 dBFS floor). A talker at 1 to 2 m is mostly under that floor, so the gain
+# rose 3 dB/s on the few frames above it and an 11 s call stayed 9 to 14 dB under
+# the target: sent at -29 (1 m) and -34 dBFS (2 m) against -20. At 9 dB/s the same
+# calls are sent at -25 and -30. The gain falls at fall_db, unchanged, so a loud
+# talker is reached as fast as before; room noise and echo frames do not count.
+OPEN = dict(tail=3840, target_db=-20.0, max_gain_db=30, rise_db=9, fall_db=6,
             stock_hpf=False)
 
 def _durable_replace(tmp, dest):

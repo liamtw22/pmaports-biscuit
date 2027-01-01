@@ -2,11 +2,17 @@
 #
 # NEW FILE, not present upstream. Written by liamtw22 and contributors,
 # 2026, for this port's fork of OHF-Voice/linux-voice-assistant
-# (based on commit b0c53c41c11e),
+# (based on release v1.1.18, commit b55d36af522c263eeed4e023d6ebf30da47e4710),
 #   https://github.com/OHF-Voice/linux-voice-assistant
 # and licensed under the Apache License 2.0 like the rest of that fork
 # (LICENSES/Apache-2.0.txt).
 # Purpose: read-only qualification observations used by the test harness.
+# Changes: since LVA v2.2.1 (#730) the run flags (_pipeline_active,
+#   _is_streaming_audio) live in each connection's voice pipelines
+#   (pipeline/standard.py, pipeline/wake_word_verification.py), not in the
+#   satellite: snapshot() reads them there, by plain attribute reads (never
+#   through the satellite's pipeline property, which may change the pipeline
+#   and takes a lock).
 """Read-only qualification observations; no native player state calls or audio I/O.
 
 Mic progress is one immutable tuple assignment and one monotonic clock read.
@@ -171,6 +177,16 @@ def _player(player):
             lock.release()
 
 
+def _pipelines(satellite):
+    """The voice pipelines of one connection (LVA v2.2.1, #730): plain reads, no property, no lock."""
+    found = []
+    for attribute in ('_standard_pipeline', '_verification_pipeline', '_pipeline'):
+        pipeline = getattr(satellite, attribute, None)
+        if pipeline is not None and all(pipeline is not other for other in found):
+            found.append(pipeline)
+    return found
+
+
 def _activity_snapshot():
     if not _activity_lock.acquire(blocking=False):
         return None
@@ -198,10 +214,11 @@ def snapshot(state):
         satellites = list(state.connections)
         if current is not None and all(item is not current for item in satellites):
             satellites.append(current)
+        pipelines = [pipeline for item in satellites for pipeline in _pipelines(item)]
         for output, attribute in (('pipeline_active', '_pipeline_active'),
-                                  ('streaming_audio', '_is_streaming_audio'),
-                                  ('timer_ringing', '_timer_finished')):
-            result[output] = _any(_boolean(getattr(item, attribute, None)) for item in satellites)
+                                  ('streaming_audio', '_is_streaming_audio')):
+            result[output] = _any(_boolean(getattr(pipeline, attribute, None)) for pipeline in pipelines)
+        result['timer_ringing'] = _any(_boolean(getattr(item, 'timer_ringing', None)) for item in satellites)
         observed = getattr(state, '_qualification_observed_timers', None)
         if isinstance(observed, frozenset):
             result['observed_timer_count'] = len(observed)

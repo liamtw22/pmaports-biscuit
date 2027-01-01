@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 #
 # api_pb2.py and api_options_pb2.py in this directory are copied unmodified
-# from aioesphomeapi 45.3.1 (https://github.com/esphome/aioesphomeapi),
+# from aioesphomeapi 46.35.1 (https://github.com/esphome/aioesphomeapi),
 # which is distributed under the following licence:
 #
 # MIT License

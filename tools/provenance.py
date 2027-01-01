@@ -55,14 +55,21 @@ PUBLISHED = "PUBLISHED in the public apk feed as part of %s"
 BUNDLES = [
     ("biscuit-voice-venv.tar.gz",
      "Voice assistant virtualenv - linux-voice-assistant and its dependencies. "
-     "Its copy of linux-voice-assistant (Apache-2.0) is already modified: at "
-     "build time the package copies the changed files from `lva-src/` over it, "
-     "applies the `biscuit-lva-*.patch.txt` patches and adds a change notice "
-     "to `models.py`, so every changed or new file says so. See "
-     "\"Code from other projects\" below for the list.",
+     "Its copy of linux-voice-assistant (Apache-2.0) is pristine upstream "
+     "v2.2.1 (a9363adc83906b06fe9829e9a89f37b4922293fb); at build time the package deletes upstream's "
+     "`peripheral_api/` package and copies the changed files from `lva-src/` "
+     "over the rest, and each of those says so in its own change notice. See "
+     "\"Code from other projects\" below for the list. "
+     "The bundle is built from nothing by `build-voice-venv.sh`: every "
+     "library from PyPI at the version `voice-venv-requirements.txt` pins, "
+     "except pymicro-features, pymicro-wakeword, pyopen-wakeword and "
+     "webrtc-noise-gain, which are built there from their PyPI source "
+     "distributions for aarch64 musl, and the TensorFlow Lite runtime, which "
+     "is the archive below. It ships no setuptools, wheel, packaging or "
+     "pybind11.",
      PUBLISHED % "`device-amazon-biscuit-voice`"),
     ("biscuit-sendspin-venv.tar.gz",
-     "Sendspin virtualenv - the media client and its dependencies. The three "
+     "Sendspin virtualenv - the media client and its dependencies. The five "
      "`sendspin-*.diff` files (Apache-2.0) patch it at build time.",
      PUBLISHED % "`device-amazon-biscuit-sendspin`"),
 ]
@@ -70,14 +77,14 @@ BUNDLES = [
 # Non-Python binary artifacts, which carry no dist-info and are described here.
 NATIVE = [
     ("tflite-aarch64-musl.tar.gz",
-     "TensorFlow Lite 2.17.0's C API, built by this project for aarch64/musl "
+     "TensorFlow Lite 2.22.0's C API, built by this project for aarch64/musl "
      "because both wake engines otherwise carry an x86-64/glibc "
      "libtensorflowlite_c.so that cannot load here. " + PUBLISHED %
      "`device-amazon-biscuit-voice` (installed to /usr/lib/biscuit-tflite)" + ".",
      "Unmodified upstream components: TensorFlow Lite, Abseil, ruy, gemmlowp, "
      "flatbuffers and ml_dtypes (Apache-2.0); Eigen (MPL-2.0, header-only, "
-     "compiled in; source at gitlab.com/libeigen/eigen); farmhash and FXdiv "
-     "(MIT); cpuinfo and pthreadpool (BSD-2-Clause); Ooura's FFT (its own "
+     "compiled in; source at gitlab.com/libeigen/eigen); farmhash "
+     "(MIT); cpuinfo (BSD-2-Clause); Ooura's FFT (its own "
      "permissive licence). XNNPACK is not built in (TFLITE_ENABLE_XNNPACK=OFF; "
      "the library has no xnn_ code). Nothing in it is Amazon's."),
     ("biscuit-beam-weights.bin",
@@ -123,6 +130,18 @@ MEASURED = [
      "brightness ladder `STOCK_LADDER`",
      "Amazon's GPL vendor kernel driver (tsl2583.c); the ladder and curve "
      "observed in stock's libled_hal.so"),
+    ("`biscuit-als.py` `TSL2540_*`",
+     "the second-source TSL2540's register addresses, its settings (persist, "
+     "ATIME, gain, auto-zero, d_factor and the four lux coefficients) and the "
+     "two-segment lux equation",
+     "the tsl2540@39 node of the Fire OS 6.5.7.4 biscuit device tree; "
+     "Amazon's GPL vendor kernel driver (ams_tsl2540.c, ams_tsl2540_als.c)"),
+    ("`biscuit_call_profile.py` `expected_hpf`",
+     "the 20 coefficients of stock's \"HPF 80Hz @ 16K\" voice high-pass "
+     "filter. They are not used to filter anything: the call path compares "
+     "them with the owner's imported AFE.cfg and refuses a profile whose "
+     "filter differs, so it never runs a stock tuning it was not written for",
+     "the owner's AFE.cfg"),
     ("`biscuit-beamform.c` `STOCK_*` constants",
      "smoothing factors, thresholds, hangovers and band limits of the optional "
      "stock-profile selector and canceller paths (-S, -T, -U, -V, -R)",
@@ -144,17 +163,18 @@ MEASURED = [
 FOREIGN = [
     ("`device/testing/linux-amazon-biscuit/*.patch`",
      "GPL-2.0-only",
-     "this project's patches against bengris32/linux-mtk (branch mt8163/7.0, "
-     "commit 20951722df6a); PATCHES of them are applied by the APKBUILD"),
-    ("`device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz`",
+     "this project's patches against Linux 7.3.10 with the MT8163 commits of "
+     "bengris32/linux-mtk (tag biscuit-base-7.3.10 of liamtw22/linux-mtk); "
+     "PATCHES of them are applied by the APKBUILD"),
+    ("`device/testing/linux-amazon-biscuit/mt6625l-wlan-20261114.tar.gz`",
      "GPL-2.0",
      "MediaTek's MT6625L WLAN driver from Amazon's GPL MT8163 3.18 kernel "
-     "source release, modified: of its 159 C sources and headers, 133 are "
-     "unchanged, 24 "
-     "were changed for Linux 7.0, 2 are new, and the Kconfig and Makefile "
-     "were written for this port. Branch biscuit-r247 of liamtw22/linux-mtk "
-     "commits Amazon's original files first, this port's changes on top, and "
-     "then the change in mt6625l-report-local-disconnect.diff"),
+     "source release, modified: of its 159 C sources and headers, 130 are "
+     "unchanged, 27 "
+     "were changed for Linux 7.3, 2 are new, and the Kconfig and Makefile "
+     "were written for this port. Branch biscuit-7.3.10 of "
+     "liamtw22/linux-mtk commits Amazon's original files first and this port's "
+     "changes on top"),
     ("`device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff`",
      "GPL-2.0",
      "this project's change to two files of the MT6625L driver above "
@@ -162,23 +182,36 @@ FOREIGN = [
      "the new and the changed files), so that the driver reports a "
      "disconnect that user space asked for; the kernel APKBUILD's prepare() "
      "applies it to the copied driver (since r247)"),
-    ("`lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt`",
+    ("`device/testing/linux-amazon-biscuit/mt6625l-hotspot-wifi6-phone.diff`, "
+     "`mt6625l-group-key-renewal.diff`",
+     "GPL-2.0",
+     "two more changes to that driver (from v1.1): a Wi-Fi 6 phone that joins "
+     "the set-up hotspot no longer stops it, and broadcasts are no longer "
+     "lost after the router renews its group key. Kernel patches 0050 and "
+     "0049 of HuskerMinion/techo5-dot (GPL-2.0), the second one adapted to "
+     "this driver. The first changes `mgmt/assoc.c`, one of the 130 files "
+     "counted as unchanged above"),
+    ("`lva-src/*.py`",
      "Apache-2.0",
-     "OHF-Voice/linux-voice-assistant at b0c53c41c11e, as the -voice package "
-     "installs it. Modified, each with a MODIFIED FILE notice: `__main__.py`, "
-     "`entity.py`, `satellite.py`, `peripheral_api.py`, `mpv_player.py` and "
-     "`player/libmpv.py` (whole files from `lva-src/`), and `models.py` "
-     "(changed in the venv's copy and by two `.patch.txt` patches; its notice "
-     "is added at build time). New, each with a NEW FILE notice: "
-     "`peripheral_transport.py`, `qualification_v1.py`. Every other file is "
-     "byte-identical to upstream"),
+     "OHF-Voice/linux-voice-assistant at release v2.2.1 (commit "
+     "a9363adc83906b06fe9829e9a89f37b4922293fb), as the -voice package installs it. Modified, each with "
+     "a MODIFIED FILE notice: `__main__.py`, `api_server.py`, `entity.py`, "
+     "`models.py`, `mpv_player.py`, `peripheral_api.py` (from upstream's "
+     "`peripheral_api/v1/api.py`; upstream's `peripheral_api/` package is not "
+     "installed), `satellite.py`, `pipeline_standard.py` (installed as "
+     "`pipeline/standard.py`), `pipeline_wake_word_verification.py` (installed "
+     "as `pipeline/wake_word_verification.py`), `wake_word_audio.py`, "
+     "`wake_word_download.py` (installed as `wake_word/download.py`) and "
+     "`player/libmpv.py` (whole files from `lva-src/`). New, each with a NEW "
+     "FILE notice: `peripheral_transport.py`, `qualification_v1.py`. Every "
+     "other file is byte-identical to upstream"),
     ("`sendspin-*.diff`",
      "Apache-2.0",
-     "patches against Sendspin/sendspin-cli (22b9ff308afe) and aiosendspin "
-     "6.0.5"),
+     "patches against Sendspin/sendspin-cli 9.1.0 (b4ea1942aac0) and "
+     "aiosendspin 10.2.2"),
     ("`btproxy/api_pb2.py`, `btproxy/api_options_pb2.py`",
      "MIT",
-     "aioesphomeapi 45.3.1, unmodified; Copyright (c) 2018 Otto Winter, full "
+     "aioesphomeapi 46.35.1, unmodified; Copyright (c) 2018 Otto Winter, full "
      "notice in btproxy/__init__.py"),
     ("`nacl-fast.min.js`",
      "Unlicense (public domain)",
@@ -191,12 +224,12 @@ FOREIGN = [
      "package"),
     ("`base-pmaports/*.patch`",
      "GPL-3.0 (pmaports' licence)",
-     "patches against postmarketOS pmaports 1ab5c4ed7. 0002 changes "
+     "patches against postmarketOS pmaports 95f84ce1a. 0002 changes "
      "boot-deploy (GPL-2.0-or-later) and is the source of the image's "
-     "boot-deploy 0.25.0-r10 (since v1.0.1; 0.24.0-r1 in v1.0); 0003 "
-     "changes postmarketos-zram "
-     "(GPL-3.0-or-later); 0001 only deletes upstream files, which keep "
-     "their licences and authors"),
+     "boot-deploy 0.25.0-r11 (from v1.1; 0.25.0-r10 in v1.0.1; 0.24.0-r1 "
+     "in v1.0); 0001 only deletes upstream files, which keep their "
+     "licences and authors; the 0003 of releases up to v1.0.1 changed "
+     "postmarketos-zram (GPL-3.0-or-later)"),
 ]
 
 COPYLEFT = re.compile(r"\bA?GPL|LGPL|MPL|EUPL|CDDL|EPL\b|Lesser General|General Public", re.I)
@@ -419,8 +452,11 @@ def main():
         # openWakeWord's pretrained wake-word models only. Its shared feature
         # models (melspectrogram, embedding_model) are not among them, and
         # microWakeWord's models of the same names (pymicro_wakeword/models,
-        # wakewords/*.tflite) are Apache-2.0.
-        oww = [n for n in names if re.search(r"(openWakeWord|pyopen_wakeword)/", n)
+        # wakewords/internal/microwakeword/*.tflite) are Apache-2.0. Since
+        # linux-voice-assistant v2.0.0 (and v2.2.1) its copies are in
+        # wakewords/internal/openwakeword/ (the bundle leaves them out).
+        oww = [n for n in names
+               if re.search(r"(openWakeWord|pyopen_wakeword|wakewords/internal/openwakeword)/", n)
                and re.search(r"(alexa|hey_jarvis|hey_mycroft|hey_rhasspy|ok_nabu)"
                              r"[^/]*\.(tflite|onnx)$", n)]
         if oww:
@@ -548,10 +584,10 @@ def main():
         w("| %s | %s | %s |" % (files, lic, origin.replace("PATCHES", str(count))))
     w("")
     w("The kernel itself is downloaded at build time from")
-    w("`https://github.com/bengris32/linux-mtk` at the pinned commit; the")
-    w("patches, the driver tarball, the driver change")
-    w("`mt6625l-report-local-disconnect.diff` and that commit together are the")
-    w("source of the published `linux-amazon-biscuit` package.")
+    w("`https://github.com/liamtw22/linux-mtk`, the archive of the tag")
+    w("`biscuit-base-7.3.10`; the patches, the driver tarball, the driver changes")
+    w("(`mt6625l-*.diff`), the configuration file and that archive together are")
+    w("the source of the published `linux-amazon-biscuit` package.")
     w("")
     w("Some contributed changes were written with AI assistance, as their")
     w("commit trailers say.")
@@ -588,7 +624,7 @@ def main():
         w("")
     w("**Eigen** (MPL-2.0, header-only) is compiled into `libtensorflow-lite.so`")
     w("in `tflite-aarch64-musl.tar.gz`, unmodified; its source is the Eigen")
-    w("commit TensorFlow 2.17.0 pins, at https://gitlab.com/libeigen/eigen.")
+    w("commit TensorFlow 2.22.0 pins (ea13a98decd497a8c5588fb5de71b57bcf10d864), at https://gitlab.com/libeigen/eigen.")
     w("")
     w("This repository's own code is MIT (see LICENSE). Bundling a GPL or LGPL")
     w("dependency does not relicense it, but the bundle as distributed carries")

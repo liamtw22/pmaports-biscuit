@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:15 +0000
+Subject: [PATCH] mt8163 biscuit tlv320 codec probe
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0016-mt8163-biscuit-tlv320-codec-probe.patch (kernel r243)
+---
+ .../boot/dts/mediatek/mt8163-amazon-biscuit.dts  | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index c23148ecf..a5027e964 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -120,3 +120,19 @@
+ &afe {
+         status = "okay";
+ };
++
++/*
++ * Amazon's Biscuit wiring: TLV320AIC32x4 on I2C2 at 0x18.
++ * Probe the codec only; a machine card and audio routing follow separately.
++ */
++&i2c2 {
++        status = "okay";
++
++        tlv320_codec: tlv320aic32x4@18 {
++                compatible = "ti,tlv320aic32x4";
++                reg = <0x18>;
++                reset-gpios = <&pio 51 0>;
++                clocks = <&clk26m>;
++                clock-names = "mclk";
++        };
++};

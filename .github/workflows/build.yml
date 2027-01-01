@@ -1,0 +1,102 @@
+# Builds the port's packages with pmbootstrap (tools/ci/build.sh packages) on
+# every push that changes more than documents, and on demand, then makes the
+# unsigned feed folder (tools/ci/feed.sh --no-notes, which also runs
+# tools/check-feed.py --unsigned) and uploads it as an artifact named
+# "packages, unsigned, not for release".
+#
+# It holds no secret and may only read the repository: nothing it makes is
+# signed with the project's key or published, and it makes no release and no
+# tag. Releases are built on the build VM, signed and published by the owner
+# (BUILDING.md section 7). The runner signs its packages with a throwaway key
+# pmbootstrap makes for the run.
+#
+# Every `uses:` is pinned by a full commit id. A line marked PLACEHOLDER still
+# has an all-zero id: GitHub cannot resolve it, so the job stops at its start
+# until the id is filled in (tools/tests/test_workflow_static.py fails on it
+# with WORKFLOW_PINS_REQUIRED=1).
+name: build
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE*"
+      - "NOTICE"
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build folder
+        # Outside the checkout: build.sh refuses a BUILD_ROOT inside it.
+        run: echo "BUILD_ROOT=$RUNNER_TEMP/biscuit-build" >> "$GITHUB_ENV"
+
+      - name: Free disk space
+        # pmbootstrap needs about 20 GB; the runner starts with less free.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Restore the compiler cache
+        # pmbootstrap's ccache for the kernel, cross-compiled in the x86_64
+        # chroot. Keyed on everything that changes what is compiled.
+        id: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/biscuit-build/work/cache_ccache_x86_64
+          key: ccache-${{ hashFiles('device/testing/linux-amazon-biscuit/**', 'tools/ci/build.sh', 'tools/ci/lib.sh', 'base-pmaports/**') }}
+          restore-keys: ccache-
+
+      - name: Give the compiler cache to the chroots' build account
+        run: |
+          d=$BUILD_ROOT/work/cache_ccache_x86_64
+          if [ -d "$d" ]; then sudo chown -R 12345:12345 "$d"; du -sh "$d"; fi
+
+      - name: Build the packages
+        env:
+          ALLOW_ANY_BUILD_USER: "1"
+        run: sh tools/ci/build.sh packages
+
+      - name: Unsigned feed folder, checked
+        run: sh tools/ci/feed.sh --no-notes "$BUILD_ROOT/out/apk" "$BUILD_ROOT/feed"
+
+      - name: Make the compiler cache readable
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        run: |
+          d=$BUILD_ROOT/work/cache_ccache_x86_64
+          if [ -d "$d" ]; then sudo chmod -R a+rX "$d"; du -sh "$d"; fi
+
+      - name: Keep the compiler cache
+        if: always() && steps.ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/biscuit-build/work/cache_ccache_x86_64
+          key: ccache-${{ hashFiles('device/testing/linux-amazon-biscuit/**', 'tools/ci/build.sh', 'tools/ci/lib.sh', 'base-pmaports/**') }}
+
+      - name: Upload the unsigned packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages, unsigned, not for release
+          path: ${{ runner.temp }}/biscuit-build/feed/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: pmbootstrap log
+        if: failure()
+        run: sudo tail -n 300 "$BUILD_ROOT/work/log.txt" || true

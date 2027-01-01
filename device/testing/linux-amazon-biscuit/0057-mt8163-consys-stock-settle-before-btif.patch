@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:08 +0000
+Subject: [PATCH] mt8163 consys stock settle before btif
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0078-mt8163-consys-stock-settle-before-btif.patch (kernel r243)
+---
+ drivers/bluetooth/hci_mt8163_stp.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_mt8163_stp.c b/drivers/bluetooth/hci_mt8163_stp.c
+index 86023ad37..41ccca001 100644
+--- a/drivers/bluetooth/hci_mt8163_stp.c
++++ b/drivers/bluetooth/hci_mt8163_stp.c
+@@ -924,6 +924,16 @@ static int mt8163_stp_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_consys_dev;
+ 
++	/*
++	 * Stock Biscuit leaves about 77 ms between CONSYS chip-ID readiness
++	 * and its first WMT transfer.  The current path reaches that transfer
++	 * in about 28 ms, so preserve the proven power sequence and add only
++	 * the missing measured settle interval before BTIF activation.
++	 */
++	dev_info(&pdev->dev, "settling CONSYS for 50 ms before BTIF activation\n");
++	msleep(50);
++	dev_info(&pdev->dev, "CONSYS settle complete; activating BTIF\n");
++
+ 	ret = mt8163_stp_get_phandle_device(&pdev->dev, "mediatek,btif",
+ 					    &btif_dev);
+ 	if (ret)

@@ -14,9 +14,9 @@ Please report security problems privately, through this repository's
 **Security** tab ("Report a vulnerability"), not in a public issue. If that
 tab does not offer a private report, open an issue that asks for a private
 contact and leave the details out of it.
-Include the build number (settings page, About, "Device software") and what
-someone would need to reproduce it. Only the latest release is fixed; there
-are no backports.
+Include the build number (settings page, Updates, "Build, kernel and boot
+image") and what someone would need to reproduce it. Only the latest release
+is fixed; there are no backports.
 
 ## What the device exposes
 
@@ -33,11 +33,16 @@ are no backports.
 
 The Echo opens a hotspot named `biscuit-XXXX` and plays a chime when it starts
 without a working Wi-Fi configuration, or when its saved network keeps failing
-at start-up. A device that is already set up can also be put back into setup
-on purpose, for example from its action button when that is set to "Enter
-setup mode". The hotspot stays up for 10 minutes, extended while someone is
-using the setup page, up to 30 minutes. It is an **open** network: anyone
-within range can join it while it is up.
+at start-up: four tries, about five minutes after it is switched on, and up to
+about six minutes more when the router accepts the Wi-Fi password but gives
+the Echo no address. A device that is already set up can also be put back into
+setup on purpose, for example from its action button when that is set to
+"Enter setup mode". The hotspot stays up for up to 10 minutes, extended while
+someone is using the setup page, up to 30 minutes. When it opened on a device
+that is already set up, because the saved network failed at start-up, it can
+close early: about 15 seconds after the Echo is back on one of its saved
+networks, if no phone has joined the hotspot. It is an **open** network:
+anyone within range can join it while it is up.
 
 - The setup page encrypts the Wi-Fi password and the account password in the
   browser with NaCl (TweetNaCl in the page, PyNaCl on the device) for a key made
@@ -140,7 +145,10 @@ The device also makes these outgoing connections on its own:
 
 - the package feed on GitHub Pages, and the Nura/postmarketOS and Alpine package
   mirrors, when checking for or installing updates;
-- NTP servers through chrony;
+- NTP servers through chrony: servers of the NTP pool project (the names
+  `pool.ntp.org` and `2.pool.ntp.org`) and Cloudflare's time service
+  (`time.cloudflare.com`). A time request holds no name and no account; the
+  server sees the network address it comes from;
 - **a time request to the host connected to its ESPHome API.** The Echo has no
   configured Home Assistant address. It takes the far end of an established
   connection to port 6053 or 6054 (normally Home Assistant) and reads the time

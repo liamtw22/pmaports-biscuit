@@ -410,7 +410,7 @@ run_fireos6() {
 	_vad_flags="--vad-energy"
 	if [ "$_vad" != energy ] && [ -r "$_vad_model" ]; then
 		# libtensorflowlite_c.so needs libtensorflow-lite.so, which needs
-		# libfarmhash, libcpuinfo, libpthreadpool, libfft2d_* and several
+		# libfarmhash, libcpuinfo, libfft2d_* and several
 		# libabsl_* from the same directory. None are on the default search
 		# path, and musl fixes that path at process start - so it must be set
 		# HERE, before exec. Preloading them from inside the frontend was tried

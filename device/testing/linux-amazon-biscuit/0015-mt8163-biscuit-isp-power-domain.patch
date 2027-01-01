@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:25 +0000
+Subject: [PATCH] mt8163 biscuit isp power domain
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0026-mt8163-biscuit-isp-power-domain.patch (kernel r243)
+---
+ arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index ed7f771e5..c975b3832 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -195,6 +195,7 @@
+ 		 * needs its 9.6 MHz MCLK before it can produce analogue output.
+ 		 */
+ 		reg = <0 0x15008000 0 0x3000>;
++		power-domains = <&spm MT8163_POWER_DOMAIN_ISP>;
+ 		clocks = <&imgsys 4>, <&topckgen 55>, <&topckgen 12>;
+ 		clock-names = "img-sen-tg", "camtg-sel", "univ-48m";
+ 		mediatek,afe = <&afe>;

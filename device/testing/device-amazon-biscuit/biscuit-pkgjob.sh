@@ -43,8 +43,12 @@
 # `apps-status`, which only another install or removal replaces.
 #
 # BISCUIT_PKGJOB_ORIGIN says who started the job - "setup", or "retry" for the
-# settings page's automatic retry of what setup could not install - and is
+# settings page's automatic retry of what setup could not install, or "ha" for
+# a check Home Assistant asked for (its update entity's refresh) - and is
 # recorded with it; anything else counts as the owner, on the settings page.
+# Home Assistant may only check: a job of any other kind that says it comes
+# from there is refused before it does anything (an install from Home
+# Assistant is never a job; see biscuit_system.ha_update_command).
 #
 # ONE APK AT A TIME
 #
@@ -85,6 +89,9 @@ set -u
 : "${BISCUIT_STATE_DIR:=/var/lib/biscuit}"
 : "${BISCUIT_BOOT_SYNC_LOG:=/var/log/biscuit-boot-sync.log}"
 : "${BISCUIT_APK_INSTALLED:=/lib/apk/db/installed}"
+: "${BISCUIT_RELEASE_FILE:=/usr/share/biscuit/release}"
+: "${BISCUIT_WGET:=wget}"
+: "${BISCUIT_DEVNULL:=/dev/null}"
 RUNDIR=$BISCUIT_PKGJOB_RUNDIR
 STATUS=$RUNDIR/status
 APPS_STATUS=$RUNDIR/apps-status
@@ -107,18 +114,29 @@ FEED_MATCH=/biscuit-apk/
 # Seconds any apk call that changes the database waits for another apk's lock.
 APK_WAIT=600
 
+# apk's own progress, "<done>/<total> download|install" per line, for the
+# settings page's progress bar. Its text output is no use for that: written to
+# a file it is buffered and arrives in one piece when apk exits.
+PROGRESS=$RUNDIR/progress
+
 ACTION=${1:-}
 shift 2>/dev/null || true
 PACKAGES="$*"
 
 case "${BISCUIT_PKGJOB_ORIGIN:-}" in
-	setup|retry) ORIGIN=$BISCUIT_PKGJOB_ORIGIN ;;
+	setup|retry|ha) ORIGIN=$BISCUIT_PKGJOB_ORIGIN ;;
 	*) ORIGIN="" ;;
 esac
 
 log() {
 	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
 }
+
+if [ "$ORIGIN" = ha ] && [ "$ACTION" != check ]; then
+	echo "$0: Home Assistant may only check for updates" >&2
+	log "refused: $ACTION asked for by Home Assistant"
+	exit 2
+fi
 
 # Written as key=value rather than JSON: this is shell, and a quoting mistake in
 # hand-built JSON would be parsed by the settings page as a failure that never
@@ -130,10 +148,13 @@ log() {
 # retry waits for the clock rather than for its usual interval, and "busy" that
 # another apk had the database, so it tries again a minute later. The others
 # are refresh_index's (local, feed, offline, partial, unknown), apk_failure's
-# (space, missing, deps, feedoff, apk, and busy and local as for the index)
-# and "version" (see moves_ours). time= is this device's clock, and reads 2010
-# until it is set; the page leaves out a time that early.
-status() {   # STATE MESSAGE FINISHED [REASON]
+# (space, missing, deps, feedoff, apk, and busy and local as for the index),
+# "version" (see moves_ours) and "download" (update_system: downloads still
+# missing after its last run, nothing installed). time= is this device's clock,
+# and reads 2010 until it is set; the page leaves out a time that early.
+# phase= is "wait" while update_system waits to try its downloads again, so the
+# page shows that message and no progress bar; empty otherwise.
+status() {   # STATE MESSAGE FINISHED [REASON [PHASE]]
 	mkdir -p "$RUNDIR"
 	{
 		printf 'action=%s\n' "$ACTION"
@@ -142,6 +163,7 @@ status() {   # STATE MESSAGE FINISHED [REASON]
 		printf 'message=%s\n' "$2"
 		printf 'finished=%s\n' "$3"
 		printf 'reason=%s\n' "${4:-}"
+		printf 'phase=%s\n' "${5:-}"
 		printf 'origin=%s\n' "$ORIGIN"
 		printf 'time=%s\n' "$(date +%s)"
 	} > "$STATUS.tmp"
@@ -295,7 +317,7 @@ BUSY_MSG="Another package operation was using this Echo's package database, so n
 # with no internet looking at their time settings.
 refresh_index() {
 	INDEX_WHY="" INDEX_REASON="" INDEX_NET=""
-	apk --wait "$APK_WAIT" update > "$RUNDIR/update.out" 2>&1
+	apk --wait "$APK_WAIT" --progress-fd 3 update > "$RUNDIR/update.out" 2>&1 3>"$PROGRESS"
 	_rc=$?
 	cat "$RUNDIR/update.out" >> "$LOG"
 	[ $_rc -eq 0 ] && return 0
@@ -500,7 +522,7 @@ install_set() {   # PACKAGES
 	fi
 	broken_pkgs > "$RUNDIR/broken.before"
 	# shellcheck disable=SC2086
-	apk --wait "$APK_WAIT" add --no-progress $1 > "$RUNDIR/add.out" 2>&1
+	apk --wait "$APK_WAIT" --progress-fd 3 add --no-progress $1 > "$RUNDIR/add.out" 2>&1 3>"$PROGRESS"
 	_arc=$?
 	cat "$RUNDIR/add.out" >> "$LOG"
 	# A non-zero exit owed only to an earlier run's marks (only_old_errors)
@@ -528,6 +550,85 @@ newer_ours() {
 		print n, substr($1, length(n) + 2), $3 }'
 }
 
+# A release's name as biscuit_system.py's RELEASE_NAME has it: v1.0, v1.0.1,
+# with a fork's -suffix of letters. It names a file here and part of a URL.
+release_name_ok() {   # NAME
+	case $1 in
+	''|*[!0-9a-z.-]*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | grep -Eqx 'v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)?'
+}
+
+# The release a newer device package is, from its description on the feed:
+# "Amazon Echo Dot (2nd gen), release v1.1" (the APKBUILD's pkgdesc). The
+# index is signed, so this is as trustworthy as the package itself, and needs
+# no fetch of its own. Empty for a build that names no release (the pages then
+# call it r353) or that names something that is not a release's name.
+feed_release() {   # VERSION
+	_rel=$(apk query --format yaml --fields name,version,description --available device-amazon-biscuit 2>/dev/null |
+		awk -v want="$1" '
+			/^ *version:/ { v = $2 }
+			/^ *description:/ && v == want && match($0, /release v[0-9][0-9.]*(-[a-z]+)?/) {
+				# The word as a whole, or nothing: a prefix of a longer word
+				# ("v1.1beta", "v1.1-JR", "v1.1;id") is not that release.
+				c = substr($0, RSTART + RLENGTH, 1)
+				if (c == "" || c == " " || c == "\t") print substr($0, RSTART + 8, RLENGTH - 8)
+				exit
+			}')
+	release_name_ok "$_rel" && printf '%s\n' "$_rel"
+	return 0
+}
+
+# What's new in a release, for the Updates page and Home Assistant to show
+# before it is installed: notes/<release>.md beside the feed (written there
+# from the CHANGELOG when the feed is published), over the feed's own HTTPS.
+# The signature does not cover it, so it is only ever shown as text, escaped
+# first, and only a short text file is kept: wget runs under timeout, what it
+# fetches is cut at NOTES_MAX + 1 bytes on its way into a temp file on /run,
+# and a file over NOTES_MAX bytes, an empty one, one with control characters
+# other than tab and line ends, or an HTML page is refused (notes_refused).
+# No notes is no failure: the pages then link to the release instead, so
+# nothing here may fail a check.
+NOTES_MAX=65536
+NOTES_WAIT=60
+fetch_notes() {   # RELEASE, or nothing when no update waits
+	_f=$RUNDIR/release-notes-$1.md
+	[ -n "$1" ] && [ -s "$_f" ] && return 0
+	rm -f "$RUNDIR"/release-notes-*
+	[ -n "$1" ] || return 0
+	release_name_ok "$1" || return 0
+	_repo=$(grep -v '^[[:space:]]*#' "$APK_REPOSITORIES" 2>/dev/null | grep -F "$FEED_MATCH" | head -n1)
+	[ -n "$_repo" ] || return 0
+	_tmp=$RUNDIR/release-notes.tmp
+	{ timeout "$NOTES_WAIT" "$BISCUIT_WGET" -q -T 15 -O - "${_repo%/*}/notes/$1.md" 2>/dev/null
+	  echo $? > "$_tmp.rc"; } | head -c $((NOTES_MAX + 1)) > "$_tmp"
+	_why=$(notes_refused "$_tmp" "$(cat "$_tmp.rc" 2>/dev/null)")
+	if [ -n "$_why" ]; then
+		log "no release notes for $1: $_why"
+	else
+		mv "$_tmp" "$_f"
+	fi
+	rm -f "$_tmp" "$_tmp.rc"
+	return 0
+}
+
+# Why a fetched note is not kept, or nothing when it is. The size first: a
+# note cut at NOTES_MAX + 1 bytes also ended wget early.
+notes_refused() {   # FILE WGET-EXIT-STATUS
+	_size=$(wc -c < "$1" 2>/dev/null | tr -d ' ')
+	if [ "${_size:-0}" -gt "$NOTES_MAX" ]; then
+		echo "larger than $NOTES_MAX bytes"
+	elif [ "${2:-1}" != 0 ]; then
+		echo "not fetched (exit ${2:-unknown})"
+	elif [ "${_size:-0}" -eq 0 ]; then
+		echo "empty"
+	elif [ "$(tr -d '\011\012\015\040-\176\200-\377' < "$1" | wc -c | tr -d ' ')" != 0 ]; then
+		echo "not text"
+	elif head -c 512 "$1" | grep -qiE '<html|<!doctype'; then
+		echo "an HTML page"
+	fi
+}
+
 # The settings page reads this to say what is available and when it last looked.
 # `sys=` lines are everything else apk could upgrade, which this job never
 # does: the Apps page marks them, so the owner can see what a newer image
@@ -539,17 +640,27 @@ newer_ours() {
 # which the next job of any kind replaces - an app install included - and the
 # Updates page was left saying "the package feed could not be reached"
 # whatever the reason had been.
+#
+# `target_release=` is the release the newer device package says it is
+# (feed_release), so the pages and Home Assistant can name an update before
+# it is installed; its notes are fetched here too (fetch_notes), and the
+# notes of a release no longer offered are removed.
 record_check() {   # OK NEWER [WHY]
 	mkdir -p "$RUNDIR"
 	_sys=$(apk version -l '<' 2>/dev/null | awk 'NR > 1 && $2 == "<" {
 		n = $1; sub(/-[^-]+-r[0-9]+$/, "", n)
 		print n, substr($1, length(n) + 2), $3 }' | grep -Ev "$OURS_RE")
+	_core_to=$(printf '%s\n' "$2" | awk '$1 == "device-amazon-biscuit" { print $3 }')
+	_target=""
+	[ -n "$_core_to" ] && _target=$(feed_release "$_core_to")
+	fetch_notes "$_target"
 	{
 		echo "checked=$(date +%s)"
 		echo "ok=$1"
 		echo "why=${3:-}"
 		[ -n "$2" ] && printf '%s\n' "$2" | sed 's/^/upd=/'
 		[ -n "$_sys" ] && printf '%s\n' "$_sys" | sed 's/^/sys=/'
+		[ -n "$_target" ] && echo "target_release=$_target"
 		echo "other=$(printf '%s' "$_sys" | grep -c .)"
 	} > "$RUNDIR/updates.tmp"
 	mv "$RUNDIR/updates.tmp" "$RUNDIR/updates"
@@ -564,9 +675,11 @@ record_check() {   # OK NEWER [WHY]
 update_ours() {   # NEWER
 	_want=$(printf '%s\n' "$1" | awk 'NF == 3 { print $1 "=" $3 }')
 	_to=$(printf '%s\n' "$1" | awk '$1 == "device-amazon-biscuit" { print $3 }')
+	_was=$(sed -n 's/^release=//p' "$BISCUIT_RELEASE_FILE" 2>/dev/null)
 	broken_pkgs > "$RUNDIR/broken.before"
+	installed_set > "$RUNDIR/installed.before"
 	# shellcheck disable=SC2086
-	apk --wait "$APK_WAIT" add --no-progress $_want > "$RUNDIR/ours.out" 2>&1
+	apk --wait "$APK_WAIT" --progress-fd 3 add --no-progress $_want > "$RUNDIR/ours.out" 2>&1 3>"$PROGRESS"
 	_rc=$?
 	cat "$RUNDIR/ours.out" >> "$LOG"
 	unpin_world
@@ -575,12 +688,18 @@ update_ours() {   # NEWER
 			! { only_old_errors "$RUNDIR/ours.out" $_rc "$RUNDIR/broken.before" &&
 				all_installed $_want && boot_in_step; }; then
 		# apk's own reason, as for an app, rather than a pointer to a log
-		# nothing on the settings page can open.
+		# nothing on the settings page can open. A run that changed the
+		# installed set all the same is finished by a restart (see
+		# failed_after_commit).
 		if apk_busy "$RUNDIR/ours.out"; then
 			status failed "$BUSY_MSG" 1 busy
 		else
 			_why=$(grep -m1 '^ERROR:' "$RUNDIR/ours.out" | sed 's/^ERROR: //' | cut -c1-160)
-			status failed "The update did not complete${_why:+: $_why}." 1
+			if apk_committed "$RUNDIR/ours.out"; then
+				failed_after_commit "The update did not complete${_why:+: $_why}."
+			else
+				status failed "The update did not complete${_why:+: $_why}." 1
+			fi
 		fi
 		log "apk add failed: $_want"
 		return 1
@@ -588,6 +707,20 @@ update_ours() {   # NEWER
 	# Services keep running the old code, and the boot-time parts of the core
 	# only run at boot, so the update is finished by a restart.
 	touch "$RUNDIR/reboot-required"
+	# Named as the pages name it, from the release file the update just
+	# installed: v1.1, "v1.1 (r353)" for another build of the release this Echo
+	# ran, or r353 for a build that names no release.
+	_name=$(sed -n 's/^release=//p' "$BISCUIT_RELEASE_FILE" 2>/dev/null)
+	_built=$(sed -n 's/^build=//p' "$BISCUIT_RELEASE_FILE" 2>/dev/null)
+	if [ -n "$_to" ] && [ "$_built" = "$_to" ] && release_name_ok "$_name"; then
+		if [ "$_name" = "$_was" ]; then
+			_to="${_name%-[a-z]*} (r${_to##*-r})"
+		else
+			_to=${_name%-[a-z]*}
+		fi
+	elif [ -n "$_to" ]; then
+		_to=r${_to##*-r}
+	fi
 	finish_update "Updated to ${_to:-the latest version}"
 	log "updated: $_want"
 }
@@ -856,17 +989,154 @@ finish_update() {   # WHAT-WAS-DONE
 	status ok "$1.${_held:+ $_held} Restart to finish." 1
 }
 
-# Take out the python3~X.Y hold this job used to write into the world file, once
-# every installed app declares the Python it was built for in its own depends
-# (since r320). The hold is then redundant, and it would refuse an app rebuilt
-# for the next Python. Based on jonasradke's unpin_python (db0a2b9), made
-# conditional. With no app seen (none installed, or apk could not list them)
-# the hold stays: it keeps Python where the apps on the feed need it.
+# FAILED, BUT INSTALLED ALL THE SAME
+#
+# A package script or trigger that fails ("ERROR: lib/apk/exec/<package>.
+# post-upgrade: exited with error 1") does not stop apk's commit: apk counts it
+# and goes on through every other change, the triggers and the commit hooks
+# (apk-tools 3, commit.c). So the packages are the new ones, the commit hook
+# may have written a new boot image to the boot partitions, and the services
+# still run the old code - the state a successful update leaves, which a
+# restart finishes. The job still says the update did not complete, in apk's
+# own words, and then, as finish_update does: reboot-required, the boot status
+# recorded, and "Restart to finish" - or "Do not restart", with the markers
+# the settings server refuses Restart on, while restarting is not safe. No
+# boot image is written on this path: what the commit hook did not install is
+# left to the next Check (its sync) and to the Updates page's Install.
+#
+# Taken only for a run that took its commit to the end and changed the
+# installed set; any other run ends as before, with no reboot-required:
+#   - At least one change line, and apk's closing tally ("1 error; ..."), which
+#     apk-tools 3 prints only after the changes, the triggers and the commit
+#     hooks. A run that failed before its first change - a download, the lock,
+#     the selection - has no change line. One that stopped part-way (no tally:
+#     killed, or a preupgrade of apk itself whose main run then failed) leaves
+#     neither /boot nor the boot partitions to be taken as finished.
+#   - apk's database lists another set of packages than it did before the run
+#     (installed_set, kept in installed.before). apk prints a change line
+#     before it tries the change, and a package it cannot unpack (no space
+#     left, an archive it cannot read or verify) is taken out again, the old
+#     version staying installed; apk goes on, and the tally comes all the same
+#     (database.c, apk_db_install_pkg). So a run whose every change failed
+#     that way has change lines and a tally, and installed nothing. A file
+#     that another package owns is skipped instead, and the package is
+#     installed, marked broken: that run did change the set.
+#   - Or, when the database lists the same set and apk says it could not
+#     write it ("failed to write database"): apk's own lines show at least one
+#     change that went in (changes_went_in). apk writes its database at the
+#     end of every commit, whether a change went in or not, to a temporary
+#     file that takes the old one's place only when the whole write succeeded
+#     (io.c). So after a failed write the database may still list the old set
+#     although packages went in; and on a full disk, a run whose every change
+#     could not be unpacked usually cannot write it either. So that line alone
+#     does not show that anything went in.
+#     A package with no files (installed size 0: pyc, python3-pyc,
+#     postmarketos-base-apk and others) is never unpacked, so apk never takes
+#     it out again, and its change line counts as gone in although, with the
+#     database not written, nothing changed. An Update all on a disk too full
+#     both to unpack and to write the database can so ask for a restart it
+#     does not need, and say the software changed. That restart is harmless,
+#     and refused like any other while restarting is not safe. Leaving such
+#     packages out would mean guessing their size from the old database,
+#     which could miss a restart that is needed; that is the worse error.
+
+# The installed set as apk's database lists it: one line per package, with its
+# name, version and checksum (P:, V:, C:). Nothing when it cannot be read.
+installed_set() {
+	awk '/^C:/ { c = substr($0, 3) } /^P:/ { p = substr($0, 3) }
+		/^V:/ { v = substr($0, 3) }
+		/^$/ { if (p != "") print p, v, c; p = ""; v = ""; c = "" }
+		END { if (p != "") print p, v, c }' "$BISCUIT_APK_INSTALLED" 2>/dev/null
+}
+
+# Whether the installed set now differs from the list in $1 (installed_set
+# before the run). Not shown when either list is empty or missing: the
+# database could not be read.
+installed_changed() {   # BEFORE
+	installed_set > "$RUNDIR/installed.after"
+	awk 'FILENAME == ARGV[1] { b[$0] = 1; nb++; next }
+		{ na++; if (!($0 in b)) d = 1 }
+		END { if (nb > 0 && na > 0 && (d || na != nb)) exit 0; exit 1 }' \
+		"$1" "$RUNDIR/installed.after" 2>/dev/null
+}
+
+# Whether apk's output in $1 shows at least one change that went in, for a run
+# whose database write failed. A Purging line always does: apk removes the
+# package whatever its scripts do. Any other change line does unless apk took
+# that package out again, which it says on a line of its own, "ERROR:
+# <name>-<version>: <reason>", with the version the change line goes to
+# (database.c, apk_db_unpack_pkg). A package with no files is never unpacked,
+# so it is never taken out again and its change line always counts (see
+# above, before installed_set). apk's lines about one file of a package
+# ("failed to extract <file>: ...", "failed to commit <file>: ...", "trying to
+# overwrite <file> owned by ...", "<file>: no ... in archive") leave the
+# package installed, marked broken; so does a failed script, whose line names
+# the script ("<name>-<version>.post-upgrade: ..."). A repository tag after
+# the name on the change line ("@edge") is not on the ERROR line.
+changes_went_in() {   # OUTPUT
+	awk '/^\( *[0-9]+\/[0-9]+\) (Installing|Upgrading|Downgrading|Reinstalling|Replacing|Purging) / {
+			l = $0
+			sub(/^\( *[0-9]+\/[0-9]+\) /, "", l)
+			m = split(l, f, " ")
+			if (f[1] == "Purging") { went = 1; next }
+			p = f[2]
+			sub(/@.*$/, "", p)
+			v = f[m]
+			sub(/^\(/, "", v)
+			sub(/\)$/, "", v)
+			want[p "-" v] = 1
+			next
+		}
+		/^ERROR: / {
+			s = substr($0, 8)
+			k = index(s, ": ")
+			if (k == 0) next
+			r = substr(s, k + 2)
+			if (r ~ /^(failed to extract|failed to commit|trying to overwrite) / || r ~ / in archive$/) next
+			back[substr(s, 1, k - 1)] = 1
+		}
+		END {
+			if (went) exit 0
+			for (p in want) if (!(p in back)) exit 0
+			exit 1
+		}' "$1"
+}
+
+apk_committed() {   # OUTPUT
+	grep -qE '^\( *[0-9]+/[0-9]+\) (Installing|Upgrading|Downgrading|Reinstalling|Replacing|Purging) ' "$1" &&
+		grep -qE '^(OK:|[0-9]+ errors?;) ' "$1" || return 1
+	installed_changed "$RUNDIR/installed.before" && return 0
+	grep -q '^ERROR: .*failed to write database' "$1" && changes_went_in "$1"
+}
+
+failed_after_commit() {   # MESSAGE
+	touch "$RUNDIR/reboot-required"
+	record_boot
+	if boot_unsafe; then
+		hold_restart
+		status failed "$1 This Echo's software changed all the same, but restarting is not safe yet: $(unsafe_why). Do not restart. Check for updates again later; the Updates page says when restarting is safe." 1
+		log "apk changed the installed set before it failed: restart needed, not safe yet"
+		return 0
+	fi
+	_held=$(head -n1 "$BOOT_HELD" 2>/dev/null)
+	status failed "$1 This Echo's software changed all the same.${_held:+ $_held} Restart to finish." 1
+	log "apk changed the installed set before it failed: restart needed"
+}
+
+# Take out the python3~X.Y hold v1.0's job wrote into the world file at every
+# system update, unless an installed app still needs it: one from before r320,
+# which does not declare the Python it was built for in its own depends. An app
+# since then holds Python by itself, and the hold would refuse an app rebuilt
+# for the next Python. With no app installed there is nothing to hold for, and a
+# hold left in place would refuse the feed's apps for good once Alpine has moved
+# on (3.15, 26 December 2026). When apk cannot list this Echo's own packages
+# nothing is known, and the hold stays. Based on jonasradke's unpin_python
+# (db0a2b9), made conditional. Run before every install and update.
 unpin_python() {
 	grep -q '^python3[~=<>]' "$WORLD" || return 0
-	_apps=$(apk info 2>/dev/null | grep -E '^device-amazon-biscuit-(voice|sendspin)$')
-	[ -n "$_apps" ] || return 0
-	for _app in $_apps; do
+	_ours=$(apk info 2>/dev/null | grep -E '^device-amazon-biscuit(-(voice|sendspin))?$')
+	printf '%s\n' "$_ours" | grep -qx device-amazon-biscuit || return 0
+	for _app in $(printf '%s\n' "$_ours" | grep -vx device-amazon-biscuit); do
 		apk info -R "$_app" 2>/dev/null | grep -q '^python3~' || return 0
 	done
 	sed -i '/^python3[~=<>]/d' "$WORLD"
@@ -886,37 +1156,161 @@ sys_updated() {
 	fi
 }
 
+# A DOWNLOAD THAT DID NOT ARRIVE IS TRIED AGAIN
+#
+# apk-tools 3 downloads every package before it installs any (cache-predownload),
+# goes on past a failed download, and then stops before the first install, the
+# commit hooks and the boot guard (commit.c: "if (r < 0) return -1"). What
+# arrived stays in the cache and the next run skips it. On a weak link (171
+# packages, 70 minutes, nine "I/O error" on a test Echo) a second run is what
+# the owner had to start by hand. So a run that installed nothing, and whose
+# every ERROR is a transfer failure, is run again - at most RETRY_MAX runs in
+# all, the next after RETRY_WAIT * n * n seconds (60, then 240). Anything else
+# ends the job exactly as before. RETRY_MAX=1 turns the retry off; both can be
+# set in the job's environment (BISCUIT_PKGJOB_RETRY_MAX, and
+# BISCUIT_PKGJOB_RETRY_WAIT for the host test).
+#
+# Not retried: TLS errors (the clock or a certificate), HTTP 404 and the other
+# 4xx (a stale index, which the next Update all refreshes), no space left,
+# signature and integrity errors, a repository or package apk cannot find, and
+# DNS "name does not exist" or "non-recoverable failure".
+RETRY_MAX=${BISCUIT_PKGJOB_RETRY_MAX:-3}
+RETRY_WAIT=${BISCUIT_PKGJOB_RETRY_WAIT:-60}
+case $RETRY_MAX in ''|*[!0-9]*) RETRY_MAX=3 ;; esac
+case $RETRY_WAIT in ''|*[!0-9]*) RETRY_WAIT=60 ;; esac
+[ "$RETRY_MAX" -ge 1 ] || RETRY_MAX=1
+DL_ERR='I/O error|unexpected end of file|Operation timed out|Connection refused|Connection reset by peer|Connection aborted|Network unreachable|Network is down|Host is unreachable|Broken pipe|DNS: transient error \(try again later\)|HTTP 408: Timeout|HTTP 50[0234]: [A-Za-z ]+'
+
+# Whether a run reached its download phase, never left it (no "Proceeding",
+# no script or trigger, no change line), and failed only on downloads: at
+# least one ERROR line, each "ERROR: <name-version>: <transfer error>".
+# Together that means nothing was installed.
+only_downloads_failed() {   # OUTPUT
+	grep -qE '^Downloading [0-9]+ packages\.\.\.$' "$1" || return 1
+	grep -qE '^Proceeding with upgrade|^[[:space:]]*Executing |^\( *[0-9]+/[0-9]+\) (Installing|Upgrading|Downgrading|Reinstalling|Replacing|Purging) ' "$1" && return 1
+	_df_all=$(grep -c '^ERROR:' "$1")
+	_df_dl=$(grep -cE "^ERROR: [^ ]+: ($DL_ERR)\$" "$1")
+	[ "$_df_all" -gt 0 ] && [ "$_df_all" = "$_df_dl" ]
+}
+
+# What an Update all did, in words: sysupdate_words UPDATED NEW, the packages
+# that were already installed and the ones that were not. "Updated 1 system
+# package", "Updated 157 system packages and installed 7 new ones they need",
+# "Installed 1 new system package".
+sysupdate_words() {
+	_su=$1 _sn=$2
+	_sp="s"; [ "$_su" -eq 1 ] && _sp=""
+	_np="s"; [ "$_sn" -eq 1 ] && _np=""
+	if [ "$_su" -gt 0 ] && [ "$_sn" -gt 0 ]; then
+		_who="they need"; [ "$_su" -eq 1 ] && _who="it needs"
+		echo "Updated $_su system package$_sp and installed $_sn new one$_np $_who"
+	elif [ "$_sn" -gt 0 ]; then
+		echo "Installed $_sn new system package$_np"
+	else
+		echo "Updated $_su system package$_sp"
+	fi
+}
+
+# What a run of apk over postmarketOS's own packages can leave wrong until the
+# next restart, put right at once. Both were seen on the test Echos after an
+# Update all, and a restart cured both, so an owner who did not restart yet was
+# locked out of new SSH connections:
+#  * The sshd that is running is the old program, and an OpenSSH update has
+#    replaced the files its new connections are made from. A reload (SIGHUP
+#    makes sshd start itself again from the new files; a session that is open
+#    stays) is what the package's own post-upgrade does for the SSH policy;
+#    Alpine's reload checks the configuration first and does nothing if it is
+#    wrong, --ifstarted never starts an sshd the owner turned off.
+#  * /dev/null is left with another mode (2755 after bluez-alsa 5.0.0-r1) and
+#    then cannot be opened for writing by anyone who is not root, which every
+#    service and sshd's own helper are. Its mode is always 666.
+# Never fatal: the update itself is what the owner asked for.
+repair_after_system_update() {   # APK-OUTPUT-FILE
+	_dm=$(stat -c %a "$BISCUIT_DEVNULL" 2>/dev/null) || _dm=""
+	if [ -n "$_dm" ] && [ "$_dm" != 666 ]; then
+		if chmod 666 "$BISCUIT_DEVNULL" 2>/dev/null; then
+			log "$BISCUIT_DEVNULL had mode $_dm after the update; put back to 666"
+		else
+			log "$BISCUIT_DEVNULL has mode $_dm and could not be put back to 666"
+		fi
+	fi
+	if grep -qE '^\( *[0-9]+/[0-9]+\) Upgrading openssh-server' "$1" 2>/dev/null; then
+		if rc-service --ifstarted sshd reload >> "$LOG" 2>&1; then
+			log "sshd reloaded for the OpenSSH update"
+		else
+			log "sshd could not be reloaded after the OpenSSH update; a restart does it"
+		fi
+	fi
+}
+
 # Update postmarketOS's own packages: those named, or all of them. The kernel
 # is not on any feed, so it stays as installed; so does anything pinned.
+# broken.before and installed.before are taken once: nothing is installed
+# between two runs.
 update_system() {
 	unpin_python
 	broken_pkgs > "$RUNDIR/broken.before"
-	if [ -n "$PACKAGES" ]; then
-		# shellcheck disable=SC2086
-		apk --wait "$APK_WAIT" add --no-progress -u $PACKAGES > "$RUNDIR/sysupdate.out" 2>&1
-	else
-		apk --wait "$APK_WAIT" upgrade --no-progress > "$RUNDIR/sysupdate.out" 2>&1
-	fi
-	_rc=$?
-	cat "$RUNDIR/sysupdate.out" >> "$LOG"
-	unpin_world
+	installed_set > "$RUNDIR/installed.before"
+	_try=1
+	while :; do
+		if [ -n "$PACKAGES" ]; then
+			# shellcheck disable=SC2086
+			apk --wait "$APK_WAIT" --progress-fd 3 add --no-progress -u $PACKAGES > "$RUNDIR/sysupdate.out" 2>&1 3>"$PROGRESS"
+		else
+			apk --wait "$APK_WAIT" --progress-fd 3 upgrade --no-progress > "$RUNDIR/sysupdate.out" 2>&1 3>"$PROGRESS"
+		fi
+		_rc=$?
+		cat "$RUNDIR/sysupdate.out" >> "$LOG"
+		unpin_world
+		[ $_rc -ne 0 ] && [ $_try -lt "$RETRY_MAX" ] &&
+			only_downloads_failed "$RUNDIR/sysupdate.out" || break
+		_miss=$(grep -c '^ERROR:' "$RUNDIR/sysupdate.out")
+		_all=$(sed -n 's/^Downloading \([0-9]*\) packages\.\.\.$/\1/p' "$RUNDIR/sysupdate.out" | tail -n1)
+		_wait=$((RETRY_WAIT * _try * _try))
+		cp "$RUNDIR/sysupdate.out" "$RUNDIR/sysupdate.out.$_try"
+		log "sysupdate: $_miss of $_all downloads failed, nothing installed; run $((_try + 1)) of $RETRY_MAX in ${_wait}s"
+		# phase=wait: the page shows this message, and no progress bar.
+		status running "$_miss of $_all downloads did not arrive. Nothing has been installed yet. Trying again in $(( (_wait + 59) / 60 )) min (try $((_try + 1)) of $RETRY_MAX)." 0 "" wait
+		sleep "$_wait"
+		_try=$((_try + 1))
+		status running "Updating system packages (try $_try of $RETRY_MAX)" 0
+	done
+	# Every change apk made, and of those the packages that were not installed
+	# before: an update can need new ones (a library that was split off, a new
+	# dependency). The Updates page counts only the packages that have a newer
+	# version (apk version -l '<'), so the words below give the two counts
+	# apart: "Updated 157 ... and installed 7 new ones" next to the page's 157.
 	_n=$(grep -cE '^\( *[0-9]+/[0-9]+\) (Upgrading|Installing|Downgrading)' "$RUNDIR/sysupdate.out")
+	_new=$(grep -cE '^\( *[0-9]+/[0-9]+\) Installing ' "$RUNDIR/sysupdate.out")
+	# Before the failure branch: apk may have changed these and then failed.
+	repair_after_system_update "$RUNDIR/sysupdate.out"
 	if [ $_rc -ne 0 ] && ! only_boot_refused "$RUNDIR/sysupdate.out" &&
 			! { only_old_errors "$RUNDIR/sysupdate.out" $_rc "$RUNDIR/broken.before" &&
 				sys_updated && boot_in_step; }; then
 		if apk_busy "$RUNDIR/sysupdate.out"; then
 			status failed "$BUSY_MSG" 1 busy
+		elif only_downloads_failed "$RUNDIR/sysupdate.out"; then
+			# Only the words and the reason differ from the failure below.
+			_why=$(grep -m1 '^ERROR:' "$RUNDIR/sysupdate.out" | sed 's/^ERROR: [^ ]*: //' | cut -c1-80)
+			_tries="$_try tries"
+			[ "$_try" -eq 1 ] && _tries="1 try"
+			status failed "The system update did not complete: $(grep -c '^ERROR:' "$RUNDIR/sysupdate.out") package(s) could not be downloaded after $_tries ($_why). Nothing was installed. Update all continues from what was already downloaded." 1 download
 		else
 			_why=$(grep -m1 -E 'ERROR|unable to select|breaks:' "$RUNDIR/sysupdate.out" |
 				cut -c1-160)
-			status failed "The system update did not complete${_why:+: $_why}." 1
+			# Changed all the same: finished by a restart (failed_after_commit).
+			if apk_committed "$RUNDIR/sysupdate.out"; then
+				failed_after_commit "The system update did not complete${_why:+: $_why}."
+			else
+				status failed "The system update did not complete${_why:+: $_why}." 1
+			fi
 		fi
 		log "sysupdate failed"
 		return 1
 	fi
 	if [ "$_n" -gt 0 ]; then
 		touch "$RUNDIR/reboot-required"
-		finish_update "Updated $_n system package(s)"
+		finish_update "$(sysupdate_words $((_n - _new)) "$_new")"
 	else
 		status ok "Nothing to update." 1
 	fi
@@ -924,8 +1318,12 @@ update_system() {
 }
 
 status running "" 0
+# The last job's progress is not this one's: the page reads this file with no
+# age test, and this job's first apk call may be minutes away (the clock).
+rm -f "$PROGRESS"
 log "$ACTION $PACKAGES${ORIGIN:+ (started by $ORIGIN)}"
 unpin_world
+case $ACTION in add|update) unpin_python ;; esac   # sysupdate: update_system does it
 
 if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 	# The tool checks the image before writing anything, reads every slot
@@ -964,7 +1362,14 @@ if [ "$ACTION" = "boot" ] || [ "$ACTION" = "bootrollback" ]; then
 		else
 			touch "$RUNDIR/reboot-required"
 			if [ "$ACTION" = bootrollback ]; then
-				_done="The previous boot image is back."
+				# From v1.1 the tool puts the start-up files the previous
+				# image was built from back as well, when it kept them; its
+				# record says so (last_apply.rolled_back.set_restored).
+				if grep -q '"set_restored": true' "$RUNDIR/boot-status.json" 2>/dev/null; then
+					_done="The previous boot image and start-up files are back."
+				else
+					_done="The previous boot image is back."
+				fi
 			else
 				_done="Boot image written."
 			fi

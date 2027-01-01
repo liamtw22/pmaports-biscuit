@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The speaker EQ: the stored choice, and the files biscuit-dsp reads for it.
 
-    python3 /usr/bin/biscuit_eq.py --apply     (biscuit-dsp.initd, at start)
+    timeout 20 python3 /usr/bin/biscuit_eq.py --apply   (biscuit-dsp.initd, at start)
 
 THIS FILE IS CORE, because biscuit-dsp is. The choice lives in
 /opt/persist/eq.json, which survives a reflash and which "Reset settings"
@@ -16,6 +16,10 @@ absent), and only when they differ, so an unchanged boot writes nothing.
 The settings page and the Home Assistant agent (biscuit-va-leds.py save_eq)
 both save through save() here, so there is one implementation of the files.
 
+The speaker's Level (an attenuation, 0 to -30 dB, for balancing rooms) follows
+the same rule: /opt/persist/level_db holds the number, --apply derives
+/etc/biscuit/level.conf from it and deletes that file when the number is gone.
+
     Stock  - the factory correction curve, no user bands.
     Off    - a unity impulse in the override directory, which biscuit-dsp
              prefers over the factory curve, so the correction passes through.
@@ -29,6 +33,7 @@ the same as Off - and Custom is the three bands alone. Nothing here converts or
 copies the curve: the modes only decide whether the override hides it.
 """
 import json
+import math
 import os
 import sys
 
@@ -42,6 +47,18 @@ EQ_OVERRIDE_FIR = "/etc/biscuit/eq/speaker.fir"
 # biscuit-dsp.c's EQ_FACTORY_CURVE names the same file.
 FACTORY_CURVE = "/opt/persist/biscuit/assets/speaker/EQ_50.cfg"
 DSP_FIFO_PATH = "/run/biscuit-dsp/control"
+
+# This speaker's Level, a plain attenuation against the other speakers of a
+# group (biscuit-dsp.c LEVEL_CONF). Same split as the EQ: the value is one
+# number in /opt/persist/level_db, which survives a reflash and which "Reset
+# settings" erases, and the file the DSP reads is derived from it on the root
+# filesystem at every start of the service. With no stored value the derived
+# file is removed, so a reset cannot leave a hidden attenuation behind. The
+# control offers 0 to -30 dB; the DSP's own clamp is -40 to 0.
+LEVEL_DB_MIN, LEVEL_DB_MAX = -30.0, 0.0
+LEVEL_STATE = "/opt/persist/level_db"
+LEVEL_CONF = "/etc/biscuit/level.conf"
+LEVEL_CONF_HEADER = "# Written by biscuit_eq from /opt/persist/level_db. Do not edit.\n"
 
 # The override FIR for Off, and the header of the user EQ file. Exactly what the
 # agent writes, so whichever of the two wrote last, the files are the same.
@@ -157,6 +174,73 @@ def write_dsp_files(s, at_boot=False):
     return changed
 
 
+def _read_level_state():
+    """The stored Level in dB, clamped to the control's range, or None when
+    nothing usable is stored (no file, not one finite number)."""
+    try:
+        text = _read(LEVEL_STATE)
+    except ValueError:      # bytes that are not text (UnicodeDecodeError): unusable
+        return None
+    if text is None:
+        return None
+    try:
+        v = float(text.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(v):
+        return None
+    return max(LEVEL_DB_MIN, min(LEVEL_DB_MAX, v))
+
+
+def load_level_db():
+    """The Level to show, 0.0 when none is stored."""
+    v = _read_level_state()
+    return 0.0 if v is None else v
+
+
+def level_conf_text(db):
+    return LEVEL_CONF_HEADER + "level_db = %.1f\n" % db
+
+
+def apply_level():
+    """Make /etc/biscuit/level.conf say what the stored Level says, and delete
+    it when nothing is stored. True if anything changed. Does no network call
+    and no waiting."""
+    db = _read_level_state()
+    if db is None:
+        try:
+            os.remove(LEVEL_CONF)
+        except FileNotFoundError:
+            return False
+        return True
+    want = level_conf_text(db)
+    if _read(LEVEL_CONF) == want:
+        return False
+    _write(LEVEL_CONF, want)
+    return True
+
+
+def save_level_db(db):
+    """Store the Level (atomically, durably), derive the DSP's file from it and
+    ask a running DSP to re-read. Clamps to the control's range."""
+    db = float(db)
+    if not math.isfinite(db):
+        raise ValueError("level is not a finite number")
+    db = max(LEVEL_DB_MIN, min(LEVEL_DB_MAX, db))
+    _write(LEVEL_STATE, "%.1f\n" % db)
+    try:
+        fd = os.open(os.path.dirname(LEVEL_STATE), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    apply_level()
+    reload_dsp()
+    return True
+
+
 def reload_dsp():
     """Ask a running biscuit-dsp to re-read its files. Never blocks."""
     try:
@@ -197,18 +281,28 @@ def main(argv):
     if argv[1:] != ["--apply"]:
         sys.stderr.write("usage: biscuit_eq.py --apply\n")
         return 2
+    rc = 0
+    changed = False
     s = load()
     try:
-        changed = write_dsp_files(s, at_boot=True)
+        if write_dsp_files(s, at_boot=True):
+            changed = True
+            sys.stdout.write("biscuit_eq: applied %s from %s\n" % (s["eq_mode"], EQ_STATE))
     except OSError as err:
         sys.stderr.write("biscuit_eq: cannot apply %s: %s\n" % (s["eq_mode"], err))
-        return 1
+        rc = 1
+    try:
+        if apply_level():
+            changed = True
+            sys.stdout.write("biscuit_eq: level file updated from %s\n" % LEVEL_STATE)
+    except OSError as err:
+        sys.stderr.write("biscuit_eq: cannot apply the level: %s\n" % err)
+        rc = 1
     if changed:
-        sys.stdout.write("biscuit_eq: applied %s from %s\n" % (s["eq_mode"], EQ_STATE))
         # Harmless before the DSP is up (nothing is listening); useful when
         # this is run by hand against a running one.
         reload_dsp()
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

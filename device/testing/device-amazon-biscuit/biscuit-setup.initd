@@ -18,9 +18,12 @@ script="/usr/bin/biscuit-setup.sh"
 #   * Home Assistant, over ssh, for the same reason
 #
 # USE "restart", NOT "start". This is a one-shot task: biscuit-setup.sh exits
-# when setup completes or the 600 s window closes, but openrc keeps the service
-# marked started, so a second "start" is refused with "has already been started"
-# and setup never comes up - silently breaking every re-entry path above.
+# when setup completes or its window closes (600 s, longer while the page is
+# used, and with EARLY_CLOSE sooner when a session the Wi-Fi start's give-up
+# asked for finds the Echo back on a saved network), but openrc keeps the
+# service marked started, so a second "start" is refused with "has already
+# been started" and setup never comes up - silently breaking every re-entry
+# path above.
 # "restart" stops (clearing the marker) then starts, and works whether or not a
 # session is already running. Verified on hardware: re-entering setup this way
 # leaves an associated wlan0 untouched.

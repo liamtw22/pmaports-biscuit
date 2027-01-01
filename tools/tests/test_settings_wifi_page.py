@@ -327,7 +327,7 @@ class UnderNode(unittest.TestCase):
         for i, body in enumerate(scripts(self.html)):
             path = self.tmp / ("page-%d.js" % i)
             path.write_text(body, encoding="utf-8")
-            run = subprocess.run([self.node, "--check", str(path)], capture_output=True, text=True)
+            run = subprocess.run([self.node, "--check", str(path)], capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(run.returncode, 0, "%s: %s" % (path.name, run.stderr))
             n += 1
         self.assertGreaterEqual(n, 2)
@@ -337,7 +337,7 @@ class UnderNode(unittest.TestCase):
             js = '"use strict";\n' + esc_def(self.html) + pure_block(self.html) + CASES
             path = self.tmp / "wifi-pure.js"
             path.write_text(js, encoding="utf-8")
-            run = subprocess.run([self.node, str(path)], capture_output=True, text=True)
+            run = subprocess.run([self.node, str(path)], capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(run.returncode, 0, run.stderr)
             self._out = json.loads(run.stdout)
         return self._out
@@ -353,7 +353,7 @@ class UnderNode(unittest.TestCase):
                   + FLOWS.replace("/* FUNCTIONS */", fns, 1))
             path = self.tmp / "wifi-flows.js"
             path.write_text(js, encoding="utf-8")
-            run = subprocess.run([self.node, str(path)], capture_output=True, text=True)
+            run = subprocess.run([self.node, str(path)], capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(run.returncode, 0, run.stderr)
             self._flows = json.loads(run.stdout)
         return self._flows

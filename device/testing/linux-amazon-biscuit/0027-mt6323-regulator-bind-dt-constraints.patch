@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:38 +0000
+Subject: [PATCH] mt6323 regulator bind dt constraints
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0045-mt6323-regulator-bind-dt-constraints.patch (kernel r243)
+---
+ drivers/regulator/mt6323-regulator.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/regulator/mt6323-regulator.c b/drivers/regulator/mt6323-regulator.c
+index 577bcc65b..c51330b71 100644
+--- a/drivers/regulator/mt6323-regulator.c
++++ b/drivers/regulator/mt6323-regulator.c
+@@ -364,13 +364,27 @@ static int mt6323_regulator_probe(struct platform_device *pdev)
+ 		config.dev = &pdev->dev;
+ 		config.driver_data = &mt6323_regulators[i];
+ 		config.regmap = mt6323->regmap;
++		config.of_node = mt6323_regulators[i].desc.of_match ?
++			of_get_child_by_name(pdev->dev.of_node,
++				mt6323_regulators[i].desc.of_match) : NULL;
++		if (!config.of_node)
++			dev_warn(&pdev->dev, "no DT node for %s (match %s)\n",
++				 mt6323_regulators[i].desc.name,
++				 mt6323_regulators[i].desc.of_match ?: "(none)");
++
+ 		rdev = devm_regulator_register(&pdev->dev,
+ 				&mt6323_regulators[i].desc, &config);
+ 		if (IS_ERR(rdev)) {
++			of_node_put(config.of_node);
+ 			dev_err(&pdev->dev, "failed to register %s\n",
+ 				mt6323_regulators[i].desc.name);
+ 			return PTR_ERR(rdev);
+ 		}
++
++		dev_info(&pdev->dev, "BISCUIT: regulator %s DT=%s\n",
++			 mt6323_regulators[i].desc.name,
++			 config.of_node ? "bound" : "absent");
++		of_node_put(config.of_node);
+ 	}
+ 	return 0;
+ }

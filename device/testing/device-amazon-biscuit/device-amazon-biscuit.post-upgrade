@@ -166,4 +166,14 @@ if [ -e /run/openrc/softlevel ]; then
 	rc-service --ifstarted sshd reload >/dev/null 2>&1 || true
 fi
 
+# Remove the Bluetooth proxy's old mDNS record.
+#
+# v1.0.x installed /etc/avahi/services/biscuit-btproxy.service as a file of
+# this package, and its init script edited the port in it, so apk may keep
+# that file now that the package no longer ships it. Home Assistant ignores
+# it (it has no "mac" entry). The proxy writes its own record while it is on
+# and removes it while it is off, so a proxy that is on advertises again when
+# it next starts (the restart that finishes an update). Never fatal.
+rm -f /etc/avahi/services/biscuit-btproxy.service 2>/dev/null || true
+
 exit 0

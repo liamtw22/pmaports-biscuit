@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:51 +0000
+Subject: [PATCH] Accept incoming Bluetooth connections as the peripheral
+
+A computer paired to the speaker could not use it as a microphone: Windows
+built the hands-free endpoints, but opening the microphone failed every time
+the computer had connected in. A Windows HCI trace showed why - the computer's
+Setup Synchronous Connection (eSCO) came back from this controller with
+Limited Resources (0x0D). The MT8163's Bluetooth firmware refuses the remote's
+eSCO setup whenever it is the central of the ACL link.
+
+It is the central on every incoming link because the kernel accepts with role
+0x00 ("become central") when a listener asks for HCI_LM_MASTER, and BlueZ's
+A2DP (AVDTP) listener does. Windows then refuses the switch back (0x21), so a
+userspace fix after the connection completes cannot recover the link.
+
+Measured on Device 1 with a Windows 11 laptop:
+
+  Speaker peripheral (bluetoothd without A2DP)   3/3 eSCO opens succeed
+  Speaker central (stock accept)                 eSCO refused 0x0D
+  Switch Role to peripheral after connecting     refused 0x21
+
+So accept every incoming ACL as the peripheral. Outgoing connections are left
+alone: those already offer the remote a role switch, and a remote that takes
+it leaves this side the peripheral.
+
+The cost is scatternet. With two sources connected at once, the speaker is now
+a peripheral in two piconets rather than the central of one, which the
+controller must time-share. BLE (the Home Assistant Bluetooth proxy) is a
+different link type and does not pass through here.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0124-bluetooth-accept-acl-as-peripheral.patch (kernel r243)
+[k245: limited to the MT8163 controller for the 7.3.4 series: instead of
+ changing the role for every HCI device, hci_conn_request_evt() keeps
+ the core's choice unless the driver set the new
+ HCI_QUIRK_ACCEPT_ACL_AS_PERIPHERAL, which hci_mt8163_stp sets before
+ hci_register_dev(). Any other controller (a USB dongle, say) keeps
+ upstream behaviour.]
+---
+ drivers/bluetooth/hci_mt8163_stp.c | 10 ++++++++++
+ include/net/bluetooth/hci.h        | 10 ++++++++++
+ net/bluetooth/hci_event.c          |  3 ++-
+ 3 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/bluetooth/hci_mt8163_stp.c b/drivers/bluetooth/hci_mt8163_stp.c
+index 1462d48f5..241e30a83 100644
+--- a/drivers/bluetooth/hci_mt8163_stp.c
++++ b/drivers/bluetooth/hci_mt8163_stp.c
+@@ -1678,6 +1678,16 @@ static int mt8163_stp_hci_register(struct mt8163_stp *stp)
+ 	 */
+ 	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
+ 
++	/*
++	 * The firmware refuses a remote's eSCO setup with Limited Resources
++	 * (0x0D) whenever this side is the central of the ACL, so a computer
++	 * connecting in could never open its hands-free audio. BlueZ's A2DP
++	 * listener asks to become central (HCI_LM_MASTER), and remotes such
++	 * as Windows then refuse a later switch back (0x21). Accept every
++	 * incoming ACL as the peripheral instead.
++	 */
++	hci_set_quirk(hdev, HCI_QUIRK_ACCEPT_ACL_AS_PERIPHERAL);
++
+ 	hdev->set_bdaddr = mt8163_stp_set_bdaddr;
+ 
+ 	/*
+diff --git a/include/net/bluetooth/hci.h b/include/net/bluetooth/hci.h
+index 25b541ace..1711aabf6 100644
+--- a/include/net/bluetooth/hci.h
++++ b/include/net/bluetooth/hci.h
+@@ -375,6 +375,16 @@ enum {
+ 	 */
+ 	HCI_QUIRK_BROKEN_READ_PAGE_SCAN_TYPE,
+ 
++	/* When this quirk is set, an incoming ACL connection is always
++	 * accepted with this side remaining the peripheral, even when a
++	 * listener asked for the central role (HCI_LM_MASTER). It is for
++	 * controllers that refuse a remote's eSCO setup while they are the
++	 * central of the ACL link.
++	 *
++	 * This quirk must be set before hci_register_dev is called.
++	 */
++	HCI_QUIRK_ACCEPT_ACL_AS_PERIPHERAL,
++
+ 	__HCI_NUM_QUIRKS,
+ };
+ 
+diff --git a/net/bluetooth/hci_event.c b/net/bluetooth/hci_event.c
+index 0b6473b16..2d7f4f05a 100644
+--- a/net/bluetooth/hci_event.c
++++ b/net/bluetooth/hci_event.c
+@@ -3486,7 +3486,8 @@ static void hci_conn_request_evt(struct hci_dev *hdev, void *data,
+ 
+ 		bacpy(&cp.bdaddr, &ev->bdaddr);
+ 
+-		if (lmp_rswitch_capable(hdev) && (mask & HCI_LM_MASTER))
++		if (lmp_rswitch_capable(hdev) && (mask & HCI_LM_MASTER) &&
++		    !hci_test_quirk(hdev, HCI_QUIRK_ACCEPT_ACL_AS_PERIPHERAL))
+ 			cp.role = 0x00; /* Become central */
+ 		else
+ 			cp.role = 0x01; /* Remain peripheral */

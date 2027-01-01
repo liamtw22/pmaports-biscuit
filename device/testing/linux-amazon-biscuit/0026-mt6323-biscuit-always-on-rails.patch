@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:37 +0000
+Subject: [PATCH] mt6323 biscuit always on rails
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0044-mt6323-biscuit-always-on-rails.patch (kernel r243)
+---
+ .../dts/mediatek/mt8163-amazon-biscuit.dts    | 81 +++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index cdee9e17a..5e06ddde6 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -224,3 +224,84 @@
+ &mmsys {
+ 	status = "okay";
+ };
++
++/* Biscuit r100: preserve vendor MT6323 board rails */
++&mt6323_vtcxo_reg {
++	regulator-name = "vtcxo";
++	regulator-min-microvolt = <2800000>;
++	regulator-max-microvolt = <2800000>;
++	regulator-enable-ramp-delay = <90>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_va_reg {
++	regulator-name = "va";
++	regulator-min-microvolt = <2800000>;
++	regulator-max-microvolt = <2800000>;
++	regulator-enable-ramp-delay = <216>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vmch_reg {
++	regulator-name = "vmch";
++	regulator-min-microvolt = <3000000>;
++	regulator-max-microvolt = <3300000>;
++	regulator-enable-ramp-delay = <36>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vgp1_reg {
++	regulator-name = "vgp1";
++	regulator-min-microvolt = <3300000>;
++	regulator-max-microvolt = <3300000>;
++	regulator-enable-ramp-delay = <216>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vgp2_reg {
++	regulator-name = "vgp2";
++	regulator-min-microvolt = <1200000>;
++	regulator-max-microvolt = <1200000>;
++	regulator-enable-ramp-delay = <216>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vcamaf_reg {
++	regulator-name = "vcamaf";
++	regulator-min-microvolt = <1800000>;
++	regulator-max-microvolt = <1800000>;
++	regulator-enable-ramp-delay = <216>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vibr_reg {
++	regulator-name = "vibr";
++	regulator-min-microvolt = <3300000>;
++	regulator-max-microvolt = <3300000>;
++	regulator-enable-ramp-delay = <36>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vm_reg {
++	regulator-name = "vm";
++	regulator-min-microvolt = <1200000>;
++	regulator-max-microvolt = <1800000>;
++	regulator-enable-ramp-delay = <216>;
++	regulator-always-on;
++	regulator-boot-on;
++};
++
++&mt6323_vrtc_reg {
++	regulator-name = "vrtc";
++	regulator-min-microvolt = <2800000>;
++	regulator-max-microvolt = <2800000>;
++	regulator-always-on;
++	regulator-boot-on;
++};

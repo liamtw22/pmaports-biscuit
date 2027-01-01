@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:06 +0000
+Subject: [PATCH] mt8163 biscuit emmc regulators boot on
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0005-mt8163-biscuit-emmc-regulators-boot-on.patch (kernel r243)
+---
+ arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index 1eee8612b..12d6d6a46 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -51,6 +51,16 @@
+ 	regulator-always-on;
+ };
+ 
++&mt6323_vemc3v3_reg {
++        regulator-boot-on;
++        regulator-always-on;
++};
++
++&mt6323_vio18_reg {
++        regulator-boot-on;
++        regulator-always-on;
++};
++
+ &thermal {
+ 	status = "disabled";
+ };

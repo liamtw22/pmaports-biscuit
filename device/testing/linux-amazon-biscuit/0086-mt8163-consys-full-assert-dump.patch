@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:37 +0000
+Subject: [PATCH] mt8163 consys full assert dump
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0107-mt8163-consys-full-assert-dump.patch (kernel r243)
+---
+ drivers/misc/mt8163-consys.c | 44 ++++++++++++++++++++++++++++--------
+ 1 file changed, 34 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/misc/mt8163-consys.c b/drivers/misc/mt8163-consys.c
+index 69f4bf7a9..75278e860 100644
+--- a/drivers/misc/mt8163-consys.c
++++ b/drivers/misc/mt8163-consys.c
+@@ -90,6 +90,13 @@ static const u32 consys_known_ids[] = { 0x8163, 0x0321, 0x0335, 0x0337 };
+  * deterministic contents while bring-up is being compared with stock.
+  */
+ #define CONSYS_EMI_SHARED_OFFSET	SZ_512K
++/*
++ * The firmware coredump is 32 KiB. The snapshot used to be a 512-byte
++ * stack buffer, which truncated the register list mid-way through R23 and
++ * lost the stack that follows it - the part that would say how the core
++ * reached the faulting address.
++ */
++#define CONSYS_ASSERT_DUMP_MAX	SZ_32K
+ #define CONSYS_EMI_SHARED_SIZE		(343 * SZ_1K)
+ #define CONSYS_EMI_FW_SHARED_BASE	0xf0080000U
+ #define CONSYS_EMI_DLM_OFFSET		0x000e0000U
+@@ -369,7 +376,7 @@ void mt8163_consys_capture_assert_diag(struct device *dev)
+ 	struct mt8163_consys *priv = dev_get_drvdata(dev);
+ 	void __iomem *dlm_probe;
+ 	phys_addr_t dump_phys, dlm_phys;
+-	u8 first_page[512], dlm[CONSYS_EMI_DLM_PROBE_SIZE];
++	u8 dlm[CONSYS_EMI_DLM_PROBE_SIZE];
+ 	u32 apmem, host_state, host_seq, chip_state, chip_seq;
+ 	u32 dump_addr, dump_len, print_start, print_len, print_idx;
+ 	u32 int_status, paged_end, host_assert, relative;
+@@ -427,18 +434,35 @@ void mt8163_consys_capture_assert_diag(struct device *dev)
+ 				 "CONSYS dump page outside 343-KiB map: relative=%08x len=%u\n",
+ 				 relative, dump_len);
+ 		} else {
+-			copy_len = min_t(size_t, dump_len, sizeof(first_page));
+-			memcpy_fromio(first_page, priv->emi_shared + relative,
+-				      copy_len);
++			u8 *page;
++			size_t used;
++
++			copy_len = min_t(size_t, dump_len, CONSYS_ASSERT_DUMP_MAX);
++			page = kmalloc(copy_len, GFP_KERNEL);
++			if (!page) {
++				dev_warn(dev,
++					 "CONSYS dump: no memory for a %zu-byte snapshot\n",
++					 copy_len);
++				goto dump_done;
++			}
++			memcpy_fromio(page, priv->emi_shared + relative, copy_len);
+ 			dump_phys = priv->emi_base + CONSYS_EMI_SHARED_OFFSET +
+ 				    relative;
++
++			/* A short dump should not emit pages of empty lines. */
++			used = copy_len;
++			while (used && !page[used - 1])
++				used--;
++
+ 			dev_warn(dev,
+-				 "CONSYS first dump page read-only snapshot phys=%pa len=%zu/%u\n",
+-				 &dump_phys, copy_len, dump_len);
+-			mt8163_consys_log_hex(dev, "CONSYS dump", first_page,
+-					       min_t(size_t, copy_len, 128));
+-			mt8163_consys_log_ascii(dev, "CONSYS dump", first_page,
+-						 copy_len);
++				 "CONSYS first dump page read-only snapshot phys=%pa len=%zu/%u used=%zu\n",
++				 &dump_phys, copy_len, dump_len, used);
++			mt8163_consys_log_hex(dev, "CONSYS dump", page,
++					       min_t(size_t, used, 128));
++			mt8163_consys_log_ascii(dev, "CONSYS dump", page, used);
++			kfree(page);
++dump_done:
++			;
+ 		}
+ 	}
+ 

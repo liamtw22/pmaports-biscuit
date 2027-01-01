@@ -24,8 +24,9 @@
 #
 #   4. Something must move the decoded stream to the speaker. bluealsa exposes
 #      the A2DP stream as a PCM; it does not play it. bluealsa-aplay does.
-#      --volume=software: the phone's volume scales the stream in software, which can only attenuate. A mixer
-#      control would let a phone drive the codec past this Echo's volume ceiling; bluez-alsa 5 has no --mixer-name.
+#      --volume=none: it touches no mixer and scales nothing. The phone's volume
+#      is only reported (the PCM's Volume property, 0-127), and biscuit-btvolume
+#      makes it the Echo's own volume, both ways (see that file for why).
 #
 # Bluetooth is brought up late on this device (wifi.start writes bt_now once
 # wlan0 exists, because the WMT BT function-on during CONSYS bring-up breaks
@@ -43,6 +44,24 @@ LOG=/var/log/biscuit-btaudio.log
 log() { echo "$(date '+%H:%M:%S') $*" >> "$LOG"; }
 
 btctl() { timeout 10 bluetoothctl "$@" >/dev/null 2>&1; }
+
+# What bluetoothctl prints holds the other side's words: a phone's name, and
+# the title, artist and album of what it plays. The agent session below ran for
+# the whole time the service did and wrote all of it to the log. Now the log
+# gets only the lines the filter builds out of its own words; without the filter
+# nothing is written, never the raw output (biscuit-pair-session does the same).
+BTLOG_FILTER=/usr/libexec/biscuit-btlog-filter.awk
+btlog() { if [ -r "$BTLOG_FILTER" ]; then exec awk -f "$BTLOG_FILTER"; else exec cat > /dev/null; fi; }
+# A log written before that holds names and titles. Rewritten through the filter
+# at every start (our own lines stay): the first start after an update cleans it,
+# and later ones find nothing to change.
+scrub_log() {
+	[ -s "$1" ] && [ -r "$BTLOG_FILTER" ] || return 0
+	awk -v own=1 -f "$BTLOG_FILTER" "$1" > "$1.scrub" && cat "$1.scrub" > "$1"
+	rm -f "$1.scrub"
+}
+scrub_log "$LOG"
+scrub_log /var/log/biscuit-pair-session.log
 
 # 0. Make sure the adapter will advertise as a loudspeaker.
 #
@@ -118,7 +137,7 @@ log "adapter configured, pairing closed until a window is opened"
 if ! pidof bluealsa-aplay >/dev/null 2>&1; then
 	start-stop-daemon --start --background --make-pidfile \
 		--pidfile /run/bluealsa-aplay.pid \
-		--exec /usr/bin/bluealsa-aplay -- --pcm=default --volume=software
+		--exec /usr/bin/bluealsa-aplay -- --pcm=default --volume=none
 	sleep 2
 	if pidof bluealsa-aplay >/dev/null 2>&1; then
 		log "bluealsa-aplay started"
@@ -136,7 +155,7 @@ fi
 	sleep 1
 	echo "default-agent"
 	while true; do sleep 3600; done
-} | bluetoothctl >> "$LOG" 2>&1 &
+} | bluetoothctl 2>&1 | btlog >> "$LOG" &
 log "pairing agent registered (NoInputNoOutput, Just Works)"
 
 # Registering the agent makes BlueZ pairable again, so pairing is closed again

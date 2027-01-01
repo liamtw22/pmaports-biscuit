@@ -3,7 +3,7 @@
 #
 # MODIFIED FILE. This is a changed copy of
 # linux_voice_assistant/__main__.py from OHF-Voice/linux-voice-assistant
-# at commit b0c53c41c11e,
+# at release v2.2.1 (commit a9363adc83906b06fe9829e9a89f37b4922293fb),
 #   https://github.com/OHF-Voice/linux-voice-assistant
 # licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
 # Changed by liamtw22 and contributors, 2026, for the Amazon Echo Dot
@@ -11,66 +11,228 @@
 # Changes: device start-up and options: the wake-input AGC, command-based
 #   microphone capture and the processed microphone profile; the peripheral API
 #   moved from a TCP listener to a root-only Unix socket; device build
-#   reporting; qualification instrumentation; the ESPHome API answering on one
-#   interface only (--bind-interface); downloaded wake words checked one by one
-#   at start-up.
+#   reporting (the release as the settings page names it, else the build);
+#   qualification instrumentation; the ESPHome API answering on one
+#   interface only (--bind-interface), also when the listener follows a new
+#   address; the API is served once the peripheral has registered, also when
+#   the interface address is followed; the reconnecting-microphone wrapper
+#   (v2.0.0's ReconnectingRecorder) hands the device's command capture
+#   through whole (record_bytes) and does not reopen it; the device's silence
+#   file as --pipeline-ended-sound means no sound; the mute is not restored
+#   from the preferences; the wake words also run without Home Assistant, and
+#   such a wake starts no pipeline but tells the peripheral it was heard offline;
+#   the encrypted connection (N-1): --enable-encryption serves encrypted
+#   clients beside plain ones with the key the settings page made, only read
+#   (read_encryption_key; upstream's read_or_create_encryption_key is not
+#   called), --require-encryption, and the key file never stops the start;
+#   the stored downloaded wake words are checked before they are listed
+#   (load_checked_wake_words in wake_word/download.py); --run-stall-seconds
+#   (the run watchdog in satellite.py); a wake word switched off in Home
+#   Assistant (both slots stored empty) stays off across restarts
+#   (load_startup_wake_models).
+#   The default wake word of v1.1 (Okay Nabu) replaces a stored Alexa once
+#   (apply_wake_default_v11).
+#   v2.2.1: the wake words feed the satellite's voice pipeline
+#   (satellite.pipeline), and the stop word goes to the stop word requests, also
+#   without Home Assistant; --voice-pipeline and the timer's alarm player are
+#   taken; --peripheral-startup-wait keeps the port's meaning (upstream removed
+#   it), and there are no options for a network peripheral socket (host and
+#   port), no lva_status and
+#   no --enable-volume-hardware-sync (the mpv players, the alarm player
+#   included, stay at unity: the volume is the device's master).
+#   v1.1: --listen-all-addresses (the init script's VA_BIND_IFACE=any) listens
+#   on every IPv4 address; the announcement still follows the interface's.
 from . import qualification_v1 as _qualification_v1
 import argparse
+import base64
+import binascii
 import asyncio
+import dataclasses
 import errno
 import json
 import logging
 import os
+import re
 import math
 import socket
+import stat
 import sys
 import subprocess
 import threading
 import time
 from pathlib import Path
-from queue import Queue
-from typing import List, Optional, Union
+from typing import List, NoReturn, Optional
 
 import numpy as np
 import soundcard as sc
 from aioesphomeapi.api_pb2 import NumberStateResponse  # type: ignore  # pylint: disable=no-name-in-module
-from getmac import get_mac_address  # type: ignore
-from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures
+from pymicro_wakeword import MicroWakeWordFeatures
 from pyopen_wakeword import OpenWakeWord, OpenWakeWordFeatures
 
-from .models import Preferences, ServerState, WakeWordType, initial_stop_word_threshold
+from .encryption import encryption_key_path
+from .microphone import (
+    MicrophoneActivity,
+    ReconnectingRecorder,
+    find_input_device,
+    input_device_lines,
+    select_default_microphone,
+    split_input_devices,
+    watch_microphone,
+)
+from .migrations import migrate_preferences
+from .models import Preferences, ServerState, WakeWordSelection, initial_stop_word_threshold
 from .mpv_player import MpvMediaPlayer
+from .network import EsphomeEndpoint, follow_interface_address
 from .peripheral_api import LVAEvent, PeripheralAPIServer
-from .satellite import VoiceSatelliteProtocol, find_external_wake_words
+from .pipeline.choice import stored_pipeline_choice
+from .player.output_devices import list_output_devices, output_device_exists
+from .satellite import VoiceSatelliteProtocol
+from .sendspin.bridge import create_sendspin_player, start_sendspin_bridge
+from .startup_paths import check_paths, log_path_errors, required_paths
+from .stop_word import process_stop_word
+from .timers import TimerList
 from .util import (
     get_default_interface,
     get_default_ipv4,
     get_esphome_version,
     get_version,
+    resolve_mac_address,
+    warn_about_removed_options,
 )
-from .wake_word import find_available_wake_words, load_stop_model, load_wake_models
+from .wake_word.detection import ActiveWakeWord, apply_sensitivities, gate_wake_words, process_wake_words, select_active_wake_words, stored_slot_sensitivities, wake_words_need_refresh
+from .wake_word.download import load_checked_wake_words
+from .wake_word.names import replace_hidden_wake_words
+from .wake_word.wake_word import find_matching_wake_word_id, load_stop_model, load_wake_models, wake_word_ids_for_selections, wake_word_selections_for_ids
 from .webrtc import WebRTCProcessor
-from .zeroconf import HomeAssistantZeroconf
+from .zeroconf import start_discovery
 
 _LOGGER = logging.getLogger(__name__)
+
+_LOG_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)s:%(name)s:%(message)s"
+_LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 _MODULE_DIR = Path(__file__).parent
 _REPO_DIR = _MODULE_DIR.parent
 _WAKEWORDS_DIR = _REPO_DIR / "wakewords"
 _SOUNDS_DIR = _REPO_DIR / "sounds"
+# BISCUIT: the device's sound table (biscuit-earcon-map.py) hands "silent" to the
+# assistant as a FILE of silence, because a missing flag means the assistant's
+# own sound. For the pipeline-ended sound upstream plays whatever file it gets,
+# which would hold the pipeline, the ducking and the ring for a second after
+# every run without a reply (and can replace a ringing timer). So for this one
+# flag the silence file means "no sound".
+_SILENCE_FILE = "/usr/share/biscuit/silence.wav"
+
+# BISCUIT: the default wake word of v1.1 is Okay Nabu (WAKE_MODEL in the init
+# script, --wake-model). An Echo updated from an earlier version has the old
+# default, Alexa, stored in its preferences, and a stored word is loaded before
+# the default. Once, at the first start of v1.1, a stored list that is the old
+# default by WAKE_DEFAULT_RULE is emptied, so that --wake-model is loaded and
+# saved in its place (apply_wake_default_v11). The marker WAKE_DEFAULT_MARKER_NAME
+# next to the preferences file (/opt/persist/voice-wake-default-v11 on the
+# Echo) is written in every case, so the step runs once. The rules:
+#   narrow  the stored list is exactly one entry, the bundled Alexa;
+#   broad   also a two-slot list whose only word is the bundled Alexa.
+# Never touched: a list that is off (all slots empty), any other word, an Alexa
+# that was downloaded or is custom, and every list when --wake-model is the
+# bundled Alexa itself (WAKE_MODEL=alexa in conf.d, the off switch).
+WAKE_DEFAULT_MARKER_NAME = "voice-wake-default-v11"
+WAKE_DEFAULT_RULES = ("narrow", "broad")
+WAKE_DEFAULT_RULE = "narrow"
+_BUNDLED_ALEXA = WakeWordSelection("internal", "mww", "alexa")
+
+
+def wake_default_matches(stored, rule=WAKE_DEFAULT_RULE) -> bool:
+    """
+    BISCUIT: whether a stored wake word list is v1.0's default, Alexa, by a rule of WAKE_DEFAULT_RULES.
+    :param stored: preferences.active_wake_words after migrate_preferences, in slot order.
+    :param rule: "narrow" or "broad".
+    """
+    if rule not in WAKE_DEFAULT_RULES:
+        raise ValueError(f"unknown wake word default rule: {rule!r}")
+    stored = list(stored)
+    if stored == [_BUNDLED_ALEXA]:
+        return True
+    if rule == "broad" and len(stored) == 2:
+        words = [word for word in stored if word is not None]
+        return bool(words) and all(word == _BUNDLED_ALEXA for word in words)
+    return False
+
+
+def apply_wake_default_v11(preferences, preferences_path, available_wake_words, default_wake_word_id, rule=WAKE_DEFAULT_RULE):
+    """
+    BISCUIT: v1.1's one-time move from the stored old default (Alexa) to the default wake word.
+    :param preferences: The preferences after migrate_preferences.
+    :param preferences_path: The preferences file; the marker is written next to it.
+    :param available_wake_words: Dictionary with all available wake words.
+    :param default_wake_word_id: --wake-model.
+    :param rule: "narrow" or "broad" (WAKE_DEFAULT_RULE).
+    :return: The preferences to go on with: the same object, or a copy with no wake word and no wake word
+        sensitivity stored (saved before the marker is written), so that --wake-model is loaded with its own cutoff.
+    """
+    marker = Path(preferences_path).parent / WAKE_DEFAULT_MARKER_NAME
+    if os.path.lexists(marker):
+        return preferences
+
+    default_id = find_matching_wake_word_id(available_wake_words, default_wake_word_id)
+    default_is_alexa = default_id is not None and available_wake_words[default_id].selection == _BUNDLED_ALEXA
+    changed = wake_default_matches(preferences.active_wake_words, rule) and not default_is_alexa
+    if changed:
+        _LOGGER.info("The stored wake word is the earlier default, Alexa: loading the default wake word (%s) instead, once", default_wake_word_id)
+        preferences = dataclasses.replace(preferences, active_wake_words=[], wake_word_1_sensitivity=None, wake_word_2_sensitivity=None)
+        try:
+            preferences.save(Path(preferences_path))
+        except OSError as err:
+            # No marker: the step is tried again at the next start.
+            _LOGGER.warning("Could not save the preferences for the new default wake word: %s", err)
+            return preferences
+
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="ascii") as marker_file:
+            marker_file.write(f"{rule} {'changed' if changed else 'unchanged'}\n")
+    except OSError as err:
+        _LOGGER.warning("Could not write %s: %s", marker, err)
+    return preferences
 
 # BISCUIT: the device build Home Assistant shows as the firmware version.
 _APK_DB = Path("/lib/apk/db/installed")
 _DEVICE_PACKAGE = "device-amazon-biscuit"
+# The public release this build is, written by the device package
+# ("release=v1.1", "build=6-r353"), read with biscuit_system.release()'s
+# checks: a release name and a build both well formed, or no release. It
+# names the installed build only when its build is that build, as
+# biscuit_system.release_name() has it.
+_RELEASE_FILE = Path("/usr/share/biscuit/release")
+_RELEASE_NAME = re.compile(r"v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)?")   # biscuit_system.RELEASE_NAME
+_RELEASE_BUILD = re.compile(r"[0-9][0-9.]*-r[0-9]+")
 
 
-def device_build(db: Path = _APK_DB, package: str = _DEVICE_PACKAGE) -> Optional[str]:
-    """The installed device package's release, as "r293", or None.
+def device_build(db: Path = _APK_DB, package: str = _DEVICE_PACKAGE,
+                 release_file: Path = _RELEASE_FILE) -> Optional[str]:
+    """The version Home Assistant shows as the firmware, named as the settings
+    page names the installed build (biscuit_system.display_version): its
+    public release ("v1.1"; a fork's suffix such as "-jr" left out, as
+    biscuit_system.short_release leaves it out), else the installed device
+    package's release ("r293"), else None. The update entity's installed
+    version is named the same, and so is the Bluetooth proxy's device's for a
+    release without a suffix.
 
     From the apk database rather than `apk info`: this runs once at start and a
     fork of apk costs more than reading the file. The release is what every
     note, changelog and settings page on this device calls a build; the pkgver
     in front of it has not moved in months.
     """
+    fields = {}
+    try:
+        text = release_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        key, _, value = line.partition("=")
+        fields[key.strip()] = value.strip()
+    name, build = fields.get("release", ""), fields.get("build", "")
+    if not (_RELEASE_NAME.fullmatch(name) and _RELEASE_BUILD.fullmatch(build)):
+        name = ""
     try:
         with open(db, "r", encoding="utf-8", errors="replace") as handle:
             ours = False
@@ -79,6 +241,8 @@ def device_build(db: Path = _APK_DB, package: str = _DEVICE_PACKAGE) -> Optional
                     ours = line[2:].strip() == package
                 elif ours and line.startswith("V:"):
                     version = line[2:].strip()
+                    if name and build == version:
+                        return re.sub(r"-[a-z]+$", "", name)
                     release = version.rpartition("-r")[2]
                     return "r" + release if release.isdigit() else version
     except OSError:
@@ -113,6 +277,91 @@ def listening_socket(host: str, port: int, bind_interface: Optional[str] = None)
         sock.close()
         raise
     return sock
+
+
+def read_encryption_key(path: Path) -> Optional[bytes]:
+    """
+    BISCUIT (N-1): the API encryption key in the settings page's key file, or None. Only read:
+    nothing is created, changed or moved (upstream's read_or_create_encryption_key makes a key
+    when there is none, and the port never calls it).
+    :param path: The key file (/opt/persist/encryption.key on the Echo).
+    :return: The key (32 bytes) when the file is a regular file holding exactly what the page
+        writes, the base64 text of 32 bytes and one line end (45 bytes); otherwise None, with one
+        log line that never holds the file's content (no file, an empty or other file, a link,
+        not a regular file, or one of the two keys anyone knows). A key other users may read is
+        loaded, with one warning.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        _LOGGER.warning("No API encryption key: %s does not exist", path)
+        return None
+    except OSError as err:
+        _LOGGER.warning("No API encryption key: %s cannot be opened (%s)", path, err.strerror or type(err).__name__)
+        return None
+    data = b""
+    try:
+        info = os.fstat(descriptor)
+        if stat.S_ISREG(info.st_mode):
+            # One byte more than a key file holds, so a longer file is seen as one.
+            while len(data) < 46:
+                chunk = os.read(descriptor, 46 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+    except OSError as err:
+        _LOGGER.warning("No API encryption key: %s cannot be read (%s)", path, err.strerror or type(err).__name__)
+        return None
+    finally:
+        os.close(descriptor)
+    if not stat.S_ISREG(info.st_mode):
+        _LOGGER.warning("No API encryption key: %s is not a regular file", path)
+        return None
+    key = None
+    if len(data) == 45 and data.endswith(b"\n"):
+        try:
+            key = base64.b64decode(data[:44], validate=True)
+        except (binascii.Error, ValueError):
+            key = None
+        # Exactly the page's text: 32 bytes, written back to the same 44 characters.
+        if key is not None and (len(key) != 32 or base64.b64encode(key) != data[:44]):
+            key = None
+        # Keys anyone knows, which the page never makes: 32 zero bytes (aioesphomeapi's
+        # ZERO_NOISE_PSK, with which Home Assistant offers a device a key) and 32 '0' characters
+        # (Home Assistant's PROBE_NOISE_PSK, with which it probes for encryption).
+        if key in (bytes(32), b"0" * 32):
+            key = None
+    if key is None:
+        _LOGGER.warning("No API encryption key: %s does not hold one as the settings page writes it "
+                        "(the base64 text of 32 bytes and one line end)", path)
+        return None
+    if os.name == "posix" and stat.S_IMODE(info.st_mode) & 0o077:
+        _LOGGER.warning("The API encryption key file %s may be read by other users (mode %04o); the settings page makes it 0600",
+                        path, stat.S_IMODE(info.st_mode))
+    return key
+
+
+def load_api_encryption(enable_encryption: bool, require_encryption: bool, key_path: Path) -> Optional[bytes]:
+    """
+    BISCUIT (N-1): the key encrypted (Noise) clients are served with, or None.
+    :param enable_encryption: --enable-encryption: read the key with read_encryption_key (it is never made here).
+    :param require_encryption: --require-encryption: plain clients are refused. Without a key every client is then
+        refused: a missing or broken key never turns the API back to plain while encryption is required. The
+        init script passes it only beside a key file that is not empty: the Require flag means nothing without a key.
+    :param key_path: --encryption-key-file, or encryption.key next to the preferences file.
+    :return: The key, or None (plain clients only, unless required). The start never stops here.
+    """
+    noise_psk = read_encryption_key(key_path) if enable_encryption else None
+    if noise_psk is not None and require_encryption:
+        _LOGGER.info("API encryption: required (key file %s); plain clients are refused", key_path)
+    elif noise_psk is not None:
+        _LOGGER.info("API encryption: enabled (key file %s); plain clients are served too", key_path)
+    elif require_encryption:
+        _LOGGER.error("API encryption is required (--require-encryption) but no key was loaded: every client is refused")
+    else:
+        _LOGGER.info("API encryption: disabled (plaintext)")
+    return noise_psk
 
 
 # -----------------------------------------------------------------------------
@@ -179,6 +428,33 @@ class CommandMicrophone:
         return CommandRecorder(self.command, samplerate, channels)
 
 
+def load_startup_wake_models(stored, active_wake_word_ids, available_wake_words, first_default_wake_word_id, second_default_wake_word_id=""):
+    """
+    BISCUIT: the wake word models to load at start-up, as upstream's load_wake_models, except that a wake word switched off in
+    Home Assistant stays off.
+    :param stored: The wake words stored in the preferences (preferences.active_wake_words), in slot order.
+    :param active_wake_word_ids: Their ids while LVA runs (None for an empty slot), as upstream passes them.
+    :param available_wake_words: Dictionary with all available wake words.
+    :param first_default_wake_word_id: --wake-model.
+    :param second_default_wake_word_id: --wake-model-2.
+    :return: Tuple with (loaded models, active wake word ids in slot order, whether the default wake words were loaded).
+
+    Choosing "No wake word" in Home Assistant stores every slot as empty ([None, None]). Upstream's load_wake_models falls back
+    to --wake-model whenever it loads nothing, and that fallback is saved, so every restart or update turned the wake word on
+    again. Stored slots that are all empty therefore load nothing; an empty list (new preferences, or one that asks for the
+    default) still gets the default, as does a stored word that is no longer there.
+    """
+    if stored and all(word is None for word in stored):
+        _LOGGER.info("No wake word is chosen in the preferences: listening for none")
+        return {}, [], False
+    return load_wake_models(
+        available_wake_words,
+        [word for word in active_wake_word_ids if word is not None],
+        first_default_wake_word_id=first_default_wake_word_id,
+        second_default_wake_word_id=second_default_wake_word_id,
+    )
+
+
 # -----------------------------------------------------------------------------
 
 
@@ -190,7 +466,8 @@ async def main() -> None:
     )
     parser.add_argument(
         "--audio-input-device",
-        help="Name for the audio input device (see --list-input-devices)",
+        help="Name (or a part of it) of the audio input device, see --list-input-devices. Microphones are searched first, then monitor sources. "
+        "Without it, the default input of the audio server is used, or the first microphone if the default input is a monitor source",
     )
     parser.add_argument(
         "--audio-input-command",
@@ -202,7 +479,7 @@ async def main() -> None:
     parser.add_argument(
         "--list-input-devices",
         action="store_true",
-        help="List audio input devices and exit",
+        help="List audio input devices (microphones and monitor sources separately) and exit",
     )
     parser.add_argument(
         "--audio-input-block-size",
@@ -211,18 +488,55 @@ async def main() -> None:
     )
     parser.add_argument(
         "--audio-output-device",
-        help="Name for the audio output device (see --list-output-devices)",
+        default="pulse",
+        help="Name for the audio output device, use a pulse/... name (see --list-output-devices)",
     )
     parser.add_argument(
         "--music-output-device",
         help="mpv name for the music/media output device (defaults to --audio-output-device)",
+    )
+    # BISCUIT: no --enable-volume-hardware-sync (v2.2.1, #726): the volume is the device's master (biscuit-audio), the
+    # sink is the device's shared output, and the mpv players stay at unity (entity.py _set_output_volume).
+    parser.add_argument(
+        "--mpv-player-duck-mode",
+        default="duck",
+        choices=("duck", "pause"),
+        help="What the music player does while the assistant talks, an announcement plays or a timer rings: "
+        "duck lowers the volume to 50 %%, pause pauses the music and resumes it afterwards (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--enable-sendspin-bridge",
+        type=int,
+        default=1,
+        choices=(0, 1),
+        help="1 controls a Sendspin player (sendspin-cli, e.g. the Music Assistant Local Audio add-on) through its control socket: "
+        "ducking, media player state, play/pause/stop, volume and mute. 0 turns it off (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sendspin-control-dir",
+        default="/run/sendspin-cli/socket",
+        help="Directory that holds control.sock, the control socket of the Sendspin player. Nothing is controlled through the socket while it does not exist " "(default: %(default)s)",
+    )
+    parser.add_argument(
+        "--sendspin-player-duck-mode",
+        default="pulse",
+        choices=("pulse", "stop", "duck"),
+        help="What happens to the Sendspin player while the assistant talks, an announcement plays or a timer rings: pulse lowers its sound stream "
+        "in PulseAudio/PipeWire to 50 %% (the Local Audio add-on passes this on to its Sendspin group), stop stops it and starts it again afterwards, duck lowers the volume of the whole "
+        "Sendspin group to 50 %% (default: %(default)s)",
     )
     parser.add_argument(
         "--list-output-devices",
         action="store_true",
         help="List audio output devices and exit",
     )
-    parser.add_argument("--mic-volume", type=int, default=None, choices=list(range(1, 101)), help="Microphone volume level (1 to 100)")
+    parser.add_argument(
+        "--mic-volume",
+        type=int,
+        default=None,
+        choices=list(range(101)),
+        help="Microphone volume level (0 to 100), overrides the stored value on every start. If not given, the stored value is used, or 100 if none is stored",
+    )
     parser.add_argument("--mic-auto-gain", type=int, default=0, choices=list(range(32)))
     parser.add_argument("--mic-noise-suppression", type=int, default=0, choices=(0, 1, 2, 3, 4))
     parser.add_argument(
@@ -277,13 +591,22 @@ async def main() -> None:
         type=int,
         default=1,
         choices=(1, 2),
-        help="Number of mic channels to capture and stream (1=mono, 2=dual-channel voice)",
+        help="Number of mic channels to capture (1=mono, 2=mic + AEC reference channel); what is streamed to Home Assistant does not depend on it",
+    )
+    parser.add_argument(
+        "--wake-word-root-dir",
+        default=_WAKEWORDS_DIR,
+        help="Root directory of the wake word layout: <origin>/<engine> with origin internal, downloaded or custom and engine microwakeword or openwakeword",
     )
     parser.add_argument(
         "--wake-word-dir",
-        default=[_WAKEWORDS_DIR],
-        action="append",
-        help="Directory with wake word models (.tflite) and configuration (.json)",
+        default=None,
+        help="Removed and ignored, use --wake-word-root-dir",
+    )
+    parser.add_argument(
+        "--download-dir",
+        default=None,
+        help="Removed and ignored, downloaded wake words are stored in <--wake-word-root-dir>/downloaded",
     )
     parser.add_argument(
         "--wake-model",
@@ -291,20 +614,20 @@ async def main() -> None:
         help="File name of the first active wake model",
     )
     parser.add_argument(
+        "--wake-model-2",
+        default="",
+        help="File name of the second active wake model, used only when no wake words are stored yet (empty = no second wake word)",
+    )
+    parser.add_argument(
         "--stop-model",
         default="stop",
         help="File name of the stop model",
     )
     parser.add_argument(
-        "--download-dir",
-        default=_REPO_DIR / "local",
-        help="Directory to download custom wake word models to",
-    )
-    parser.add_argument(
         "--refractory-seconds",
-        default=2.0,
+        default=0.0,
         type=float,
-        help="Seconds before wake word can be activated again",
+        help="Seconds after an accepted wake word during which further detections are blocked (0 = off)",
     )
     parser.add_argument(
         "--continue-conversation-delay",
@@ -343,6 +666,16 @@ async def main() -> None:
         help="Sound to play when unmuting the assistant",
     )
     parser.add_argument(
+        "--pipeline-ended-sound",
+        default=str(_SOUNDS_DIR / "pipeline_ended_low.flac"),
+        help="Sound to play when the voice pipeline ends without a response (e.g. no speech detected)",
+    )
+    parser.add_argument(
+        "--continue-conversation-sound",
+        default=str(_SOUNDS_DIR / "wake_word_triggered.flac"),
+        help="Sound to play when the microphone re-opens for a follow-up question, if enabled with --enable-continue-conversation-sound 1",
+    )
+    parser.add_argument(
         "--button-double-press-sound",
         default=str(_SOUNDS_DIR / "button_double_press.flac"),
         help="Sound to play for button double press",
@@ -375,6 +708,19 @@ async def main() -> None:
         default=None,
         help="Answer API connections only when they arrive on this interface (default: any interface)",
     )
+    # BISCUIT (v1.1): what the init script's VA_BIND_IFACE=any means.
+    parser.add_argument(
+        "--listen-all-addresses",
+        action="store_true",
+        help="Listen on every IPv4 address of the device, not only the network interface's; "
+        "mDNS still announces the interface's address",
+    )
+    parser.add_argument(
+        "--mac-address",
+        help="MAC address the device is known by in Home Assistant, e.g. 02:00:00:00:00:01 "
+        "(default: the network interface's). Set it to keep one identity across interfaces, "
+        "or to run several instances on one machine",
+    )
     # Note that default port is also set in docker-entrypoint.sh
     parser.add_argument(
         "--port",
@@ -382,10 +728,42 @@ async def main() -> None:
         default=6053,
         help="Port the application is listening on (default: 6053)",
     )
+    # BISCUIT (N-1): encrypted clients beside plain ones; the key is only read (load_api_encryption).
+    parser.add_argument(
+        "--enable-encryption",
+        action="store_true",
+        help="Also serve encrypted (Noise) clients, with the key from --encryption-key-file; plain clients are still served unless --require-encryption is given",
+    )
+    parser.add_argument(
+        "--encryption-key-file",
+        help="File holding the encryption key: the base64 text of 32 bytes and one line end, as the settings page writes it. Default: encryption.key next to the preferences file. Only read, never created: without a usable key no encrypted client is served",
+    )
+    parser.add_argument(
+        "--require-encryption",
+        action="store_true",
+        help="Refuse plain (unencrypted) clients; without a usable key every client is then refused",
+    )
     parser.add_argument(
         "--enable-thinking-sound",
         action="store_true",
         help="Enable thinking sound on startup",
+    )
+    parser.add_argument(
+        "--enable-continue-conversation-sound",
+        type=int,
+        default=0,
+        choices=(0, 1),
+        help="1 plays --continue-conversation-sound when the microphone re-opens for a follow-up question, 0 does not (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--voice-pipeline",
+        default=None,
+        choices=("standard", "second_verification", "incubator"),
+        help=(
+            "Sets the select 'Voice pipeline' at startup and stores it. second_verification only runs while Home Assistant asks "
+            "for wake word audio, incubator is a placeholder; otherwise the standard pipeline runs. "
+            "Not set: the stored value is kept (standard until changed)"
+        ),
     )
     # ------------------------------------------------------------------
     # Peripheral API (LEDs, buttons, HAT boards)
@@ -398,9 +776,23 @@ async def main() -> None:
         help="Volume change per button press, 0.0–1.0 (default: %(default)s)",
     )
     parser.add_argument(
+        "--enable-remote-unmute",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="1: Home Assistant can mute and unmute, like a peripheral (default: %(default)s). 0: only a peripheral can unmute; Home Assistant only shows the mute state.",
+    )
+    parser.add_argument(
         "--disable-peripheral-api",
         action="store_true",
         help="Disable the root-only Unix peripheral API (/run/biscuit-peripheral/control.sock)",
+    )
+    parser.add_argument(
+        "--enable-zeroconf",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="Announce LVA via mDNS (default: %(default)s). Set 0 to not announce it: Home Assistant then no longer discovers it automatically, add it manually with the host IP address and --port.",
     )
     parser.add_argument(
         "--peripheral-startup-wait",
@@ -414,7 +806,15 @@ async def main() -> None:
         "--timer-max-ring-seconds",
         type=float,
         default=900.0,  # 15 minutes
-        help="Seconds before a ringing timer auto-stops (default: 900)",
+        help="Seconds before a ringing timer auto-stops, 0 = ring until stopped (default: 900)",
+    )
+    # BISCUIT: the run watchdog (satellite.py, DEFAULT_RUN_STALL_S).
+    parser.add_argument(
+        "--run-stall-seconds",
+        type=float,
+        default=120.0,
+        help="End a voice run that has had no step (an event from Home Assistant, the reply playing) for this many seconds, "
+        "so the wake word works again; a ringing timer or a reply still playing is never ended (default: %(default)s; 0 = off)",
     )
     parser.add_argument(
         "--listen-during-wake-sound",
@@ -434,9 +834,11 @@ async def main() -> None:
     parser.add_argument(
         "--output-only",
         action="store_true",
-        help="Enable output only mode",
+        help="Enable output only mode. The microphone is optional: without one, LVA runs without recording (no wake word, no stop word)",
     )
     args = parser.parse_args()
+    if args.pipeline_ended_sound and os.path.realpath(args.pipeline_ended_sound) == os.path.realpath(_SILENCE_FILE):
+        args.pipeline_ended_sound = ""
 
     if not -24.0 <= args.wake_input_gain_db <= 24.0:
         parser.error("--wake-input-gain-db must be between -24 and +24 dB")
@@ -451,88 +853,116 @@ async def main() -> None:
         parser.error(
             "--wake-input-agc replaces --wake-input-gain-db; pass only one"
         )
+    if not (math.isfinite(args.run_stall_seconds) and args.run_stall_seconds >= 0.0):
+        parser.error("--run-stall-seconds must be 0 (off) or a number of seconds")
 
     if args.colored_debug:
         args.debug = True
         _setup_logging(args)
     elif args.debug:
-        logging.basicConfig(level=logging.DEBUG)
+        logging.basicConfig(level=logging.DEBUG, format=_LOG_FORMAT, datefmt=_LOG_DATE_FORMAT)
     else:
-        logging.basicConfig(level=logging.INFO)
+        logging.basicConfig(level=logging.INFO, format=_LOG_FORMAT, datefmt=_LOG_DATE_FORMAT)
 
     _LOGGER.debug(args)
     if args.list_input_devices:
         print("Audio Input devices:")
         print("=" * 13)
-        for idx, mic in enumerate(sc.all_microphones()):
-            print(f"[{idx}]", mic.name)
+        for line in input_device_lines(split_input_devices(sc.all_microphones(include_loopback=True))):
+            print(line)
         return
 
     if args.list_output_devices:
         from mpv import MPV
 
-        player = MPV()
+        output_devices = list_output_devices(MPV).devices
+        if output_devices is None:
+            sys.exit(1)
         print("Audio output devices:")
         print("=" * 14)
 
-        for speaker in player.audio_device_list:  # type: ignore
+        for speaker in output_devices:
             print(speaker["name"] + ":", speaker["description"])
         return
 
     # Resolve network interface for mac-address detection
     if not args.network_interface:
-        print("No network interface specified, try to detect default interface")
+        _LOGGER.info("No network interface specified, try to detect default interface")
         network_interface = get_default_interface()
-        print(f"Default interface detected: {network_interface}")
+        _LOGGER.info("Default interface detected: %s", network_interface)
     else:
-        print("Network interface specified")
+        _LOGGER.info("Network interface specified")
         network_interface = args.network_interface
-        print(f"Using network interface: {network_interface}")
+        _LOGGER.info("Using network interface: %s", network_interface)
 
     # Resolve ip_address where the application will be listening
     if not args.host:
-        print("No host (ip-address) specified, try to detect IP-Address")
+        _LOGGER.info("No host (ip-address) specified, try to detect IP-Address")
         host_ip_address = get_default_ipv4(network_interface)
-        print(f"IP-Address detected: {host_ip_address}")
+        _LOGGER.info("IP-Address detected: %s", host_ip_address)
     else:
-        print("Host specified")
-        print(f"Using host: {args.host}")
+        _LOGGER.info("Custom Host specified")
+        _LOGGER.info("Using host: %s", args.host)
         host_ip_address = args.host
 
     # Resolve mac
-    if not (mac_address := get_mac_address(interface=network_interface)):
-        print("No Mac address was found, app stopped.")
+    try:
+        mac_address = resolve_mac_address(args.mac_address, network_interface)
+    except ValueError as err:
+        _LOGGER.error("%s, app stopped.", err)
         sys.exit(1)
+    if args.mac_address:
+        _LOGGER.info("Using custom MAC address: %s", mac_address)
     mac_address_clean = mac_address.replace(":", "").lower()
 
     # Resolve name
     if not args.name:
-        print("No friendly name specified, try to autogenerate name")
+        _LOGGER.info("No friendly name specified, try to autogenerate name")
         friendly_name = f"LVA - {mac_address_clean}"
-        print(f"Friendly name autogenerated: {friendly_name}")
+        _LOGGER.info("Friendly name autogenerated: %s", friendly_name)
     else:
-        print("Friendly name specified")
-        print(f"Using friendly name: {args.name}")
+        _LOGGER.info("Friendly name specified")
+        _LOGGER.info("Using custom friendly name: %s", args.name)
         friendly_name = args.name
 
     device_name = f"lva-{mac_address_clean}"
 
-    print(f"Device name: {device_name}")
+    # Resolve and check the preferences and encryption key paths
+    preferences_path = Path(args.preferences_file)
+    key_path = encryption_key_path(args.encryption_key_file, preferences_path)
+
+    path_errors = check_paths(
+        required_paths(
+            preferences_path=preferences_path,
+            # BISCUIT (N-1): the key file is not checked here (upstream's check would stop the
+            # start over it, or make its directory); read_encryption_key checks it and never stops.
+            encryption_enabled=False,
+            encryption_key_path=key_path,
+        )
+    )
+    if path_errors:
+        log_path_errors(path_errors)
+        _LOGGER.error("Cannot use the preferences or encryption key file, app stopped.")
+        sys.exit(1)
+
+    # Resolve encryption key
+    # BISCUIT (N-1): only read, never made; plain clients beside encrypted ones unless required.
+    noise_psk = load_api_encryption(args.enable_encryption, args.require_encryption, key_path)
+
+    _LOGGER.info("Device name: %s", device_name)
 
     # Resolve version
     version = get_version()
-    print(f"Version: {version}")
+    _LOGGER.info("Version: %s", version)
+    # BISCUIT: --peripheral-startup-wait is the port's wait for registrations_done, not a removed option.
+    warn_about_removed_options(args.wake_word_dir, args.download_dir)
 
     # Resolve esphome version
     esphome_version = get_esphome_version()
-    print(f"ESPHome api version: {esphome_version}")
+    _LOGGER.info("ESPHome api version: %s", esphome_version)
 
     build = device_build()
     print(f"Device build: {build}")
-
-    # Resolve download dir
-    args.download_dir = Path(args.download_dir)
-    args.download_dir.mkdir(parents=True, exist_ok=True)
 
     # Resolve microphone
     if args.audio_input_command is not None:
@@ -545,57 +975,63 @@ async def main() -> None:
         except ValueError:
             pass
 
-        mic = sc.get_microphone(args.audio_input_device)
+        mic = find_input_device(args.audio_input_device, sc.get_microphone, required=not args.output_only)
     else:
-        mic = sc.default_microphone()
+        mic = select_default_microphone(_default_input(), split_input_devices(sc.all_microphones(include_loopback=True)), required=not args.output_only)
+    if mic is None and not args.output_only:
+        _exit_with_input_devices()
+
+    # Validate output devices, mpv silently accepts unknown names
+    _check_output_devices([device for device in (args.audio_output_device, args.music_output_device) if device])
 
     # Load available wake words
-    wake_word_dirs = [Path(ww_dir) for ww_dir in args.wake_word_dir]
+    # BISCUIT: every stored downloaded wake word passes the download's own check first (load_checked_wake_words); a refused one is
+    # skipped with a warning, as v1.0's start-up did, instead of being loaded unchecked or stopping the start.
+    wake_word_root = Path(args.wake_word_root_dir)
+    loaded_wake_words = load_checked_wake_words(wake_word_root, args.stop_model)
+    if loaded_wake_words is None:
+        _LOGGER.error("Cannot use the wake word directories below %s, app stopped.", wake_word_root)
+        sys.exit(1)
 
-    # If the operator explicitly pointed --wake-word-dir (or the WAKE_WORD_DIR
-    # env var) at the openWakeWord subdirectory, prefer resolving --wake-model
-    # to an openWakeWord model of the same name instead of a same-named
-    # microWakeWord one. Checked before the automatic dirs below are appended,
-    # since those always include the openWakeWord path and would otherwise
-    # make every configuration look like an openWakeWord preference.
-    preferred_wake_word_type = WakeWordType.OPEN_WAKE_WORD if any("openwakeword" in str(ww_dir).lower() for ww_dir in wake_word_dirs) else None
-
-    # openWakeWord models ship in their own subdirectory under the default
-    # wakewords dir. find_available_wake_words() only globs the top level of
-    # each directory it's given, so this must be added explicitly or the OWW
-    # models never get discovered (and never show up in the HA dropdown).
-    # Appended after the user-specified dirs so OWW entries are inserted
-    # (and therefore displayed) after the microWakeWord ones.
-    oww_dir = _WAKEWORDS_DIR / "openWakeWord"
-    if oww_dir not in wake_word_dirs:
-        wake_word_dirs.append(oww_dir)
-
-    available_wake_words = find_available_wake_words(wake_word_dirs, args.stop_model)
-    # Downloaded wake words: each file checked as the download checks it, and
-    # one that fails skipped, not fatal.
-    available_wake_words.update(find_external_wake_words(args.download_dir / "external_wake_words"))
+    available_wake_words = loaded_wake_words.available
 
     # Load preferences
-    preferences_path = Path(args.preferences_file)
     if preferences_path.exists():
         _LOGGER.debug("Loading preferences: %s", preferences_path)
         with open(preferences_path, "r", encoding="utf-8") as preferences_file:
             preferences_dict = json.load(preferences_file)
-            preferences = Preferences(**preferences_dict)
+            preferences = Preferences.from_dict(preferences_dict)
     else:
+        _LOGGER.info("No preferences file found, creating it with the defaults: %s", preferences_path)
         preferences = Preferences()
+        preferences.save(preferences_path)
+
+    migrated_preferences = migrate_preferences(preferences, available_wake_words)
+    if migrated_preferences != preferences:
+        preferences = migrated_preferences
+        preferences.save(preferences_path)
+
+    # BISCUIT: v1.1's one-time move from a stored Alexa to the default wake word (apply_wake_default_v11).
+    preferences = apply_wake_default_v11(preferences, preferences_path, available_wake_words, args.wake_model)
 
     # Load volume from preferences on startup, and ensure it's between 0.0 and 1.0
     initial_volume = preferences.volume if preferences.volume is not None else 1.0
     initial_volume = max(0.0, min(1.0, float(initial_volume)))
     preferences.volume = initial_volume
 
-    # Load stop word sensitivity from preferences on startup, and ensure it's between 0.0 and 1.0
-    initial_threshold = initial_stop_word_threshold(preferences.stop_word_sensitivity)
-    preferences.stop_word_sensitivity = initial_threshold
+    # Load button-lock state from preferences on startup. This must happen
+    # before ServerState is constructed (and therefore before the peripheral
+    # WebSocket server can accept any connection), because the very first
+    # snapshot sent to a (re)connecting peripheral must already reflect the
+    # persisted value — peripherals only learn the lock state from that
+    # snapshot or a later button_lock_changed event, and nothing re-sends
+    # a corrected snapshot after the fact.
+    initial_button_controls_locked = bool(preferences.button_controls_locked)
 
     if args.enable_thinking_sound:
         preferences.thinking_sound = 1
+
+    preferences.voice_pipeline = stored_pipeline_choice(preferences.voice_pipeline, args.voice_pipeline).value
 
     preferences_changed = False
     if args.processed_mic_profile:
@@ -641,17 +1077,45 @@ async def main() -> None:
     if (not args.processed_mic_profile) and (args.mic_noise_suppression > 0):
         preferences.mic_noise_suppression = args.mic_noise_suppression
 
+    stored_wake_word_ids = wake_word_ids_for_selections(preferences.active_wake_words, available_wake_words)
+    active_wake_word_ids = replace_hidden_wake_words(stored_wake_word_ids, available_wake_words)
+    if active_wake_word_ids != stored_wake_word_ids:
+        preferences.active_wake_words = wake_word_selections_for_ids(active_wake_word_ids, available_wake_words)
+        preferences.save(preferences_path)
+
     # Load wake/stop models
-    wake_models, active_wake_words, fallback_used = load_wake_models(
+    # BISCUIT: a wake word switched off in Home Assistant stays off (load_startup_wake_models).
+    wake_models, wake_word_slots, default_wake_words_loaded = load_startup_wake_models(
+        preferences.active_wake_words,
+        active_wake_word_ids,
         available_wake_words,
-        [word for word in preferences.active_wake_words if word is not None],
-        args.wake_model,
-        preferred_type=preferred_wake_word_type,
+        first_default_wake_word_id=args.wake_model,
+        second_default_wake_word_id=args.wake_model_2,
     )
 
+    if default_wake_words_loaded:
+        preferences.default_wake_words_pending = True
+
     # TODO: allow openWakeWord for "stop"
-    stop_model = load_stop_model(wake_word_dirs, args.stop_model)
+    stop_model = load_stop_model(list(reversed(loaded_wake_words.dirs)), args.stop_model)
     assert stop_model is not None
+
+    # Sensitivities come from the preferences; missing ones are taken from the model files and stored
+    initial_threshold = initial_stop_word_threshold(preferences.stop_word_sensitivity, stop_model.probability_cutoff)
+    wake_word_layout: List[Optional[str]] = list(wake_word_slots) if default_wake_words_loaded else active_wake_word_ids
+    first_sensitivity, second_sensitivity = stored_slot_sensitivities(
+        active_wake_word_ids,
+        wake_word_layout,
+        available_wake_words,
+        first_sensitivity=preferences.wake_word_1_sensitivity,
+        second_sensitivity=preferences.wake_word_2_sensitivity,
+    )
+    sensitivities = (initial_threshold, first_sensitivity, second_sensitivity)
+    if sensitivities != (preferences.stop_word_sensitivity, preferences.wake_word_1_sensitivity, preferences.wake_word_2_sensitivity):
+        preferences.stop_word_sensitivity, preferences.wake_word_1_sensitivity, preferences.wake_word_2_sensitivity = sensitivities
+        preferences.save(preferences_path)
+
+    sendspin_player, sendspin_stream_ducker = create_sendspin_player(args.enable_sendspin_bridge == 1, args.sendspin_control_dir, args.sendspin_player_duck_mode, preferences)
 
     state = ServerState(
         name=device_name,
@@ -661,31 +1125,41 @@ async def main() -> None:
         ip_address=host_ip_address,
         version=version,
         esphome_version=esphome_version,
-        audio_queue=Queue(),
         entities=[],
         available_wake_words=available_wake_words,
         wake_words=wake_models,
-        active_wake_words=active_wake_words,
+        active_wake_words=set(wake_word_slots),
         stop_word=stop_model,
-        music_player=MpvMediaPlayer(device=args.music_output_device or args.audio_output_device),
-        tts_player=MpvMediaPlayer(device=args.audio_output_device),
+        music_player=MpvMediaPlayer(device=args.music_output_device or args.audio_output_device, name="music", duck_mode=args.mpv_player_duck_mode),
+        tts_player=MpvMediaPlayer(device=args.audio_output_device, name="tts"),
+        alarm_player=MpvMediaPlayer(device=args.audio_output_device, name="alarm"),
+        sendspin_player=sendspin_player,
+        # BISCUIT: no system_volume (#726 not taken): the volume is the device's master, see entity.py _set_output_volume.
         wakeup_sound=args.wakeup_sound,
         start_listening_sound=args.start_listening_sound,
         timer_finished_sound=args.timer_finished_sound,
         processing_sound=args.processing_sound,
         mute_sound=args.mute_sound,
+        noise_psk=noise_psk,
         unmute_sound=args.unmute_sound,
+        pipeline_ended_sound=args.pipeline_ended_sound,
         button_double_press_sound=args.button_double_press_sound,
         button_triple_press_sound=args.button_triple_press_sound,
         button_long_press_sound=args.button_long_press_sound,
+        continue_conversation_sound=args.continue_conversation_sound,
+        continue_conversation_sound_enabled=args.enable_continue_conversation_sound == 1,
         preferences=preferences,
         preferences_path=preferences_path,
+        timers=TimerList.from_dicts(preferences.timers),
         refractory_seconds=args.refractory_seconds,
         continue_conversation_delay=args.continue_conversation_delay,
         output_only=args.output_only,
-        download_dir=args.download_dir,
+        wake_word_root=wake_word_root,
         volume=initial_volume,
         stop_word_threshold=initial_threshold,
+        button_controls_locked=initial_button_controls_locked,
+        voice_pipeline=preferences.voice_pipeline,
+        remote_unmute_enabled=args.enable_remote_unmute == 1,
         mic_volume=preferences.mic_volume,
         mic_auto_gain=preferences.mic_auto_gain,
         mic_noise_suppression=preferences.mic_noise_suppression,
@@ -708,6 +1182,12 @@ async def main() -> None:
 
     # Not a ServerState field: models.py comes from the venv tarball.
     state.device_build = build
+    # BISCUIT: the run watchdog's limit, read by satellite.py (0 = off).
+    state.run_stall_seconds = args.run_stall_seconds
+    if not args.run_stall_seconds:
+        _LOGGER.info("Run watchdog: off (--run-stall-seconds 0)")
+    # BISCUIT (N-1): read by satellite.py for the API server: plain clients refused.
+    state.require_encryption = args.require_encryption
 
     if args.wake_input_agc:
         _LOGGER.info(
@@ -723,23 +1203,25 @@ async def main() -> None:
             args.wake_input_gain_db,
         )
 
-    if fallback_used:
+    if default_wake_words_loaded:
         # Fallback to the default model was used, save as active wake words
-        _LOGGER.debug("Fallback was used, save default wake words in Preferences.")
-        state.preferences.active_wake_words = list(active_wake_words)
-        state.active_wake_words = active_wake_words
+        _LOGGER.debug("Default wake words loaded, saving them in the preferences")
+        state.preferences.active_wake_words = wake_word_selections_for_ids(list(wake_word_slots), available_wake_words)
+        state.active_wake_words = set(wake_word_slots)
         state.wake_words = wake_models
-        state.save_preferences()
+        state.preferences.save(state.preferences_path)
         state.wake_words_changed = True
 
-    if preferences_changed or args.enable_thinking_sound or args.mic_auto_gain or args.mic_noise_suppression:
+    if preferences_changed or args.enable_thinking_sound or args.voice_pipeline is not None or args.mic_volume is not None or args.mic_auto_gain or args.mic_noise_suppression:
         state.save_preferences()
 
     # biscuit-audio owns the device master volume.  LVA keeps the same value
-    # for its ESPHome media-player state, but its two mpv outputs remain at
-    # unity; otherwise a persisted 50% master attenuates twice on restart.
+    # for its ESPHome media-player state, but its mpv outputs (the timer's
+    # alarm player too) remain at unity; otherwise a persisted 50% master
+    # attenuates twice on restart. Upstream calls apply_startup_volume here.
     state.music_player.set_volume(100)
     state.tts_player.set_volume(100)
+    state.alarm_player.set_volume(100)
 
     # ------------------------------------------------------------------
     # Peripheral API (optional – LEDs, buttons, HAT boards)
@@ -776,12 +1258,15 @@ async def main() -> None:
         _LOGGER.critical("Program will exit immediately - fix the error above first!")
         sys.exit(1)
 
+    # BISCUIT (v1.1): with --listen-all-addresses the listener is on every address and stays there; only the
+    # announcement follows the interface's address (announce_address below).
+    listen_ip_address = "0.0.0.0" if args.listen_all_addresses else host_ip_address
     while attempt <= max_attempts:
         try:
             # Not serving yet: see the peripheral wait below.
             server = await loop.create_server(
                 lambda: VoiceSatelliteProtocol(state),
-                sock=listening_socket(host_ip_address, args.port, args.bind_interface),
+                sock=listening_socket(listen_ip_address, args.port, args.bind_interface),
                 start_serving=False,
             )
             break  # connection successful, exit the loop
@@ -794,7 +1279,7 @@ async def main() -> None:
                     "Attempt %d/%d failed to bind on address (%s, %s): %s. Retrying in 1 second...",
                     attempt,
                     max_attempts,
-                    host_ip_address,
+                    listen_ip_address,
                     args.port,
                     message,
                 )
@@ -804,7 +1289,7 @@ async def main() -> None:
                 _LOGGER.exception(
                     "All %d attempts failed to bind on address (%s, %s): %s",
                     max_attempts,
-                    host_ip_address,
+                    listen_ip_address,
                     args.port,
                     message,
                 )
@@ -813,21 +1298,27 @@ async def main() -> None:
     # ------------------------------------------------------------------
     # Audio processing thread
     # ------------------------------------------------------------------
-    process_audio_thread = threading.Thread(
-        target=process_audio,
-        args=(state, mic, args.audio_input_block_size),
-        daemon=True,
-    )
-    process_audio_thread.start()
+    process_audio_thread: Optional[threading.Thread] = None
+    microphone_watchdog: Optional[asyncio.Task] = None
+    if mic is not None:
+        microphone_activity = MicrophoneActivity()
+        process_audio_thread = threading.Thread(
+            target=process_audio,
+            args=(state, mic, args.audio_input_block_size, microphone_activity),
+            daemon=True,
+        )
+        process_audio_thread.start()
+        microphone_watchdog = loop.create_task(watch_microphone(microphone_activity, mic.name, _exit_without_microphone))
 
     # Auto discovery (zeroconf, mDNS)
-    discovery = HomeAssistantZeroconf(
+    discovery = await start_discovery(
+        enabled=args.enable_zeroconf == 1,
         port=args.port,
         name=state.name,
         mac_address=state.mac_address,
         host_ip_address=host_ip_address,
+        encrypted=noise_psk is not None,
     )
-    await discovery.register_server()
 
     # ------------------------------------------------------------------
     # Start peripheral API and signal "getting started" to peripherals
@@ -862,15 +1353,49 @@ async def main() -> None:
                     args.peripheral_startup_wait,
                 )
 
+    countdown = loop.create_task(state.timer_alarm.run_countdown())
+    sendspin_stream_ducking = start_sendspin_bridge(state, sendspin_stream_ducker)
+
+    async def announce_address(ip_address: str) -> None:
+        """BISCUIT (v1.1): with --listen-all-addresses, a new interface address moves the announcement only."""
+        state.ip_address = ip_address
+        if discovery is not None:
+            await discovery.update_address(ip_address)
+        _LOGGER.info("Announcing %s; the ESPHome server listens on every address", ip_address)
+
+    endpoint = EsphomeEndpoint(
+        state=state,
+        bound_ip=host_ip_address,
+        server=server,  # type: ignore[arg-type]
+        discovery=discovery,
+        # BISCUIT: the same listening socket as at start, so --bind-interface still holds.
+        listen=lambda ip_address: loop.create_server(lambda: VoiceSatelliteProtocol(state), sock=listening_socket(ip_address, args.port, args.bind_interface)),
+    )
+
     try:
-        async with server:  # type: ignore[union-attr]
-            _LOGGER.info("Server started (host=%s, port=%s)", host_ip_address, args.port)
+        # BISCUIT: created with start_serving=False; follow_interface_address() does not start it.
+        await server.start_serving()  # type: ignore[union-attr]
+        _LOGGER.info("Server started (host=%s, port=%s)", listen_ip_address, args.port)
+        if network_interface and not args.host:
+            await follow_interface_address(
+                interface=network_interface,
+                bound_ip=host_ip_address,
+                client_disconnected=state.client_disconnected,
+                apply=announce_address if args.listen_all_addresses else endpoint.apply,
+            )
+        else:
             await server.serve_forever()  # type: ignore[union-attr]
     except KeyboardInterrupt:
         pass
     finally:
-        state.audio_queue.put_nowait(None)
-        process_audio_thread.join()
+        if microphone_watchdog is not None:
+            microphone_watchdog.cancel()
+        countdown.cancel()
+        if sendspin_stream_ducking is not None:
+            sendspin_stream_ducking.cancel()
+        await endpoint.close()
+        if process_audio_thread is not None:
+            process_audio_thread.join()
         if peripheral_api is not None:
             await peripheral_api.stop()
 
@@ -878,6 +1403,28 @@ async def main() -> None:
 
 
 # -----------------------------------------------------------------------------
+def _check_output_devices(devices: List[str]) -> None:
+    """
+    Exit with status 1 if mpv does not know one of the output devices. Skips the check with a warning if mpv does not report its devices.
+    :param devices: Device names of --audio-output-device and --music-output-device that are set.
+    """
+    if not devices:
+        return
+    from mpv import MPV
+
+    output_devices = list_output_devices(MPV).devices
+    if output_devices is None:
+        _LOGGER.warning("Cannot check the audio output devices %s, starting without the check", devices)
+        return
+    for device in devices:
+        if not output_device_exists(device, output_devices):
+            _LOGGER.error("Audio output device %r not found.", device)
+            _LOGGER.error("Available output devices:")
+            for idx, speaker in enumerate(output_devices):
+                _LOGGER.error("  [%d] %s: %s", idx, speaker["name"], speaker["description"])
+            sys.exit(1)
+
+
 def _setup_logging(args: argparse.Namespace) -> None:
     COLORS = {
         logging.DEBUG: "\033[36m",
@@ -899,7 +1446,7 @@ def _setup_logging(args: argparse.Namespace) -> None:
     handler = logging.StreamHandler()
     handler.setFormatter(
         logging.Formatter(
-            fmt="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            fmt="%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
             datefmt="%H:%M:%S",
         )
     )
@@ -998,12 +1545,19 @@ class WakeInputAgc:
         return scaled.tobytes()
 
 
-def process_audio(state: ServerState, mic, block_size: int):
-    """Process audio chunks from the microphone."""
+def process_audio(state: ServerState, mic, block_size: int, microphone_activity: MicrophoneActivity):
+    """
+    Process audio chunks from the microphone.
+    :param state: Shared server state.
+    :param mic: soundcard microphone to record from.
+    :param block_size: Frames per recorded block.
+    :param microphone_activity: Receives every wait for the microphone, for the microphone watchdog.
+    """
     _qualification_v1.claim_realtime()
     n_channels = state.audio_input_channels
 
-    wake_words: List[Union[MicroWakeWord, OpenWakeWord]] = []
+    wake_words: List[ActiveWakeWord] = []
+    wake_words_refreshed = False
     micro_features: Optional[MicroWakeWordFeatures] = None
     micro_inputs: List[np.ndarray] = []
 
@@ -1016,12 +1570,14 @@ def process_audio(state: ServerState, mic, block_size: int):
     wake_agc: Optional[WakeInputAgc] = None
     if state.wake_input_agc is not None:
         wake_agc = WakeInputAgc(**state.wake_input_agc)
+    stop_word_running = False
+    wake_word_running = False
 
     try:
         _LOGGER.debug("Opening audio input device: %s", mic.name)
-        with mic.recorder(samplerate=16000, channels=n_channels, blocksize=block_size) as mic_in:
+        with _ReconnectingRecorder(mic, n_channels, block_size, microphone_activity) as mic_in:
             while True:
-                if hasattr(mic_in, "record_bytes"):
+                if mic_in.supports_record_bytes:
                     # Biscuit's direct device path is already mono S16LE. Keep
                     # its beamformer output byte-exact for both the wake model
                     # and command stream; float round-tripping is unnecessary.
@@ -1037,8 +1593,7 @@ def process_audio(state: ServerState, mic, block_size: int):
                     channel_chunks = []
                     for ch in range(n_channels):
                         col = raw[:, ch] if n_channels > 1 else raw.reshape(-1)
-                        chunk = (np.clip(col * mic_vol_scalar, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-                        channel_chunks.append(chunk)
+                        channel_chunks.append(_float_to_pcm16(col, mic_vol_scalar))
 
                 # The gate opens once a COMPLETE block exists, which is here and
                 # not above the read: record_bytes() blocks until the next block
@@ -1052,6 +1607,8 @@ def process_audio(state: ServerState, mic, block_size: int):
                 # Primary channel drives WebRTC and is the byte-transparent
                 # command stream sent to Home Assistant.
                 audio_chunk = channel_chunks[0]
+                # Save raw before any processing
+                audio_chunk_unprocessed = channel_chunks[0]
                 agc = 0 if state.processed_mic_input else (state.preferences.mic_auto_gain or 0)
                 ns = 0 if state.processed_mic_input else (state.preferences.mic_noise_suppression or 0)
 
@@ -1085,41 +1642,21 @@ def process_audio(state: ServerState, mic, block_size: int):
                     ).astype("<i2")
                     wake_audio_chunk = wake_samples.tobytes()
 
+                # A satellite still in its __init__ has no pipeline yet and is skipped
+                satellite = state.satellite if hasattr(state.satellite, "pipeline") else None
+                # BISCUIT: the wake words run without Home Assistant too, as on v1.0 (v2.0.0 skips the
+                # block here unless a timer rings). A wake then starts no pipeline: the peripheral is
+                # told it was heard offline (_wake_without_home_assistant), so the ring can show it.
+
                 # WAKE WORD
-                if (not wake_words) or (state.wake_words_changed and state.wake_words):
+                if wake_words_need_refresh(state, wake_words_refreshed):
                     # Update list of wake word models to process
                     state.wake_words_changed = False
-                    wake_words = [ww for ww in state.wake_words.values() if ww.id in state.active_wake_words]
+                    wake_words = select_active_wake_words(state)
+                    wake_words_refreshed = True
 
-                    # TODO: Load default stop word value from json into state and preferences missing.
-
-                    has_oww = False
-                    for idx, wake_word in enumerate(wake_words):
-
-                        # Load default threshold from model json
-                        wake_word_id = wake_word.id if hasattr(wake_word, "id") else next(iter(state.wake_words.keys()))
-                        available_word = state.available_wake_words.get(wake_word_id)
-                        # _LOGGER.debug("word= %s", state.available_wake_words.get(wake_word_id))
-                        default_threshold = available_word.probability_cutoff if available_word else 0.7
-                        _LOGGER.debug("Using default threshold %.3f for wake word '%s' from model config", default_threshold, wake_word_id)
-                        # Check preferences override
-                        if idx == 0:
-                            old_val = state.wake_word_1_threshold
-                            if state.preferences.wake_word_1_sensitivity is not None:
-                                state.wake_word_1_threshold = state.preferences.wake_word_1_sensitivity
-                            else:
-                                state.wake_word_1_threshold = default_threshold
-                            _LOGGER.debug("Wake Word 1 threshold set to %.3f (was %.3f, preferences: %s)", state.wake_word_1_threshold, old_val, state.preferences.wake_word_1_sensitivity)
-                        elif idx == 1:
-                            old_val = state.wake_word_2_threshold
-                            if state.preferences.wake_word_2_sensitivity is not None:
-                                state.wake_word_2_threshold = state.preferences.wake_word_2_sensitivity
-                            else:
-                                state.wake_word_2_threshold = default_threshold
-                            _LOGGER.debug("Wake Word 2 threshold set to %.3f (was %.3f, preferences: %s)", state.wake_word_2_threshold, old_val, state.preferences.wake_word_2_sensitivity)
-
-                        if isinstance(wake_word, OpenWakeWord):
-                            has_oww = True
+                    apply_sensitivities(state, wake_words)
+                    has_oww = any(isinstance(word.model, OpenWakeWord) for word in wake_words)
 
                     # Sync entity states after threshold values were updated
                     if state.satellite is not None:
@@ -1169,11 +1706,14 @@ def process_audio(state: ServerState, mic, block_size: int):
                         oww_features = OpenWakeWordFeatures.from_builtin()
 
                 try:
-                    # Both channels travel in one message: data=ch0 (enhanced), data2=ch1 (raw reference)
-                    audio_chunk_2 = channel_chunks[1] if n_channels >= 2 else None
-                    satellite = state.satellite
-                    if satellite is not None and hasattr(satellite, "_is_streaming_audio"):
-                        satellite.handle_audio(audio_chunk, audio_chunk_2)
+                    # data=ch0 (after WebRTC gain/noise suppression), data2=ch0 before any WebRTC processing
+                    # BISCUIT: under the processed profile both are the same bytes, and data2 is still sent: the
+                    # satellite advertises MULTI_CHANNEL_AUDIO, and Home Assistant 2026.12's ESPHome satellite then
+                    # streams data2 to a speech-to-text engine that prefers unprocessed audio (an empty data2 would
+                    # reach it as b"", not None, and that engine would hear nothing).
+                    audio_chunk_2 = audio_chunk_unprocessed
+                    if satellite is not None:
+                        satellite.pipeline.handle_audio(audio_chunk, audio_chunk_2)
 
                     assert micro_features is not None
                     micro_inputs.clear()
@@ -1181,114 +1721,119 @@ def process_audio(state: ServerState, mic, block_size: int):
                         micro_features.process_streaming(wake_audio_chunk)
                     )
 
-                    if has_oww:
-                        assert oww_features is not None
-                        oww_inputs.clear()
-                        oww_inputs.extend(
-                            oww_features.process_streaming(wake_audio_chunk)
-                        )
+                    detections = []
+                    wake_word_running = gate_wake_words(wake_words, oww_features, satellite is not None and satellite.pipeline.active, wake_word_running)
+                    if wake_word_running:
+                        if has_oww:
+                            assert oww_features is not None
+                            oww_inputs.clear()
+                            oww_inputs.extend(oww_features.process_streaming(wake_audio_chunk))
 
-                    activated_any = False
-                    for wake_word_index, wake_word in enumerate(wake_words):
-                        activated = False
+                        now = time.monotonic()
+                        detections, last_active = process_wake_words(state, wake_words, micro_inputs, oww_inputs, last_active, now)
+                        for wake_word, detection in detections:
+                            if satellite is not None:
+                                satellite.pipeline.wakeup(wake_word, detection)
+                            else:
+                                _wake_without_home_assistant(state, wake_word)
 
-                        # Set dynamic threshold depending on wake word index
-                        if wake_word_index == 0:
-                            threshold = state.wake_word_1_threshold
-                            # _LOGGER.debug("Set wake word %d probability cutoff to %.3f", wake_word_index+1, state.wake_word_1_threshold)
-                        elif wake_word_index == 1:
-                            threshold = state.wake_word_2_threshold
-                            # _LOGGER.debug("Set wake word %d probability cutoff to %.3f", wake_word_index+1, state.wake_word_2_threshold)
-                        else:
-                            threshold = 0.7
-                            # _LOGGER.debug("Set wake word %d probability cutoff to fallback value 0.7", wake_word_index+1)
+                    stopped, stop_word_running = process_stop_word(state, micro_inputs, stop_word_running)
 
-                        if isinstance(wake_word, MicroWakeWord):
-                            # No debugging when no detection
-                            wake_word.debug_probabilities = False
-
-                            # set microWakeWord cutoff
-                            wake_word.probability_cutoff = threshold
-
-                            for micro_input in micro_inputs:
-                                if wake_word.process_streaming(micro_input):
-                                    wake_word.debug_probabilities = True
-                                    activated = True
-                        elif isinstance(wake_word, OpenWakeWord):
-                            for oww_input in oww_inputs:
-                                for prob in wake_word.process_streaming(oww_input):
-                                    if prob > threshold:
-                                        _LOGGER.debug("Wake word '%s' activated (probability %.3f exceeded threshold %.3f)", wake_word.wake_word, prob, threshold)  # type: ignore[attr-defined]
-                                        activated = True
-
-                        if activated and not state.muted:
-                            # Check refractory
-                            now = time.monotonic()
-                            if (last_active is None) or ((now - last_active) > state.refractory_seconds):
-                                satellite = state.satellite
-                                if satellite is not None:
-                                    satellite.wakeup(wake_word)
-                                else:
-                                    wake_word_phrase = wake_word.wake_word  # type: ignore[union-attr]
-                                    _LOGGER.info(
-                                        "Wake word detected while Home Assistant is disconnected: %s",
-                                        wake_word_phrase,
-                                    )
-                                    peripheral_api = state.peripheral_api
-                                    if peripheral_api is not None:
-                                        peripheral_api.emit_event_sync(
-                                            LVAEvent.WAKE_WORD_DETECTED,
-                                            {"wake_word": wake_word_phrase, "offline": True},
-                                        )
-                                last_active = now
-                            activated_any = True
-
-                    # Always process to keep state correct
-                    stopped = False
-
-                    # No debugging when no detection
-                    state.stop_word.debug_probabilities = False
-
-                    # Apply stop word sensitivity threshold
-                    state.stop_word.probability_cutoff = state.stop_word_threshold
-                    # _LOGGER.debug("Set stop word probability cutoff to %.3f", state.stop_word_threshold)
-                    for micro_input in micro_inputs:
-                        if state.stop_word.process_streaming(micro_input):
-                            state.stop_word.debug_probabilities = True
-                            stopped = True
-
-                    if stopped and (state.stop_word.id in state.active_wake_words) and not state.muted:
+                    if stopped and state.stop_word_requests.active and not state.muted:
                         _LOGGER.debug("Stop word detected")
-                        satellite = state.satellite
-                        if satellite is not None:
-                            satellite.stop()
+                        state.stop_word_requests.handle_detection()
                     _qualification_v1.mic_progress(state, bool(wake_words) and micro_features is not None and (not has_oww or oww_features is not None))
                     # Everything for this block is done: features, every wake
                     # word, the stop word, and any wakeup()/stop() dispatched
                     # above. `dispatched` separates a turn from an idle block.
-                    _qualification_v1.block_done(_gate, dispatched=(activated_any or stopped))
+                    _qualification_v1.block_done(_gate, dispatched=(bool(detections) or stopped))
                 except Exception:  # pylint: disable=broad-except
                     _qualification_v1.mic_progress(state, False)
                     _qualification_v1.block_done(_gate)
                     _LOGGER.exception("Unexpected error handling audio")
     except Exception:  # pylint: disable=broad-except
-        _LOGGER.exception("Unexpected error processing audio")
-        # process_audio runs in a daemon thread, where sys.exit() raises
-        # SystemExit that threading catches to end *only this thread*.  The
-        # process then stays up looking perfectly healthy - Home Assistant
-        # connected, every entity answering, commands accepted - while nothing
-        # consumes the microphone.  The device is permanently deaf and says so
-        # nowhere.  Observed live: the wake counter froze while the capture
-        # chain and API both looked fine.
-        #
-        # Take the whole process down instead.  supervise-daemon runs this with
-        # respawn_delay=5 and respawn_max=0, so it comes straight back with a
-        # fresh capture command, which is what the original sys.exit() intended.
-        logging.shutdown()
-        os._exit(1)
+        _LOGGER.exception("Unexpected error processing audio, stopping because no audio can be recorded anymore")
+        _exit_without_microphone()
 
 
 # -----------------------------------------------------------------------------
+
+
+def _wake_without_home_assistant(state: ServerState, wake_word) -> None:
+    """
+    BISCUIT: a wake word heard while no Home Assistant holds the voice role (kept from v1.0, 74842da).
+    No pipeline starts; the peripheral gets ``wake_word_detected`` with ``offline`` set, so the ring can
+    show that the word was heard and that nothing will answer.
+    :param state: Server state holding the peripheral API.
+    :param wake_word: The detected wake word model.
+    """
+    wake_word_phrase = wake_word.wake_word  # type: ignore[union-attr]
+    _LOGGER.info("Wake word detected while Home Assistant is disconnected: %s", wake_word_phrase)
+    peripheral_api = state.peripheral_api
+    if peripheral_api is not None:
+        peripheral_api.emit_event_sync(LVAEvent.WAKE_WORD_DETECTED, {"wake_word": wake_word_phrase, "offline": True})
+
+
+def _float_to_pcm16(samples: np.ndarray, scalar: float) -> bytes:
+    """
+    Scale float samples in [-1, 1] and convert them to little-endian 16-bit PCM bytes.
+    :param samples: Float32 samples of a single channel.
+    :param scalar: Gain applied before clipping.
+    """
+    scaled = samples * scalar
+    np.clip(scaled, -1.0, 1.0, out=scaled)
+    scaled *= 32767.0
+    return scaled.astype("<i2").tobytes()
+
+
+class _ReconnectingRecorder(ReconnectingRecorder):
+    """
+    BISCUIT: v2.0.0's ReconnectingRecorder (microphone.py), which also hands the device's command capture through whole.
+    """
+
+    @property
+    def supports_record_bytes(self) -> bool:
+        """True when the underlying recorder hands out whole PCM16 blocks (the device's command capture)."""
+        return hasattr(self._recorder, "record_bytes")
+
+    def record_bytes(self, frames: int) -> bytes:
+        """
+        Return one mono S16LE block from a command recorder.
+        Deliberately NOT reconnected here, unlike record(): when the capture command ends the
+        RuntimeError reaches process_audio(), which takes the whole process down so that
+        supervise-daemon restarts the service with a fresh capture chain (the behaviour
+        validated on units). Reopening the command in-process would only hide that.
+        The wait is reported to the microphone watchdog like every other read.
+        :param frames: Number of frames to read.
+        """
+        self._activity.start_read()
+        try:
+            return self._recorder.record_bytes(frames)  # type: ignore[no-any-return]
+        finally:
+            self._activity.finish_read()
+
+
+def _default_input():
+    """Default input of the audio server, or None if it reports none (no input devices, or the default is gone)."""
+    try:
+        return sc.default_microphone()
+    except Exception as err:  # pylint: disable=broad-except
+        _LOGGER.debug("The audio server reports no usable default input: %r", err)
+        return None
+
+
+def _exit_with_input_devices() -> NoReturn:
+    """Log the available input devices and exit, so that Docker or systemd tries again."""
+    _LOGGER.error("Available input devices:")
+    for line in input_device_lines(split_input_devices(sc.all_microphones(include_loopback=True))):
+        _LOGGER.error("%s", line)
+    sys.exit(1)
+
+
+def _exit_without_microphone() -> None:
+    """Exit the whole process at once, so that Docker or systemd restarts it with a working microphone."""
+    logging.shutdown()
+    os._exit(1)  # pylint: disable=protected-access
 
 
 def run():

@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:01:01 +0000
+Subject: [PATCH] mt8163 btif core rx gate
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0071-mt8163-btif-core-rx-gate.patch (kernel r243)
+---
+ drivers/misc/mt8163-btif.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/misc/mt8163-btif.c b/drivers/misc/mt8163-btif.c
+index c6ce229d5..14289bb60 100644
+--- a/drivers/misc/mt8163-btif.c
++++ b/drivers/misc/mt8163-btif.c
+@@ -29,6 +29,7 @@
+ #define BTIF_DMA_EN			0x4c
+ #define BTIF_HANDSHAKE			0x6c
+ 
++#define BTIF_IER_RXFEN			BIT(0)
+ #define BTIF_DMA_EN_RX			BIT(0)
+ #define BTIF_DMA_EN_TX			BIT(1)
+ #define BTIF_DMA_EN_AUTORST		BIT(2)
+@@ -446,7 +447,13 @@ int mt8163_btif_start(struct mt8163_btif *btif)
+ 		BTIF_TRI_LVL_RX(BTIF_RX_FIFO_THRESHOLD),
+ 		btif->base + BTIF_TRI_LVL);
+ 	writel(BTIF_DMA_EN_AUTORST, btif->base + BTIF_DMA_EN);
+-	writel(0, btif->base + BTIF_IER);
++	/*
++	 * Keep the BTIF core receive gate open, as the vendor driver does before
++	 * it switches both directions to APDMA.  r163 programmed this register
++	 * to zero, leaving the AP-side receive path gated despite RX DMA being
++	 * armed.  TXE remains disabled; APDMA owns TX completion interrupts.
++	 */
++	writel(BTIF_IER_RXFEN, btif->base + BTIF_IER);
+ 
+ 	ret = mt8163_btif_dma_setup(btif, &btif->tx);
+ 	if (ret)

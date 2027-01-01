@@ -983,6 +983,11 @@ def bt_set_alias(alias):
         rc, out = _btctl("reset-alias", timeout=8)
         if rc != 0:
             return False, _bt_error(out, "Could not reset the Bluetooth name.")
+        # BlueZ falls back to the name it read from main.conf when it started,
+        # which after a rename since then is the old device name: put the
+        # current one there, so the adapter shows it now and not after a restart.
+        if bt_adapter().get("alias") != device_name():
+            _btctl("system-alias", device_name(), timeout=8)
         return True, "The Bluetooth name now follows the device name."
     if len(alias) > 64:
         return False, "A Bluetooth name must be 1 to 64 characters."
@@ -1313,6 +1318,19 @@ def set_device_name(name):
     # reaches <name>.local; and BlueZ reads its name only from its config.
     _set_conf_line(AVAHI_CONF, r"^#?host-name=.*$", "host-name=" + name)
     _set_conf_line(BLUEZ_CONF, r"^#?Name = .*$", "Name = " + name)
+    # BlueZ reads main.conf once, when it starts, and is not restarted here (see
+    # NAME_SERVICES). What phones see is the adapter's alias, and that can be
+    # changed while it runs: set it to the new name now. It then equals what
+    # main.conf gives after the next start, so nothing drifts, and a later
+    # rename still finds it following (the alias is the old device name).
+    bt_live = False
+    if bt_follows:
+        rc, _out = _btctl("system-alias", name, timeout=8)
+        bt_live = rc == 0
+        if not bt_live:
+            # Not what bluetoothctl said: its lines can carry the name of a
+            # phone that is connected, and no log is to hold one.
+            _log("the Bluetooth name could not be set live (exit %s)", rc)
     # Detached: restarting the assistant tears down the Home Assistant
     # connection, and holding the HTTP request open for it would time out the
     # page before the answer came back. Only what is running is restarted:
@@ -1329,7 +1347,8 @@ def set_device_name(name):
             _log("could not restart %s: %s", svc, err)
     msg = "Renamed to %s. The assistant is restarting." % name
     if bt_follows:
-        msg += " Bluetooth shows the new name after the next restart."
+        msg += (" Bluetooth shows the new name now." if bt_live
+                else " Bluetooth shows the new name after the next restart.")
     return True, msg
 
 
@@ -1707,7 +1726,8 @@ def start_package_job(action, pkg_id):
 # it off every driver takes the restart path.
 WIFI_LIVE_SWITCH = True
 # Present, and Y, only on a Wi-Fi driver that reports a disconnect user space
-# asked for (kernel 7.0.0_rc6-r247 on).
+# asked for (kernel 7.0.0_rc6-r247 on, and every 7.3 kernel of this package:
+# r248 and later).
 DISCONNECT_FIX = "/sys/module/wlan_mt6625l/parameters/reports_local_disconnect"
 WPA_CONF_PREV = "/etc/wpa_supplicant/wpa_supplicant.conf.prev"
 # wifi.start's trial (shared with biscuit-setup.sh): the one-shot marker, the
@@ -1722,6 +1742,9 @@ WIFI_TRIAL_RESTART = "/run/wifi-trial.restart"
 # Why a restart is needed and was not made, on one line (biscuit-setup.sh
 # restart_needed writes it too).
 WIFI_RESTART_NEEDED = "/run/wifi-restart-needed"
+# biscuit-antenna's trial of another antenna (try, until keep, revert or its
+# 90 s end): no Wi-Fi change meanwhile, as it refuses a trial during one.
+ANTENNA_TRIAL = "/run/biscuit-antenna.trial"
 SETUP_LOCK = "/run/biscuit-setup.lock"
 SETUP_SCRIPT = "/usr/bin/biscuit-setup.sh"
 WLAN_DHCP = "/usr/libexec/biscuit-wlan-dhcp"
@@ -1774,6 +1797,7 @@ REFUSALS = {
                       "Look again once it is back."),
     "no_owner": "Finish set-up first: this Echo has no owner account yet.",
     "no_restart": "This Echo cannot restart for a Wi-Fi change: biscuit-setup.sh is missing.",
+    "antenna": "Confirm or undo the antenna change first.",
 }
 
 # Why a change did not work, for "Could not join ... (REASON)".
@@ -2059,6 +2083,10 @@ def wifi_change_refusal(path=None, holding=False, plain=False):
     # A failed page trial's restart is on its way.
     if os.path.exists(WIFI_TRIAL_RESTART):
         return {"code": "trial", "message": REFUSALS["trial_restart"]}
+    # An antenna on trial goes back by itself within 90 s: a change made on
+    # it could be judged on the wrong antenna.
+    if os.path.exists(ANTENNA_TRIAL):
+        return _refusal("antenna")
     if plain:
         return None
     # The checks of the page's own Restart (biscuit-settings.py /api/updates),

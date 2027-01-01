@@ -1,0 +1,94 @@
+# The nightly canary (tools/canary/README.md): does tonight's Alpine edge still
+# update an Echo that runs the newest release, or the first one? Reads public
+# things only (the repository, its release list, a release's install zip and the
+# package mirrors) and sends nothing anywhere: no secret, no signing key, no
+# write permission, no artifact upload, no other action. A red run is GitHub's
+# own notice to the maintainers. Counts and package file names only are printed.
+#
+# A scheduled run starts from the default branch's copy of this file, so it
+# only runs nightly once the file is there; "Run workflow" works the same way.
+name: canary
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The public release list is read once here, for every job of the matrix
+  # below (eight jobs on shared runner addresses would each count against the
+  # anonymous API limit); they get the two install zips' addresses and
+  # download those, which is not an API call. No token and no secret.
+  releases:
+    name: releases (one list for the whole matrix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      first: ${{ steps.pick.outputs.first }}
+      newest: ${{ steps.pick.outputs.newest }}
+    steps:
+      - name: Get the repository (public, read only, no token)
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" src
+
+      - name: List the public releases once and name the two install zips
+        id: pick
+        run: |
+          curl -fsSL --retry 3 -o releases.json "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases?per_page=50"
+          first=$(python3 -I src/tools/canary/pick-asset.py releases.json v1.0)
+          newest=$(python3 -I src/tools/canary/pick-asset.py releases.json newest)
+          echo "first release: $(basename "$first")"
+          echo "newest release: $(basename "$newest")"
+          echo "first=$first" >> "$GITHUB_OUTPUT"
+          echo "newest=$newest" >> "$GITHUB_OUTPUT"
+
+  canary:
+    name: canary (${{ matrix.base }}, ${{ matrix.route }})
+    needs: releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # the first release, and the newest one: v1.1 takes the place of v1.0.1
+        # as "newest" by itself when it is published
+        base: [v1.0, newest]
+        # the replay routes: the settings page's Update all (R1), Update (R2),
+        # the set-up page's app install (R6), and a plain apk upgrade
+        route: [apk-upgrade, sysupdate, update, add]
+    env:
+      # what route "add" installs
+      CANARY_ADD_PKGS: device-amazon-biscuit-voice device-amazon-biscuit-sendspin
+    steps:
+      - name: Get the repository (public, read only, no token)
+        run: git clone --depth 1 --branch "$GITHUB_REF_NAME" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" src
+
+      - name: Install the host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support xz-utils unzip python3
+          test -r /proc/sys/fs/binfmt_misc/qemu-aarch64
+
+      - name: Download the base release image (a public asset)
+        env:
+          # the address the releases job named (pick-asset.py checked its form)
+          BASE_URL: ${{ matrix.base == 'newest' && needs.releases.outputs.newest || needs.releases.outputs.first }}
+        run: |
+          echo "base ${{ matrix.base }}: $(basename "$BASE_URL")"
+          curl -fsSL --retry 3 -o base.zip "$BASE_URL"
+
+      - name: Update it against edge and check it
+        run: |
+          sudo sh src/tools/canary/run.sh --zip base.zip --route "${{ matrix.route }}" \
+            --add-pkgs "$CANARY_ADD_PKGS" --out "$PWD/out" --work /var/tmp/canary-work
+
+      - name: Summary
+        if: always()
+        run: |
+          test -f out/summary.txt && cat out/summary.txt >> "$GITHUB_STEP_SUMMARY" || true

@@ -34,6 +34,27 @@
 # config it was started with holds the case's good_ssid). Every call the fakes
 # receive is written to the same log as the script's own lines (FAKE ...), so
 # the order of events can be read from one file.
+#
+# A case that writes $FX/proc/uptime (clock_on) runs on a fake clock instead:
+# sleep moves that clock and returns at once, date prints 19:00:00 plus it,
+# and the supplicant, the DHCP client and the access point follow an air the
+# case describes in files (when the access point is on the air, when its DHCP
+# server answers, and so on; $T/lib/clock.sh). Every other case runs on the
+# fakes as before. Section 25 runs setup sessions that wifi.start's give-up
+# asked for (its marker), on the host's clock (25l on the fake one).
+# Section 27 runs the give-up and the setup session it asks for on one fake
+# clock, the tree's scripts against the candidate's, and a grid of airs on
+# which the tree's must be no later than the candidate's (8 points;
+# FULL_GRID=1 runs all 44, for a release). Section 28 checks that the v1.1
+# part of CHANGELOG.md and SECURITY.md describe the two switches
+# (DHCP_WAIT, EARLY_CLOSE) as the tree sets them. Section 29 is the country
+# set-up gives the Wi-Fi driver (tests/test-wifi-antenna.sh, section 7, has
+# the one a start gives it).
+#
+# Optional comparison bases, files taken with git show when git can read this
+# tree: BASE_WIFI (r330's wifi.start), BASE_V11_WIFI and BASE_V11_SETUP (the
+# v1.1 candidate's wifi.start and biscuit-setup.sh, e4b2053). REQUIRE_BASE=1
+# counts a missing one as a failed check.
 # Prints PASS or FAIL per check; exits 1 if any check failed.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -45,6 +66,10 @@ WDHCP=$PKG/biscuit-wlan-dhcp
 # Optional: wifi.start as it was before biscuit-wlan-dhcp (BASE_WIFI=FILE, a
 # copy taken with git show), for section 21's comparison.
 BASE_WIFI=${BASE_WIFI:-}
+# Optional: the v1.1 candidate's wifi.start and biscuit-setup.sh (e4b2053), for
+# "as before" on the fake clock (section 26).
+BASE_V11_WIFI=${BASE_V11_WIFI:-}
+BASE_V11_SETUP=${BASE_V11_SETUP:-}
 for f in "$SETUP" "$WIFI" "$RESET" "$WDHCP"; do
 	[ -f "$f" ] || { echo "no $f" >&2; exit 2; }
 done
@@ -59,8 +84,9 @@ else
 fi
 
 T=$(mktemp -d)
-trap 'rm -rf "$T"' EXIT
-mkdir -p "$T/bin"
+RING_PID=""
+trap '[ -n "$RING_PID" ] && kill "$RING_PID" 2>/dev/null; rm -rf "$T"' EXIT
+mkdir -p "$T/bin" "$T/lib"
 fails=0
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; fails=$((fails + 1)); }
@@ -86,8 +112,208 @@ RUNPATH=$T/bin:$BBPATH$PATH
 # --- the fakes -------------------------------------------------------------
 # $FAKE holds the state, $FXLOG is the session's log, $FX the case's tree.
 
+# The fake clock and the air, sourced by the fakes in clock mode and by the
+# case helpers. Not in $T/bin: where the shell prefers its own applets, every
+# file there becomes a shell function, and clock.sh is no function name.
+# Every name it sets starts with ck_, _ck or CK_, or is one of its functions.
+#
+# The clock is $FX/proc/uptime ("N.00 N.00", whole seconds). The air, in
+# files a case writes (seconds of the clock): ap_at, the access point is on
+# the air from then (none: never), until ap_off; dhcp_at, its DHCP server
+# answers from then (none: never); key wrong, the saved password is not the
+# access point's; branch B, the station cannot use its network while the
+# setup network is up (A, the default: it can); freq, the access point's
+# frequency (5745); hidden, it is found only by a network block with
+# scan_ssid=1; two_bss, the network has two BSSes (1 on freq, 2 on 2437), and
+# dead_bss (1 or 2) carries no data; phone_from and phone_to, a phone on the
+# setup network then (hostapd lists it; it takes an address, logged by
+# dnsmasq, unless phone_nodhcp); dhcp_instant, the DHCP client's tries take no
+# time; flap, the link comes and goes (no association in a second divisible
+# by 3); slow_exit N, a stopped supplicant takes N s to exit (pkill, pgrep,
+# wpa_supplicant); uptime_lost N, the copy of the start that reads
+# $FX/proc/uptime.start loses its clock N s after the first association
+# (air_tick). What the fakes record: sup_at (the supplicant's start), first_completed,
+# online_at (the first lease), ap_up_at and ap_down_at (one line per start and
+# stop of hostapd), bg_since and bg_pidfile (a client asking in the
+# background).
+CLOCK_SH=$T/lib/clock.sh
+export CLOCK_SH
+cat > "$CLOCK_SH" <<'EOF'
+# ck_get FILE: its first line in _ck_v (empty when there is none).
+ck_get() {
+	_ck_v=""
+	[ -f "$1" ] && IFS= read -r _ck_v < "$1"
+	return 0
+}
+# The clock now, in CK_NOW.
+ck_now() {
+	CK_NOW=""
+	IFS=. read -r CK_NOW _ck_r < "$FX/proc/uptime"
+	case "$CK_NOW" in
+	""|*[!0-9]*)
+		# Read while another call rewrote it: once more.
+		IFS=. read -r CK_NOW _ck_r < "$FX/proc/uptime" ;;
+	esac
+}
+clk() {
+	ck_now
+	echo "$CK_NOW"
+}
+# clk_add N: N seconds pass, one at a time, the air moving after each.
+clk_add() {
+	_ck_n=${1:-0}
+	while [ "$_ck_n" -gt 0 ]; do
+		ck_now
+		CK_NOW=$((CK_NOW + 1))
+		echo "$CK_NOW.00 $CK_NOW.00" > "$FX/proc/uptime"
+		air_tick
+		_ck_n=$((_ck_n - 1))
+	done
+}
+# The supplicant's state now in CK_AIR: empty with no supplicant (wpa_cli
+# then fails), else SCANNING, ASSOCIATING, 4WAY_HANDSHAKE or COMPLETED. A
+# supplicant scans 3 s after its start and every 5 s after that, and is
+# COMPLETED 2 s after a scan that saw the access point; reassociate costs 2 s.
+air_now() {
+	ck_now
+	CK_AIR=""
+	[ -f "$FAKE/sup_running" ] || return 0
+	CK_AIR=SCANNING
+	ck_get "$FAKE/good_ssid"
+	_ck_gs=$_ck_v
+	[ -n "$_ck_gs" ] && [ -f "$FAKE/sup_conf" ] || return 0
+	_ck_g=no
+	_ck_sc=no
+	while IFS= read -r _ck_l || [ -n "$_ck_l" ]; do
+		case "$_ck_l" in *"ssid=\"$_ck_gs\""*) _ck_g=yes ;; esac
+		case "$_ck_l" in *scan_ssid=1*) _ck_sc=yes ;; esac
+	done < "$FAKE/sup_conf"
+	[ "$_ck_g" = yes ] || return 0
+	[ -f "$FAKE/hidden" ] && [ "$_ck_sc" = no ] && return 0
+	ck_get "$FAKE/ap_at"
+	_ck_aa=$_ck_v
+	[ -n "$_ck_aa" ] && [ "$CK_NOW" -ge "$_ck_aa" ] || return 0
+	ck_get "$FAKE/ap_off"
+	[ -n "$_ck_v" ] && [ "$CK_NOW" -ge "$_ck_v" ] && return 0
+	ck_get "$FAKE/branch"
+	_ck_br=${_ck_v:-A}
+	[ "$_ck_br" = B ] && [ -f "$FAKE/hostapd_running" ] && return 0
+	ck_get "$FAKE/key"
+	if [ "$_ck_v" = wrong ]; then
+		[ $(( (CK_NOW / 5) % 2 )) -eq 0 ] && CK_AIR=4WAY_HANDSHAKE
+		return 0
+	fi
+	ck_get "$FAKE/reassoc_until"
+	if [ -n "$_ck_v" ] && [ "$CK_NOW" -lt "$_ck_v" ]; then
+		CK_AIR=ASSOCIATING
+		return 0
+	fi
+	[ -f "$FAKE/flap" ] && [ $((CK_NOW % 3)) -eq 0 ] && return 0
+	ck_get "$FAKE/sup_at"
+	_ck_sa=${_ck_v:-0}
+	_ck_b=$_ck_sa
+	[ "$_ck_aa" -gt "$_ck_b" ] && _ck_b=$_ck_aa
+	if [ "$_ck_br" = B ] && [ -f "$FAKE/ap_down_at" ]; then
+		_ck_d=""
+		while IFS= read -r _ck_l; do _ck_d=$_ck_l; done < "$FAKE/ap_down_at"
+		[ -n "$_ck_d" ] && [ "$_ck_d" -gt "$_ck_b" ] && _ck_b=$_ck_d
+	fi
+	# The first scan at or after the later of the start and the air.
+	_ck_k=$(( (_ck_b - _ck_sa - 3 + 4) / 5 ))
+	[ "$_ck_k" -lt 0 ] && _ck_k=0
+	if [ "$CK_NOW" -ge $((_ck_sa + 3 + 5 * _ck_k + 2)) ]; then
+		CK_AIR=COMPLETED
+		[ -f "$FAKE/first_completed" ] || echo "$CK_NOW" > "$FAKE/first_completed"
+	fi
+	return 0
+}
+air_state() {
+	air_now
+	echo "$CK_AIR"
+}
+# The current BSS: CK_BSS (1 or 2), CK_BSSID, CK_FREQ.
+bss_now() {
+	ck_get "$FAKE/freq"
+	CK_FREQ=${_ck_v:-5745}
+	CK_BSS=1
+	CK_BSSID=02:00:00:00:00:01
+	if [ -f "$FAKE/two_bss" ]; then
+		ck_get "$FAKE/bss_cur"
+		CK_BSS=${_ck_v:-1}
+		if [ "$CK_BSS" = 2 ]; then
+			CK_FREQ=2437
+			CK_BSSID=02:00:00:00:00:02
+		fi
+	fi
+	return 0
+}
+# A DHCP server answers now on the current association.
+lease_ok() {
+	air_now
+	[ "$CK_AIR" = COMPLETED ] || return 1
+	ck_get "$FAKE/dhcp_at"
+	[ -n "$_ck_v" ] && [ "$CK_NOW" -ge "$_ck_v" ] || return 1
+	if [ -f "$FAKE/two_bss" ] && [ -f "$FAKE/dead_bss" ]; then
+		bss_now
+		ck_get "$FAKE/dead_bss"
+		[ "$CK_BSS" != "$_ck_v" ] || return 1
+	fi
+	return 0
+}
+got_lease() {
+	: > "$FAKE/sta_ip"
+	ck_now
+	[ -f "$FAKE/online_at" ] || echo "$CK_NOW" > "$FAKE/online_at"
+}
+# After each second: the phone takes its address (dnsmasq logs it), and a
+# client asking in the background gets a lease while the air gives one, in
+# its rounds of four discovers over 12 s every 32 s (busybox udhcpc -b).
+air_tick() {
+	ck_now
+	if [ -f "$FAKE/uptime_lost" ]; then
+		ck_get "$FAKE/first_completed"
+		_ck_fc=$_ck_v
+		ck_get "$FAKE/uptime_lost"
+		if [ -n "$_ck_fc" ] && [ "$CK_NOW" -ge $((_ck_fc + _ck_v)) ]; then
+			rm -f "$FX/proc/uptime.start"
+		else
+			echo "$CK_NOW.00 $CK_NOW.00" > "$FX/proc/uptime.start"
+		fi
+	fi
+	if [ -f "$FAKE/phone_from" ] && [ -f "$FAKE/hostapd_running" ] &&
+		[ ! -f "$FAKE/phone_logged" ] && [ ! -f "$FAKE/phone_nodhcp" ] &&
+		[ -f "$FAKE/dnsmasq_log" ]; then
+		ck_get "$FAKE/phone_from"
+		if [ "$CK_NOW" -ge "$_ck_v" ]; then
+			ck_get "$FAKE/dnsmasq_log"
+			echo "+${CK_NOW}s dnsmasq-dhcp[1]: DHCPACK(p2p0) 192.168.4.10 02:00:00:00:00:09" >> "$_ck_v"
+			: > "$FAKE/phone_logged"
+		fi
+	fi
+	if [ ! -f "$FAKE/sta_ip" ] && [ -f "$FAKE/bg_pidfile" ]; then
+		ck_get "$FAKE/bg_pidfile"
+		if [ -n "$_ck_v" ] && [ -e "$_ck_v" ] && lease_ok; then
+			ck_get "$FAKE/bg_since"
+			[ $(( (CK_NOW - ${_ck_v:-0}) % 32 )) -lt 12 ] && got_lease
+		fi
+	fi
+	return 0
+}
+EOF
+. "$CLOCK_SH"
+
 cat > "$T/bin/sleep" <<'EOF'
 #!/bin/sh
+# Clock mode: the whole seconds pass on the fake clock, at once; a fraction
+# costs nothing.
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	_n=${1:-0}
+	_n=${_n%%.*}
+	case "$_n" in ""|*[!0-9]*) _n=0 ;; esac
+	clk_add "$_n"
+	exit 0
+fi
 # Instant, except the two-second waits of the loop that watches the window,
 # which need a little real time to reach the deadline.
 [ "${1:-}" = 2 ] && exec /bin/sleep 0.3
@@ -128,15 +354,81 @@ fi
 exec $REALGREP "\$@"
 EOF
 
+# date: in clock mode 19:00:00 plus the clock, as the unit's clock read before
+# it was set on 2026-11-23, in the two forms the scripts log with; otherwise
+# (and for any other form) the date the scripts would otherwise run.
+if [ -n "$BBPATH" ]; then REALDATE="$BB date"; else REALDATE=$(command -v date); fi
+{
+	echo '#!/bin/sh'
+	echo "REALDATE=\"$REALDATE\""
+	cat <<'EOF'
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	ck_now
+	_s=$((19 * 3600 + CK_NOW))
+	_hms=$(printf '%02d:%02d:%02d' $((_s / 3600 % 24)) $((_s / 60 % 60)) $((_s % 60)))
+	case "$*" in
+	"+%H:%M:%S")
+		echo "$_hms"
+		exit 0 ;;
+	"+%Y-%m-%d %H:%M:%S")
+		echo "2026-11-23 $_hms"
+		exit 0 ;;
+	esac
+fi
+exec $REALDATE "$@"
+EOF
+} > "$T/bin/date"
+
+# back_after_ap: the station is back on its network (associated, with an
+# address) as soon as the setup network is up. Each start begins a new count
+# of status calls for submit_on_status (see wpa_cli).
 cat > "$T/bin/hostapd" <<'EOF'
 #!/bin/sh
 echo "FAKE hostapd $*" >> "$FXLOG"
 : > "$FAKE/hostapd_running"
+rm -f "$FAKE/status_n"
+if [ -f "$FAKE/back_after_ap" ]; then
+	echo COMPLETED > "$FAKE/state"
+	: > "$FAKE/sta_ip"
+fi
+# Clock mode: when it started (ap_up_at).
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	clk >> "$FAKE/ap_up_at"
+fi
 exit 0
 EOF
 
+# Clock mode, list_sta: the phone while hostapd runs, from phone_from until
+# phone_to; else nothing. Otherwise the same two lines for every call, but
+# for list_sta: with no_hostapd_cli, a "not found" and status 127; with
+# ap_stations, what it holds and the status in list_sta_rc (0).
 cat > "$T/bin/hostapd_cli" <<'EOF'
 #!/bin/sh
+case "$*" in
+*list_sta*)
+	if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+		. "$CLOCK_SH"
+		ck_now
+		if [ -f "$FAKE/hostapd_running" ] && [ -f "$FAKE/phone_from" ]; then
+			ck_get "$FAKE/phone_from"
+			_f=$_ck_v
+			ck_get "$FAKE/phone_to"
+			_t=${_ck_v:-999999}
+			[ "$CK_NOW" -ge "$_f" ] && [ "$CK_NOW" -lt "$_t" ] && echo 02:00:00:00:00:09
+		fi
+		exit 0
+	fi
+	if [ -f "$FAKE/no_hostapd_cli" ]; then
+		echo "sh: hostapd_cli: not found" >&2
+		exit 127
+	fi
+	if [ -f "$FAKE/ap_stations" ]; then
+		cat "$FAKE/ap_stations"
+		exit "$(cat "$FAKE/list_sta_rc" 2>/dev/null || echo 0)"
+	fi ;;
+esac
 echo "state=ENABLED"
 echo "freq=2437"
 EOF
@@ -150,17 +442,46 @@ fi
 exit 1
 EOF
 
+# dnsmasq_logs: it writes its log as dnsmasq does (the log-facility= file of
+# its -C configuration, whose path goes to dnsmasq_log): a start line and the
+# range line, whose "DHCP" no message name follows; dhcp_client: also a lease
+# given to a phone; dnsmasq_log_mode: the log's mode.
 cat > "$T/bin/dnsmasq" <<'EOF'
 #!/bin/sh
 echo "FAKE dnsmasq $*" >> "$FXLOG"
 : > "$FAKE/dnsmasq_running"
+if [ -f "$FAKE/dnsmasq_logs" ]; then
+	_c=""
+	while [ $# -gt 0 ]; do
+		[ "$1" = -C ] && _c=${2:-}
+		shift
+	done
+	_l=$(sed -n 's/^log-facility=//p' "$_c" 2>/dev/null)
+	if [ -n "$_l" ]; then
+		echo "$_l" > "$FAKE/dnsmasq_log"
+		echo "dnsmasq[1]: started, version 2 (a fake)" >> "$_l"
+		echo "dnsmasq-dhcp[1]: DHCP, IP range 192.168.4.10 -- 192.168.4.100, lease time 12h" >> "$_l"
+		[ -f "$FAKE/dhcp_client" ] &&
+			echo "dnsmasq-dhcp[1]: DHCPACK(p2p0) 192.168.4.10 02:00:00:00:00:09" >> "$_l"
+		[ -f "$FAKE/dnsmasq_log_mode" ] && chmod "$(cat "$FAKE/dnsmasq_log_mode")" "$_l"
+	fi
+fi
 exit 0
 EOF
 
+# Clock mode, slow_exit: a stopped supplicant is still found until it has
+# exited (sup_dying, which pkill writes).
 cat > "$T/bin/pgrep" <<'EOF'
 #!/bin/sh
 case "$*" in
-*wpa_supplicant*) [ -f "$FAKE/sup_running" ] ;;
+*wpa_supplicant*)
+	[ -f "$FAKE/sup_running" ] && exit 0
+	if [ -f "$FAKE/sup_dying" ] && [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+		. "$CLOCK_SH"
+		ck_now
+		[ "$CK_NOW" -lt "$(cat "$FAKE/sup_dying")" ] && exit 0
+	fi
+	exit 1 ;;
 *) [ -f "$FAKE/dnsmasq_running" ] ;;
 esac
 EOF
@@ -176,7 +497,21 @@ case "$*" in
 	else
 		echo "Not connected."
 	fi ;;
+"reg set "*)
+	# A country given to the kernel, with the one the driver has then (read
+	# only from a plain file: a case may put /dev/full there).
+	echo "$3 driver=$([ -f "$FX/proc/net/wlan/country" ] && cat "$FX/proc/net/wlan/country")" >> "$FAKE/reg" ;;
 *scan*)
+	# scan_country: the neighbours name it in their beacons. FarNet, on channel
+	# 13, is found only while the driver is not on its US list.
+	if [ -f "$FAKE/scan_country" ]; then
+		printf 'BSS 02:00:00:00:00:03(on wlan0)\n\tfreq: 2462\n\tsignal: -70.00 dBm\n\tcapability: ESS Privacy\n\tSSID: NearNet\n\tCountry: %s\tEnvironment: Indoor/Outdoor\n' \
+			"$(cat "$FAKE/scan_country")"
+		case "$(cat "$FX/proc/net/wlan/country" 2>/dev/null)" in
+		""|US) ;;
+		*) printf 'BSS 02:00:00:00:00:04(on wlan0)\n\tfreq: 2472\n\tsignal: -55.00 dBm\n\tcapability: ESS Privacy\n\tSSID: FarNet\n' ;;
+		esac
+	fi
 	printf 'BSS 02:00:00:00:00:01(on wlan0)\n\tfreq: 2437\n\tsignal: -50.00 dBm\n\tcapability: ESS Privacy\n\tSSID: HomeNet\n\tRSN:\t * Version: 1\n'
 	printf 'BSS 02:00:00:00:00:02(on wlan0)\n\tfreq: 2412\n\tsignal: -60.00 dBm\n\tcapability: ESS Privacy\n\tSSID: OtherNet\n\tRSN:\t * Version: 1\n' ;;
 esac
@@ -210,9 +545,19 @@ cat > "$T/bin/wpa_passphrase" <<'EOF'
 printf 'network={\n\tssid="%s"\n\t#psk="%s"\n\tpsk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n}\n' "$1" "$2"
 EOF
 
+# Clock mode, slow_exit: while a stopped one has not exited (sup_dying), a new
+# one cannot take the control socket and exits 1.
 cat > "$T/bin/wpa_supplicant" <<'EOF'
 #!/bin/sh
 echo "FAKE wpa_supplicant $*" >> "$FXLOG"
+if [ -f "$FAKE/sup_dying" ] && [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	ck_now
+	if [ "$CK_NOW" -lt "$(cat "$FAKE/sup_dying")" ]; then
+		echo "FAKE wpa_supplicant refused: the old one still runs" >> "$FXLOG"
+		exit 1
+	fi
+fi
 conf=
 while [ $# -gt 0 ]; do
 	[ "$1" = -c ] && conf=$2
@@ -220,6 +565,18 @@ while [ $# -gt 0 ]; do
 done
 cp "$conf" "$FAKE/sup_conf"
 : > "$FAKE/sup_running"
+[ -f "$FX/proc/net/wlan/country" ] && cat "$FX/proc/net/wlan/country" > "$FAKE/country_at_sup"
+# Clock mode: when it started, with no reassociation pending; with two BSSes
+# it starts on BSS 1 with nothing ignored.
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	clk > "$FAKE/sup_at"
+	rm -f "$FAKE/reassoc_until"
+	if [ -f "$FAKE/two_bss" ]; then
+		: > "$FAKE/bss_ignored"
+		echo 1 > "$FAKE/bss_cur"
+	fi
+fi
 # What the start script's trial looks like from here: the marker is gone, the
 # guard names a process.
 [ -e "$FX/persist/wifi-trial" ] && echo "FAKE marker present at supplicant start" >> "$FXLOG"
@@ -241,15 +598,50 @@ fi
 exit 0
 EOF
 
+# Clock mode: status reports the air (with COMPLETED, the current BSS and the
+# network's name, as the DHCP helper reads it); reassociate costs 2 s and is
+# logged, as blacklist is (without its argument). With two BSSes, blacklist
+# lists one, and reassociate moves to the first not listed, or clears the
+# list and takes BSS 1 when both are (wpa_supplicant 2.11 with one network).
 cat > "$T/bin/wpa_cli" <<'EOF'
 #!/bin/sh
 [ "${1:-}" = -i ] && shift 2
+_clock=no
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	_clock=yes
+	. "$CLOCK_SH"
+fi
 case "${1:-}" in
 status)
 	[ -f "$FAKE/sup_running" ] || exit 255
+	if [ $_clock = yes ]; then
+		air_now
+		echo "wpa_state=$CK_AIR"
+		if [ "$CK_AIR" = COMPLETED ]; then
+			bss_now
+			echo "bssid=$CK_BSSID"
+			echo "freq=$CK_FREQ"
+			ck_get "$FAKE/good_ssid"
+			echo "ssid=$_ck_v"
+		fi
+		exit 0
+	fi
 	# term_in_join: the session is stopped (the service's stop sends TERM)
 	# while it waits for the new network to associate.
 	[ -f "$FAKE/term_in_join" ] && kill -TERM "$(cat "$FX/run/biscuit-setup.pid")"
+	# submit_on_status N: the Nth status call since hostapd started brings
+	# the case's submission, as the portal writes it (the portal then writes
+	# none itself); submit_once as there.
+	if [ -f "$FAKE/submit_on_status" ] && [ -f "$FAKE/hostapd_running" ] && [ -f "$FAKE/submit_ssid" ]; then
+		_k=$(($(cat "$FAKE/status_n" 2>/dev/null || echo 0) + 1))
+		echo "$_k" > "$FAKE/status_n"
+		if [ "$_k" -eq "$(cat "$FAKE/submit_on_status")" ]; then
+			cat "$FAKE/submit_ssid" > "$FX/run/biscuit-setup/ssid_choice"
+			cat "$FAKE/submit_psk" > "$FX/run/biscuit-setup/psk"
+			[ -f "$FAKE/submit_once" ] && rm -f "$FAKE/submit_ssid"
+			: > "$FX/run/biscuit-setup/submitted"
+		fi
+	fi
 	echo "wpa_state=$(cat "$FAKE/state")" ;;
 wps_pbc|save_config) echo OK ;;
 -a)
@@ -261,6 +653,52 @@ wps_pbc|save_config) echo OK ;;
 	fi
 	echo "FAKE wpa_cli listener refused: no supplicant" >> "$FXLOG"
 	exit 255 ;;
+reassociate)
+	if [ $_clock = yes ]; then
+		ck_now
+		echo $((CK_NOW + 2)) > "$FAKE/reassoc_until"
+		echo "FAKE wpa_cli reassociate" >> "$FXLOG"
+		if [ -f "$FAKE/two_bss" ]; then
+			_i1=no
+			_i2=no
+			if [ -f "$FAKE/bss_ignored" ]; then
+				while IFS= read -r _x; do
+					case "$_x" in
+					1) _i1=yes ;;
+					2) _i2=yes ;;
+					esac
+				done < "$FAKE/bss_ignored"
+			fi
+			if [ $_i1 = no ]; then
+				echo 1 > "$FAKE/bss_cur"
+			elif [ $_i2 = no ]; then
+				echo 2 > "$FAKE/bss_cur"
+			else
+				: > "$FAKE/bss_ignored"
+				echo 1 > "$FAKE/bss_cur"
+			fi
+		fi
+	fi ;;
+blacklist)
+	if [ $_clock = yes ]; then
+		echo "FAKE wpa_cli blacklist" >> "$FXLOG"
+		if [ -f "$FAKE/two_bss" ]; then
+			case "${2:-}" in
+			02:00:00:00:00:01) echo 1 >> "$FAKE/bss_ignored" ;;
+			02:00:00:00:00:02) echo 2 >> "$FAKE/bss_ignored" ;;
+			esac
+		fi
+		# lock_after N: a setup session takes its lock (a person asked for
+		# setup) with the Nth blacklist.
+		if [ -f "$FAKE/lock_after" ]; then
+			_k=$(($(cat "$FAKE/blacklist_n" 2>/dev/null || echo 0) + 1))
+			echo "$_k" > "$FAKE/blacklist_n"
+			if [ "$_k" -eq "$(cat "$FAKE/lock_after")" ]; then
+				mkdir -p "$FX/run/biscuit-setup.lock"
+				echo "FAKE a setup session takes its lock" >> "$FXLOG"
+			fi
+		fi
+	fi ;;
 esac
 exit 0
 EOF
@@ -268,9 +706,46 @@ EOF
 # A lease when the router answers and the station is associated. Without one,
 # -n (biscuit-wlan-dhcp's start) exits 1, as udhcpc does; -b returns (it would
 # go on asking in the background, which this does not model).
+# Clock mode: the air gives the lease. -n asks four times 3 s apart and exits
+# 1 after 12 s (dhcp_instant: at once); -b without a lease now leaves a client
+# asking in the background (bg_since, and its pidfile, which names no
+# process), whose lease comes in air_tick.
 cat > "$T/bin/udhcpc" <<'EOF'
 #!/bin/sh
 echo "FAKE udhcpc $*" >> "$FXLOG"
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	. "$CLOCK_SH"
+	case " $* " in
+	*" -n "*)
+		_j=0
+		while [ $_j -lt 4 ]; do
+			if lease_ok; then
+				got_lease
+				exit 0
+			fi
+			[ -f "$FAKE/dhcp_instant" ] || clk_add 3
+			_j=$((_j + 1))
+		done
+		exit 1 ;;
+	*" -b "*)
+		if lease_ok; then
+			got_lease
+			exit 0
+		fi
+		clk > "$FAKE/bg_since"
+		_p=""
+		while [ $# -gt 0 ]; do
+			[ "$1" = -p ] && _p=${2:-}
+			shift
+		done
+		if [ -n "$_p" ]; then
+			echo "$_p" > "$FAKE/bg_pidfile"
+			echo fake-bg > "$_p"
+		fi
+		exit 0 ;;
+	esac
+	exit 0
+fi
 if [ -f "$FAKE/router_up" ] && [ "$(cat "$FAKE/state" 2>/dev/null)" = COMPLETED ]; then
 	: > "$FAKE/sta_ip"
 	exit 0
@@ -281,17 +756,44 @@ esac
 exit 0
 EOF
 
+# Clock mode: when a running hostapd stopped (ap_down_at; a stop with none
+# running changes nothing on the air), and udhcpc's ends the client asking in
+# the background.
 cat > "$T/bin/pkill" <<'EOF'
 #!/bin/sh
 echo "FAKE pkill $*" >> "$FXLOG"
 [ "${1:-}" = -f ] && shift
+_clock=no
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	_clock=yes
+	. "$CLOCK_SH"
+fi
 case "${1:-}" in
 wpa_supplicant)
+	# slow_exit N (clock mode): the running one takes N s to exit.
+	if [ $_clock = yes ] && [ -f "$FAKE/slow_exit" ] && [ -f "$FAKE/sup_running" ]; then
+		ck_now
+		echo $((CK_NOW + $(cat "$FAKE/slow_exit"))) > "$FAKE/sup_dying"
+		echo "FAKE supplicant exiting until $(cat "$FAKE/sup_dying")" >> "$FXLOG"
+	fi
 	rm -f "$FAKE/sup_running" "$FAKE/state"
 	# link_on_stop: a join completes in the moment before the stop, so the
 	# station is linked after it (and the driver keeps the link).
 	[ -f "$FAKE/link_on_stop" ] && : > "$FAKE/linked" ;;
-hostapd) rm -f "$FAKE/hostapd_running" ;;
+hostapd)
+	[ $_clock = yes ] && [ -f "$FAKE/hostapd_running" ] && clk >> "$FAKE/ap_down_at"
+	rm -f "$FAKE/hostapd_running"
+	# drop_on_ap_down: the station loses its network as the setup network
+	# goes down.
+	if [ -f "$FAKE/drop_on_ap_down" ]; then
+		echo DISCONNECTED > "$FAKE/state"
+		rm -f "$FAKE/sta_ip"
+	fi ;;
+udhcpc*)
+	if [ $_clock = yes ]; then
+		ck_get "$FAKE/bg_pidfile"
+		[ -n "$_ck_v" ] && rm -f "$_ck_v"
+	fi ;;
 esac
 case "$*" in
 *dnsmasq*) rm -f "$FAKE/dnsmasq_running" ;;
@@ -315,10 +817,20 @@ EOF
 
 # setsid only logs, unless setsid_runs: then it also says whether a
 # supplicant runs at that moment, and runs what it was given (for the
-# give-up's detached helper).
+# give-up's detached helper). Clock mode: a setup restart is only logged;
+# anything else is run, and counted when it starts (setsid_started) and when
+# it has ended (setsid_done), for wait_detached.
 cat > "$T/bin/setsid" <<'EOF'
 #!/bin/sh
 echo "FAKE setsid $*" >> "${FXLOG:-/dev/null}"
+if [ -n "${FX:-}" ] && [ -f "$FX/proc/uptime" ]; then
+	[ "$*" = "rc-service biscuit-setup restart" ] && exit 0
+	echo x >> "$FAKE/setsid_started"
+	"$@"
+	_rc=$?
+	echo x >> "$FAKE/setsid_done"
+	exit $_rc
+fi
 if [ -f "$FAKE/setsid_runs" ]; then
 	if [ -f "$FAKE/sup_running" ]; then _s=yes; else _s=no; fi
 	echo "FAKE setsid called, supplicant running: $_s ($1)" >> "${FXLOG:-/dev/null}"
@@ -327,12 +839,42 @@ fi
 exit 0
 EOF
 
-for n in sync chpasswd adduser addgroup deluser passwd hostname lsmod insmod rmmod modprobe; do
+for n in sync chpasswd adduser addgroup deluser passwd hostname; do
 	cat > "$T/bin/$n" <<'EOF'
 #!/bin/sh
 echo "FAKE ${0##*/} $*" >> "${FXLOG:-/dev/null}"
 exit 0
 EOF
+done
+# The module tools log as those do. mod: the Wi-Fi module is modelled, its
+# state in the file: loaded (or empty), unloaded (not yet loaded, as at boot)
+# or removed. lsmod lists it while loaded; rmmod removes it, and wlan0 and
+# p2p0 go with it; insmod or modprobe load it, with wlan0 only (p2p0 is
+# setup's to raise), unless it was removed and reload_fails.
+cat > "$T/bin/lsmod" <<'EOF'
+#!/bin/sh
+echo "FAKE ${0##*/} $*" >> "${FXLOG:-/dev/null}"
+[ -f "$FAKE/mod" ] || exit 0
+_m=$(cat "$FAKE/mod")
+case "${0##*/}" in
+lsmod)
+	case "$_m" in ""|loaded) echo "wlan_mt6625l 1048576 0" ;; esac ;;
+rmmod)
+	case "$_m" in
+	""|loaded)
+		echo removed > "$FAKE/mod"
+		rm -rf "$FX/sys/class/net/wlan0" "$FX/sys/class/net/p2p0" ;;
+	esac ;;
+insmod|modprobe)
+	if [ "$_m" = unloaded ] || { [ "$_m" = removed ] && [ ! -f "$FAKE/reload_fails" ]; }; then
+		echo loaded > "$FAKE/mod"
+		mkdir -p "$FX/sys/class/net/wlan0"
+	fi ;;
+esac
+exit 0
+EOF
+for n in insmod rmmod modprobe; do
+	cp "$T/bin/lsmod" "$T/bin/$n"
 done
 
 # reboot_terms: the restart stops the setup service, which sends the running
@@ -356,6 +898,8 @@ EOF
 # The portal: a second after it starts it writes the case's submission, if the
 # case has one (submit_ssid, submit_psk, and x_<file> for the other fields), as
 # the real page does, and stays up. submit_once: only on the first pass.
+# submit_on_status: the submission comes with a status call instead (see
+# wpa_cli). portal_extends: the page is used, and moves the deadline on.
 # Run with -c it is setup's reading of apps.json, and answers app_packages.
 cat > "$T/bin/python3" <<'EOF'
 #!/bin/sh
@@ -363,12 +907,17 @@ if [ "${1:-}" = -c ]; then
 	cat "$FAKE/app_packages" 2>/dev/null
 	exit 0
 fi
-/bin/sleep 1
 R=$FX/run/biscuit-setup
-if [ -f "$FAKE/submit_ssid" ]; then
+cp "$R/networks" "$FAKE/networks_shown" 2>/dev/null
+if [ -f "$FAKE/portal_extends" ]; then
+	_dl=$(cat "$R/deadline")
+	echo $((_dl + 2)) > "$R/deadline"
+fi
+/bin/sleep 1
+if [ -f "$FAKE/submit_ssid" ] && [ ! -f "$FAKE/submit_on_status" ]; then
 	cat "$FAKE/submit_ssid" > "$R/ssid_choice"
 	cat "$FAKE/submit_psk" > "$R/psk"
-	for f in device_name timezone settings_port packages; do
+	for f in device_name timezone settings_port packages region; do
 		[ -f "$FAKE/x_$f" ] && cp "$FAKE/x_$f" "$R/$f"
 	done
 	[ -f "$FAKE/submit_wps" ] && : > "$R/wps"
@@ -382,38 +931,85 @@ chmod +x "$T"/bin/*
 
 # --- the script under test, with its paths and timings moved ---------------
 
-sed \
-	-e 's#^WINDOW=600#WINDOW=4#' \
-	-e 's#^MAX_WINDOW=1800#MAX_WINDOW=8#' \
-	-e 's#^JOB_WAIT=600#JOB_WAIT=20#' \
-	-e 's#^PROC=/proc/net/wlan/p2p_mode#PROC=${FX}/p2p_mode#' \
-	-e 's#\([^r]\)/run/#\1${FX}/run/#g' \
-	-e 's#/opt/persist#${FX}/persist#g' \
-	-e 's#/var/log/#${FX}/var/log/#g' \
-	-e 's#/etc/wpa_supplicant/wpa_supplicant\.conf#${FX}/etc/wpa_supplicant/wpa_supplicant.conf#' \
-	-e 's#/usr/bin/biscuit-#${FX}/bin/biscuit-#g' \
-	-e 's#/usr/libexec/#${FX}/libexec/#g' \
-	-e 's#/sys/class/net#${FX}/sys/class/net#g' \
-	-e 's#/sys/module/#${FX}/sys/module/#g' \
-	-e 's#/var/lib/biscuit#${FX}/var/lib/biscuit#g' \
-	-e 's#/proc/sys/net#${FX}/proc/sys/net#g' \
-	-e 's# /etc/# ${FX}/etc/#g' \
-	-e 's#^\([[:space:]]*\)deadline=30$#\1deadline=1#' \
-	"$SETUP" > "$T/setup.sh"
+# rewrite_setup SCRIPT [clock]: its window cut to 4 s (8 s at most) and the
+# portal's wait for the session to a second; clock: those left as they are,
+# and the uptime it reads moved to the case's fake clock. The early close is
+# always on here (its value in the tree is checked against the documents).
+rewrite_setup() {
+	if [ "${2:-}" = clock ]; then
+		set -- "$1" -e 's#/proc/uptime#${FX}/proc/uptime#g'
+	else
+		set -- "$1" \
+			-e 's#^WINDOW=600#WINDOW=4#' \
+			-e 's#^MAX_WINDOW=1800#MAX_WINDOW=8#' \
+			-e 's#^\([[:space:]]*\)deadline=30$#\1deadline=1#'
+	fi
+	_rs=$1
+	shift
+	sed \
+		-e 's#^JOB_WAIT=600#JOB_WAIT=20#' \
+		-e 's#^EARLY_CLOSE=no$#EARLY_CLOSE=yes#' \
+		-e 's#^PROC=/proc/net/wlan/p2p_mode#PROC=${FX}/p2p_mode#' \
+		-e 's#^DRV_COUNTRY=/proc/net/wlan/#DRV_COUNTRY=${FX}/proc/net/wlan/#' \
+		-e 's#\([^r]\)/run/#\1${FX}/run/#g' \
+		-e 's#/opt/persist#${FX}/persist#g' \
+		-e 's#/var/log/#${FX}/var/log/#g' \
+		-e 's#/etc/wpa_supplicant/wpa_supplicant\.conf#${FX}/etc/wpa_supplicant/wpa_supplicant.conf#' \
+		-e 's#/usr/bin/biscuit-#${FX}/bin/biscuit-#g' \
+		-e 's#/usr/libexec/#${FX}/libexec/#g' \
+		-e 's#/sys/class/net#${FX}/sys/class/net#g' \
+		-e 's#/sys/module/#${FX}/sys/module/#g' \
+		-e 's#/var/lib/biscuit#${FX}/var/lib/biscuit#g' \
+		-e 's#/proc/sys/net#${FX}/proc/sys/net#g' \
+		-e 's# /etc/# ${FX}/etc/#g' \
+		"$@" "$_rs"
+}
 # Nothing it writes may be outside the case's tree.
-if grep -v '^[[:space:]]*#' "$T/setup.sh" |
-	grep -E '(>|>>|mv|cp|rm|mkdir|ln|chmod|tee|sed -i)[^#|]* /(etc|run|opt|var/log|usr/bin|sys|proc/sys)/' >/dev/null; then
+setup_real_path() { # FILE
+	grep -v '^[[:space:]]*#' "$1" |
+		grep -E '(>|>>|mv|cp|rm|mkdir|ln|chmod|tee|sed -i)[^#|]* /(etc|run|opt|var/log|usr/bin|sys|proc/sys)/' >/dev/null
+}
+rewrite_setup "$SETUP" > "$T/setup.sh"
+if setup_real_path "$T/setup.sh"; then
 	echo "the rewritten setup script still names a real path" >&2
 	exit 2
 fi
 grep -q 'deadline=1$' "$T/setup.sh" || { echo "deadline rewrite missing" >&2; exit 2; }
+grep -qxF 'DRV_COUNTRY=${FX}/proc/net/wlan/country' "$T/setup.sh" || { echo "country path rewrite missing (setup)" >&2; exit 2; }
 grep -q '^JOB_WAIT=20$' "$T/setup.sh" || { echo "JOB_WAIT rewrite missing" >&2; exit 2; }
 grep -q '^DHCP=${FX}/libexec/biscuit-wlan-dhcp$' "$T/setup.sh" || { echo "helper path rewrite missing (setup)" >&2; exit 2; }
+for p in GIVEUP_FRESH=60 BACK_POLLS=5 EARLY_CLOSE=yes; do
+	grep -qx "$p" "$T/setup.sh" || { echo "setup line missing: $p" >&2; exit 2; }
+done
+grep -qxF 'GIVEUP_MARK=${FX}/run/biscuit-setup.giveup' "$T/setup.sh" || { echo "give-up marker rewrite missing (setup)" >&2; exit 2; }
+# The same on the fake clock, for section 27: its window as it is (600 s, up
+# to 1800 s), the uptime it reads the case's.
+rewrite_setup "$SETUP" clock > "$T/setup-clock.sh"
+if setup_real_path "$T/setup-clock.sh"; then
+	echo "the rewritten setup script still names a real path (setup-clock.sh)" >&2
+	exit 2
+fi
+[ "$(grep -cF '${FX}/proc/uptime' "$T/setup-clock.sh")" -ge 3 ] || { echo "uptime rewrite missing (setup-clock.sh)" >&2; exit 2; }
+grep -q '^WINDOW=600' "$T/setup-clock.sh" || { echo "setup-clock.sh line missing: WINDOW=600" >&2; exit 2; }
+for p in MAX_WINDOW=1800 GIVEUP_FRESH=60 BACK_POLLS=5 EARLY_CLOSE=yes; do
+	grep -qx "$p" "$T/setup-clock.sh" || { echo "setup-clock.sh line missing: $p" >&2; exit 2; }
+done
 
 # wifi.start whole, the same way, with the wait for association cut to two
 # polls. Named wifi.start, so that its process is recognisable as setup's
-# guard check expects.
-rewrite_wifi() { # SCRIPT
+# guard check expects. full: the wait as it is, for the fake clock (which
+# setup's guard check does not recognise; no case needs it to). The uptime it
+# reads is the case's fake clock (none in a case without one), and the wait
+# for an address always runs here (its value in the tree is checked against
+# the documents).
+rewrite_wifi() { # SCRIPT [full]
+	if [ "${2:-}" = full ]; then
+		set -- "$1"
+	else
+		set -- "$1" -e 's#while \[ \$i -lt 30 \]#while [ $i -lt 2 ]#'
+	fi
+	_rw=$1
+	shift
 	sed \
 		-e 's#/lib/modules/#${FX}/lib/modules/#g' \
 		-e 's#/sys/#${FX}/sys/#g' \
@@ -424,17 +1020,29 @@ rewrite_wifi() { # SCRIPT
 		-e 's#/etc/wpa_supplicant/wpa_supplicant\.conf#${FX}/etc/wpa_supplicant/wpa_supplicant.conf#' \
 		-e 's#/usr/bin/biscuit-#${FX}/bin/biscuit-#g' \
 		-e 's#/usr/libexec/#${FX}/libexec/#g' \
-		-e 's#while \[ \$i -lt 30 \]#while [ $i -lt 2 ]#' \
-		"$1"
+		-e 's#^UPTIME=/proc/uptime$#UPTIME=${FX}/proc/uptime#' \
+		-e 's#^DHCP_WAIT=0$#DHCP_WAIT=300#' \
+		"$@" "$_rw"
+}
+wifi_real_path() { # FILE
+	grep -v '^[[:space:]]*#' "$1" |
+		grep -E '(>|>>|mv|cp|rm|mkdir|ln|chmod|tee|sed -i)[^#|]* /(etc|run|opt|var/log|usr/bin|sys|proc)/' >/dev/null
 }
 rewrite_wifi "$WIFI" > "$T/wifi.start"
-if grep -v '^[[:space:]]*#' "$T/wifi.start" |
-	grep -E '(>|>>|mv|cp|rm|mkdir|ln|chmod|tee|sed -i)[^#|]* /(etc|run|opt|var/log|usr/bin|sys|proc)/' >/dev/null; then
-	echo "the rewritten wifi.start still names a real path" >&2
-	exit 2
-fi
+rewrite_wifi "$WIFI" full > "$T/wifi-clock.start"
+for f in "$T/wifi.start" "$T/wifi-clock.start"; do
+	if wifi_real_path "$f"; then
+		echo "the rewritten wifi.start still names a real path (${f##*/})" >&2
+		exit 2
+	fi
+	grep -q '^DHCP=${FX}/libexec/biscuit-wlan-dhcp$' "$f" || { echo "helper path rewrite missing (${f##*/})" >&2; exit 2; }
+	grep -qxF 'UPTIME=${FX}/proc/uptime' "$f" || { echo "uptime rewrite missing (${f##*/})" >&2; exit 2; }
+	grep -qx 'DHCP_WAIT=300' "$f" || { echo "DHCP_WAIT rewrite missing (${f##*/})" >&2; exit 2; }
+	grep -qx 'MAX_ATTEMPTS=40' "$f" || { echo "MAX_ATTEMPTS line missing (${f##*/})" >&2; exit 2; }
+	grep -qxF 'GIVEUP_MARK=${FX}/run/biscuit-setup.giveup' "$f" || { echo "give-up marker rewrite missing (${f##*/})" >&2; exit 2; }
+done
 grep -q 'while \[ \$i -lt 2 \]' "$T/wifi.start" || { echo "association wait rewrite missing" >&2; exit 2; }
-grep -q '^DHCP=${FX}/libexec/biscuit-wlan-dhcp$' "$T/wifi.start" || { echo "helper path rewrite missing (wifi.start)" >&2; exit 2; }
+grep -q 'while \[ \$i -lt 30 \]' "$T/wifi-clock.start" || { echo "association wait missing (wifi-clock.start)" >&2; exit 2; }
 # r330's wifi.start, for section 21, named wifi.start too.
 # Without BASE_WIFI, taken from git (9492eb2, the commit N-4 starts from) when
 # git can read this tree; the end of the run says when the comparison was not
@@ -453,6 +1061,37 @@ if [ -n "$BASE_WIFI" ]; then
 	[ -f "$BASE_WIFI" ] || { echo "no $BASE_WIFI" >&2; exit 2; }
 	mkdir -p "$T/base"
 	rewrite_wifi "$BASE_WIFI" > "$T/base/wifi.start"
+fi
+# The v1.1 candidate's wifi.start and biscuit-setup.sh (e4b2053), for the
+# fake clock's "as before" (BASE_V11): files, or taken from git the same way.
+# Without both, the cases that need them are not run, and the end of the run
+# says so.
+mkdir -p "$T/base11"
+if [ -z "$BASE_V11_WIFI" ] &&
+	git -C "$HERE" show e4b2053:device/testing/device-amazon-biscuit/wifi.start > "$T/base11/v11-wifi.start" 2>/dev/null &&
+	[ -s "$T/base11/v11-wifi.start" ]; then
+	BASE_V11_WIFI=$T/base11/v11-wifi.start
+fi
+if [ -z "$BASE_V11_SETUP" ] &&
+	git -C "$HERE" show e4b2053:device/testing/device-amazon-biscuit/biscuit-setup.sh > "$T/base11/v11-biscuit-setup.sh" 2>/dev/null &&
+	[ -s "$T/base11/v11-biscuit-setup.sh" ]; then
+	BASE_V11_SETUP=$T/base11/v11-biscuit-setup.sh
+fi
+for f in "$BASE_V11_WIFI" "$BASE_V11_SETUP"; do
+	[ -z "$f" ] || [ -f "$f" ] || { echo "no $f" >&2; exit 2; }
+done
+BASE_V11=""
+BASE11_NOTE=""
+if [ -n "$BASE_V11_WIFI" ] && [ -n "$BASE_V11_SETUP" ]; then
+	BASE_V11=$T/base11
+	rewrite_wifi "$BASE_V11_WIFI" full > "$T/base11/wifi-clock.start"
+	rewrite_setup "$BASE_V11_SETUP" clock > "$T/base11/setup-clock.sh"
+	if wifi_real_path "$T/base11/wifi-clock.start" || setup_real_path "$T/base11/setup-clock.sh"; then
+		echo "a rewritten v1.1 candidate script still names a real path" >&2
+		exit 2
+	fi
+else
+	BASE11_NOTE="the comparison with the v1.1 candidate's scripts was NOT run (git could not read them; pass BASE_V11_WIFI and BASE_V11_SETUP)"
 fi
 
 # biscuit-wlan-dhcp, the same way. Each case gets it as
@@ -514,11 +1153,18 @@ submit() { # SSID PSK
 	printf '%s' "$2" > "$FAKE/submit_psk"
 }
 
+# SSCRIPT: another rewritten setup script (as WSCRIPT for run_wifi).
 run_session() {
 	FX=$FX FAKE=$FAKE FXLOG=$LOGF
 	export FX FAKE FXLOG
-	runsh "$T/setup.sh" run > "$FX/out" 2>&1
+	runsh "${SSCRIPT:-$T/setup.sh}" run > "$FX/out" 2>&1
 	RC=$?
+}
+# The service's stop, as its restart runs it before a new session.
+run_setup_stop() {
+	FX=$FX FAKE=$FAKE FXLOG=$LOGF
+	export FX FAKE FXLOG
+	runsh "${SSCRIPT:-$T/setup.sh}" stop > "$FX/out.stop" 2>&1
 }
 
 logn() { grep -cF -- "$1" "$LOGF"; }
@@ -544,7 +1190,7 @@ runsh() { # SCRIPT ARGS...: run a script under the shell with the fakes in front
 	_s=$1
 	shift
 	_to=""
-	command -v timeout >/dev/null 2>&1 && _to="timeout 120"
+	command -v timeout >/dev/null 2>&1 && _to="timeout ${RUN_TIMEOUT:-120}"
 	if [ "$WRAP" = yes ]; then
 		env PATH="$RUNPATH" $_to $JOB_SH -c ". '$T/fakefns.sh'; . '$_s'" sh "$@"
 	else
@@ -608,6 +1254,13 @@ run_wifi() {
 	fi
 	printf '#!/bin/sh\necho "FAKE biscuit-setup.sh $*" >> "$FXLOG"\n' > "$FX/bin/biscuit-setup.sh"
 	chmod +x "$FX/bin/biscuit-setup.sh"
+	# A give-up's marker is this start's to write, not an earlier one's.
+	rm -f "$FX/run/biscuit-setup.giveup"
+	# A comparison base's start (r330's, the candidate's): its log holds
+	# what the tree's no longer writes, so 26m leaves this case out.
+	case "${WSCRIPT:-}" in
+	"$T"/base/*|"$T"/base11/*) : > "$FAKE/base_start" ;;
+	esac
 	FX=$FX FAKE=$FAKE FXLOG=$WLOG
 	export FX FAKE FXLOG
 	runsh "${WSCRIPT:-$T/wifi.start}" > "$FX/out" 2>&1
@@ -617,6 +1270,106 @@ wlog() { grep -qF -- "$1" "$WLOG"; }
 nowlog() { ! grep -qF -- "$1" "$WLOG"; }
 wlogn() { grep -cF -- "$1" "$WLOG"; }
 wfirst() { _n=$(grep -nF -- "$1" "$WLOG" | head -1 | cut -d: -f1); echo "${_n:-999999}"; }
+# A line that a call the start detached (setsid ... &) writes can land after
+# the start has exited: wait for it, at most about 5 s of real time, before a
+# check reads it. The check still decides; this only waits.
+wlog_soon() {
+	_wl=0
+	while ! grep -qF -- "$1" "$WLOG" 2>/dev/null && [ $_wl -lt 50 ]; do
+		/bin/sleep 0.1
+		_wl=$((_wl + 1))
+	done
+	return 0
+}
+
+# --- the fake clock: case helpers ---------------------------------------------
+# clock_on N: this case runs on the fake clock, from uptime N.
+clock_on() {
+	mkdir -p "$FX/proc"
+	echo "$1.00 $1.00" > "$FX/proc/uptime"
+}
+# Until what a start detached (setsid ... &) has ended, as the fake setsid
+# counts it in clock mode. Real time only (the fake clock does not move), at
+# most about 10 s; a short wait first, for a call that has not started yet.
+wait_detached() {
+	/bin/sleep 0.2
+	_wd=0
+	while [ $_wd -lt 100 ]; do
+		_ws=0
+		_wn=0
+		[ -f "$FAKE/setsid_started" ] && _ws=$(grep -c x "$FAKE/setsid_started")
+		[ -f "$FAKE/setsid_done" ] && _wn=$(grep -c x "$FAKE/setsid_done")
+		[ "$_ws" -eq "$_wn" ] && return 0
+		/bin/sleep 0.1
+		_wd=$((_wd + 1))
+	done
+	echo "note: $CASE: a detached call had not ended after 10 s"
+	return 1
+}
+# ring_tap: the ring's FIFO, read into $FAKE/rings, one line per command
+# (ring() writes only to a FIFO). ring_untap ends the reader. The reader
+# holds the FIFO open for writing too, so it never sees an end of file.
+ring_tap() {
+	mkdir -p "$FX/run/biscuit-ring"
+	rm -f "$FX/run/biscuit-ring/control"
+	mkfifo "$FX/run/biscuit-ring/control" || return 1
+	: > "$FAKE/rings"
+	sh -c 'exec 3<>"$1"; exec cat <&3 >> "$2"' sh "$FX/run/biscuit-ring/control" "$FAKE/rings" \
+		</dev/null >/dev/null 2>&1 &
+	RING_PID=$!
+}
+ring_untap() {
+	/bin/sleep 0.2
+	rm -f "$FX/run/biscuit-ring/control"
+	[ -n "$RING_PID" ] && kill "$RING_PID" 2>/dev/null
+	wait "$RING_PID" 2>/dev/null
+	RING_PID=""
+}
+# Time stamps: the first start-log line holding TEXT, as HH:MM:SS (wat) and as
+# seconds of the fake clock (wsec; 19:00:00 is 0; no such line: -100000).
+wat() { grep -F -- "$1" "$WLOG" | head -n 1 | cut -c1-8; }
+hms_s() {
+	case "$1" in
+	[0-9][0-9]:[0-9][0-9]:[0-9][0-9]) ;;
+	*)
+		echo -100000
+		return 0 ;;
+	esac
+	_hh=${1%%:*}
+	_hr=${1#*:}
+	_hm=${_hr%%:*}
+	_hs=${_hr#*:}
+	echo $(( ${_hh#0} * 3600 + ${_hm#0} * 60 + ${_hs#0} - 19 * 3600 ))
+}
+wsec() { hms_s "$(wat "$1")"; }
+# (Not _d: check holds its description there.)
+near() { # A B TOLERANCE (seconds)
+	_nd=$(($1 - $2))
+	[ $_nd -lt 0 ] && _nd=$((0 - _nd))
+	[ $_nd -le "$3" ]
+}
+at_near() { near "$(wsec "$1")" "$(hms_s "$2")" "$3"; } # TEXT HH:MM:SS TOLERANCE
+between() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; } # N LOW HIGH
+fake_n() { _v=$(cat "$FAKE/$1" 2>/dev/null); echo "${_v:--100000}"; } # FILE: its number
+# The start's log with its time stamps, for "the same to the second": what the
+# start and its foreground calls wrote in order, then what detached calls
+# wrote (setsid, the listener, a client asking in the background) as a set.
+# The up and no-address lines without what the candidate's held and the
+# tree's no longer logs, as in norm (section 21).
+# The radio's settings lines are left out of both sides, as there.
+DETACHED='^FAKE setsid |^FAKE wpa_cli listener |^FAKE udhcpc .* -b '
+cnorm() {
+	sed -e "s#$FX#FX#g" \
+		-e 's/^\([0-9][0-9]:[0-9][0-9]:[0-9][0-9] \)up: .*attempt=\([0-9]*\)$/\1up: attempt=\2/' \
+		-e 's/^\([0-9][0-9]:[0-9][0-9]:[0-9][0-9] attempt [0-9]*\): associated .*but no DHCP - blacklisting$/\1: associated but no DHCP - blacklisting/' \
+		-e '/^[0-9:]* antenna: /d' -e '/^[0-9:]* roam 5g bias: /d' \
+		-e '/^[0-9:]* power save disabled$/d' -e '/^[0-9:]* regulatory domain set to US$/d' \
+		"$WLOG" | grep -vE "$DETACHED"
+	echo "-- detached:"
+	sed -e "s#$FX#FX#g" "$WLOG" | grep -E "$DETACHED" | sort
+	ls "$FX/persist"
+	cat "$CONF" 2>/dev/null
+}
 # The owner account exists (the start asks for setup otherwise).
 owner() { id -un > "$FX/persist/provisioned"; }
 # The marker setup writes for the start that tries the new network.
@@ -1647,6 +2400,7 @@ check "21: helper: udhcpc waits for a lease and stays (-n, its pidfile, no -q)" 
 	wlog "FAKE udhcpc -i wlan0 -n -t 4 -T 3 -p $FX/run/biscuit-wlan/udhcpc.pid"
 check "21: helper: no udhcpc call quits after its lease (-q)" nowlog " -q"
 check "21: helper: no fallback" nowlog "running udhcpc as before"
+wlog_soon "FAKE setsid wpa_cli -i wlan0 -a $FX/libexec/biscuit-wlan-dhcp"
 check "21: helper: the listener is started" wlog "FAKE setsid wpa_cli -i wlan0 -a $FX/libexec/biscuit-wlan-dhcp"
 check "21: helper: the lease is logged" wlog "dhcp: lease obtained; the client stays and renews"
 check "21: helper: setup was not asked for" nowlog "entering setup mode"
@@ -1718,6 +2472,7 @@ check "21: no lease: no fallback" nowlog "running udhcpc as before"
 check "21: no lease: four attempts" count_is "$(wlogn 'FAKE wlan-dhcp start')" 4
 check "21: no lease: each blacklisted, as before" count_is "$(wlogn 'but no DHCP - blacklisting')" 4
 check "21: no lease: setup is asked for" wlog "entering setup mode: saved credentials failed after 4 attempts"
+wlog_soon "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
 check "21: no lease: and the give-up supplicant gets a client and its listener, detached" \
 	wlog "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
 # (Detached, so its line can land after setup's; the order is the script's.)
@@ -1729,6 +2484,10 @@ _gu_sup=$(grep -n 'wpa_supplicant -B -i $IFACE' "$WIFI" | tail -n 1 | cut -d: -f
 _gu_dhcp=$(grep -n 'setsid "$DHCP" start-bg' "$WIFI" | cut -d: -f1)
 check "21: give-up: the helper is started after the give-up's supplicant (in the script)" [ "${_gu_dhcp:-0}" -gt "${_gu_sup:-999999}" ]
 check "21: give-up: and detached (the line ends in &)" sh -c "grep 'setsid \"\$DHCP\" start-bg' '$WIFI' | grep -q '&\$'"
+# 26f. The same case has no clock: the start cannot time a wait for an
+# address, so it makes none, and writes no give-up marker.
+check "26f: no clock: no wait for an address" nowlog "asking for one until"
+check "26f: no clock: no give-up marker" absent "$FX/run/biscuit-setup.giveup"
 
 # The give-up's detached helper run for real, after association failures (no
 # supplicant runs until the give-up starts one): its listener comes up.
@@ -1777,15 +2536,28 @@ check "21: trial, status 3: its stop fell back to ending udhcpc" wlog "biscuit-w
 check "21: trial, status 3: start-bg fell back to the old call" wlog "biscuit-wlan-dhcp start-bg failed (status 3)"
 check "21: trial, status 3: the old call twice (the attempt, then on the restored file)" count_is "$(wlogn "$OLDCALL")" 2
 check "21: trial, status 3: the supplicant runs on the restored file" same "$FAKE/sup_conf" "$FX/S"
+wlog_soon "reboot-checked"
 check "21: trial, status 3: one restart asked for" count_is "$(wlogn 'reboot-checked')" 1
 
 # With no helper, the start does what r330's did: the same commands in the
 # same order and the same log, case by case (BASE_WIFI: r330's wifi.start).
 # The lines of what the start detaches (setsid ... &) land when they land: they
 # are compared as a set, after the rest in order, once they have had time.
+# The start's up line and its no-address line are compared without what
+# r330's held and the tree's no longer logs (the address, the access point's
+# hardware address and the frequency), and without the lines of the radio's
+# settings after each driver load (the antenna, the 5 GHz preference, the
+# regulatory domain, power save): v1.1's start logs them, r330's did not, and
+# test-wifi-antenna.sh checks them.
 norm() {
 	/bin/sleep 1
-	sed -e 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] //' -e "s#$FX#FX#g" "$WLOG" | grep -v '^FAKE setsid '
+	sed -e 's/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9] //' \
+		-e 's/^up: .*attempt=\([0-9]*\)$/up: attempt=\1/' \
+		-e 's/^\(attempt [0-9]*\): associated .*but no DHCP - blacklisting$/\1: associated but no DHCP - blacklisting/' \
+		-e "s#$FX#FX#g" \
+		-e '/^antenna: /d' -e '/^roam 5g bias: /d' \
+		-e '/^power save disabled$/d' -e '/^regulatory domain set to US$/d' \
+		"$WLOG" | grep -v '^FAKE setsid '
 	echo "-- detached:"
 	sed -e "s#$FX#FX#g" "$WLOG" | grep '^FAKE setsid ' | sort
 	ls "$FX/persist"
@@ -1971,10 +2743,1153 @@ check "24i: the join's stop and start fell back" \
 check "24i: with the old call" haslog "$OLDCALL"
 check "24i: joined on the new network's address" haslog "joined OtherNet"
 
+# --- 25. a session the Wi-Fi start's give-up asked for --------------------------
+# wifi.start's give-up writes its uptime to the marker (GIVEUP_MARK). The
+# session that takes it closes its setup network early once the Echo is back
+# on its saved network (associated, with an address, on BACK_POLLS looks in a
+# row) while no phone uses the setup network, and does not raise it when the
+# Echo is back before. Here on the host's clock, as setup.sh reads it, with
+# its 4-s window. The fakes' opt-ins: back_after_ap (the station is back as
+# soon as hostapd starts); ap_stations and list_sta_rc (what hostapd_cli
+# list_sta prints, and its status); no_hostapd_cli; dnsmasq_logs, dhcp_client
+# and dnsmasq_log_mode (dnsmasq's log); portal_extends (the page moves the
+# deadline on); submit_on_status N (the submission comes with the Nth look at
+# the station); drop_on_ap_down (the station loses its network as the setup
+# network goes down).
+giveup_mark() { # [AGE]: the marker, AGE seconds old on the host's uptime
+	echo $(($(cut -d. -f1 /proc/uptime) - ${1:-0})) > "$FX/run/biscuit-setup.giveup"
+}
+# NAME: the saved network (also in $FX/S), the owner account, a fresh marker,
+# a supplicant running on the saved file and not associated, a router that
+# answers, dnsmasq writing its log, and no station on the setup network.
+giveup_case() {
+	newcase "$1"
+	mkconf "$CONF" HomeNet
+	cp "$CONF" "$FX/S"
+	owner
+	giveup_mark
+	cp "$CONF" "$FAKE/sup_conf"
+	: > "$FAKE/sup_running"
+	echo DISCONNECTED > "$FAKE/state"
+	: > "$FAKE/router_up"
+	: > "$FAKE/dnsmasq_logs"
+	: > "$FAKE/ap_stations"
+}
+# The sound fake, so a case can see which sounds were asked for.
+earcon_fake() {
+	printf '#!/bin/sh\necho "FAKE earcon $*" >> "$FXLOG"\n' > "$FX/bin/biscuit-earcon"
+	chmod +x "$FX/bin/biscuit-earcon"
+}
+# In the ring's commands: the first FIRST comes before the last LAST.
+ring_order() { # FIRST LAST
+	_r1=$(grep -nxF -- "$1" "$FAKE/rings" | head -n 1 | cut -d: -f1)
+	_r2=$(grep -nxF -- "$2" "$FAKE/rings" | tail -n 1 | cut -d: -f1)
+	[ -n "$_r1" ] && [ -n "$_r2" ] && [ "$_r2" -gt "$_r1" ]
+}
+OPENED="opened by the Wi-Fi start's give-up: the setup network closes early if the Echo gets back on its saved network while no phone uses it"
+NOTRAISED="the Echo is back on its saved network; the setup network is not raised"
+CLOSED="the Echo is back on its saved network and no phone has used the setup network; closing it early"
+BACKLINE="no submission needed: the Echo is back on its saved network. The button set to Enter setup mode reopens setup"
+RESYNC="back on the saved network; it is joined as soon as it is on the air"
+
+# 25a. Back during the window, nobody on the setup network: closed early.
+giveup_case "25a back during the window, nobody on it"
+: > "$FAKE/back_after_ap"
+earcon_fake
+ring_tap
+run_session
+ring_untap
+check "25a: exit 0" count_is "$RC" 0
+check "25a: the session takes the give-up's marker" haslog "$OPENED"
+check "25a: closed early" haslog "$CLOSED"
+check "25a: not by the window" nolog "setup window expired"
+check "25a: the setup network is down" haslog "setup AP down"
+check "25a: its own line for the end" haslog "$BACKLINE"
+check "25a: rejoin_saved left the working station alone" nolog "FAKE pkill wpa_supplicant"
+check "25a: the marker is used up" absent "$FX/run/biscuit-setup.giveup"
+check "25a: no restart" nolog "FAKE reboot"
+check "25a: the success light after the setup light stops" ring_order "stop act_setup_mode" "play act_setup_success 4"
+check "25a: no success sound (the setup chime only)" \
+	sh -c "grep -qF 'FAKE earcon setup_mode' '$LOGF' && ! grep -qF 'FAKE earcon setup_success' '$LOGF'"
+
+# 25b. Back before the setup network is raised: it is not raised.
+giveup_case "25b back before the setup network"
+echo COMPLETED > "$FAKE/state"
+: > "$FAKE/sta_ip"
+earcon_fake
+ring_tap
+run_session
+ring_untap
+check "25b: exit 0" count_is "$RC" 0
+check "25b: the setup network is not raised" haslog "$NOTRAISED"
+check "25b: no hostapd" nolog "FAKE hostapd"
+check "25b: its own line for the end" haslog "$BACKLINE"
+check "25b: the working station left alone" nolog "FAKE pkill wpa_supplicant"
+check "25b: the marker is used up" absent "$FX/run/biscuit-setup.giveup"
+check "25b: the success light" grep -qxF 'play act_setup_success 4' "$FAKE/rings"
+check "25b: no sound" nolog "FAKE earcon"
+
+# 25c. A phone is or was there, or a check cannot say: the window as before.
+for how in station list_sta_fails list_sta_text no_hostapd_cli dhcp_client no_dnsmasq_log log_unreadable page_used; do
+	giveup_case "25c back during the window, $how"
+	: > "$FAKE/back_after_ap"
+	case $how in
+	station) echo 02:00:00:00:00:09 > "$FAKE/ap_stations" ;;
+	list_sta_fails) echo 1 > "$FAKE/list_sta_rc" ;;
+	list_sta_text) echo "Failed to connect to hostapd - wpa_ctrl_open: No such file or directory" > "$FAKE/ap_stations" ;;
+	no_hostapd_cli) : > "$FAKE/no_hostapd_cli" ;;
+	dhcp_client) : > "$FAKE/dhcp_client" ;;
+	no_dnsmasq_log) rm -f "$FAKE/dnsmasq_logs" ;;
+	log_unreadable) echo 000 > "$FAKE/dnsmasq_log_mode" ;;
+	page_used) : > "$FAKE/portal_extends" ;;
+	esac
+	run_session
+	check "25c $how: the session takes the give-up's marker" haslog "$OPENED"
+	check "25c $how: not closed early" nolog "closing it early"
+	check "25c $how: the window ran out as before" haslog "setup window expired with no submission"
+	check "25c $how: the working station was left alone" nolog "FAKE pkill wpa_supplicant"
+done
+
+# 25d. Not a give-up's session: the window as before, and the marker is gone.
+sed -e 's#^EARLY_CLOSE=yes$#EARLY_CLOSE=no#' "$T/setup.sh" > "$T/setup-early-no.sh"
+check "25d: the copy has the early close off" grep -qx 'EARLY_CLOSE=no' "$T/setup-early-no.sh"
+for how in no_marker stale not_a_number no_owner default_account no_network switch_off; do
+	giveup_case "25d back during the window, $how"
+	: > "$FAKE/back_after_ap"
+	_ss=$T/setup.sh
+	case $how in
+	no_marker) rm -f "$FX/run/biscuit-setup.giveup" ;;
+	stale) giveup_mark 100 ;;
+	not_a_number) echo x1 > "$FX/run/biscuit-setup.giveup" ;;
+	no_owner) rm -f "$FX/persist/provisioned" ;;
+	default_account)
+		mkdir -p "$FX/run/biscuit-sshd"
+		: > "$FX/run/biscuit-sshd/default-account.conf" ;;
+	no_network)
+		( umask 077; printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n' > "$CONF" ) ;;
+	switch_off) _ss=$T/setup-early-no.sh ;;
+	esac
+	SSCRIPT=$_ss run_session
+	check "25d $how: not taken as a give-up's session" nolog "$OPENED"
+	check "25d $how: not closed early" nolog "closing it early"
+	check "25d $how: the window ran out as before" haslog "setup window expired with no submission"
+	check "25d $how: the marker is gone" absent "$FX/run/biscuit-setup.giveup"
+done
+
+# 25e. A submission in a give-up's session: joined as before.
+giveup_case "25e a submission in a give-up's session"
+echo OtherNet > "$FAKE/good_ssid"
+submit OtherNet "a passphrase"
+run_session
+check "25e: the session takes the give-up's marker" haslog "$OPENED"
+check "25e: joined as before" haslog "setup complete"
+check "25e: not closed early" nolog "closing it early"
+
+# 25f. A submission that comes with the fifth look: the submission wins.
+giveup_case "25f a submission with the fifth look"
+: > "$FAKE/back_after_ap"
+submit HomeNet "a passphrase"
+echo 5 > "$FAKE/submit_on_status"
+run_session
+check "25f: it came with the fifth look" count_is "$(cat "$FAKE/status_n" 2>/dev/null)" 5
+check "25f: the submission is taken" haslog "submission received"
+check "25f: not closed early" nolog "closing it early"
+
+# 25g. A join that failed (JOIN_TRIED): the next pass's window as before.
+# (The submission comes with the first look of pass 1, so that it lands
+# before five looks could close the window.)
+giveup_case "25g a failed join, then the next pass"
+: > "$FAKE/back_after_ap"
+: > "$FAKE/submit_once"
+submit OtherNet "a passphrase"
+echo 1 > "$FAKE/submit_on_status"
+run_session
+check "25g: pass 1's join failed" haslog "kept the saved network: the new one did not connect"
+check "25g: a second pass" haslog "restarting setup (attempt 2 of 3)"
+check "25g: not closed early (a join was tried)" nolog "closing it early"
+check "25g: the second pass's window ran out" haslog "setup window expired with no submission"
+check "25g: back on the saved network" haslog "$RESYNC"
+check "25g: the supplicant runs on the saved file" same "$FAKE/sup_conf" "$FX/S"
+
+# 25h. The station drops as the setup network closes: rejoin_saved
+# resynchronises it.
+giveup_case "25h the station drops at the close"
+: > "$FAKE/back_after_ap"
+: > "$FAKE/drop_on_ap_down"
+run_session
+check "25h: closed early" haslog "$CLOSED"
+check "25h: then back on the saved network" [ "$(lastline "$RESYNC")" -gt "$(firstline 'closing it early')" ]
+check "25h: a supplicant started after the close" [ "$(lastline 'FAKE wpa_supplicant')" -gt "$(firstline 'closing it early')" ]
+check "25h: on the saved file" same "$FAKE/sup_conf" "$FX/S"
+check "25h: no restart" nolog "FAKE reboot"
+
+# 25i. A second session in the same boot (the button): the marker was taken.
+giveup_case "25i a second session"
+: > "$FAKE/back_after_ap"
+run_session
+check "25i: the first session closed early" haslog "$CLOSED"
+run_session
+check "25i: the second is not taken as a give-up's session" count_is "$(logn "$OPENED")" 1
+check "25i: and closes nothing early" count_is "$(logn 'closing it early')" 1
+check "25i: its window ran out as before" count_is "$(logn 'setup window expired with no submission')" 1
+
+# 25j. The lines it adds hold no network name, address or hardware address.
+NEWSETUP="opened by the Wi-Fi start's give-up|the setup network is not raised|closing it early|no submission needed: the Echo is back"
+new_setup_lines_clean() {
+	cat "$T"/case*/var/log/biscuit-setup.log > "$T/all-setup.log" 2>/dev/null
+	grep -E "$NEWSETUP" "$T/all-setup.log" > "$T/new-setup.log"
+	[ -s "$T/new-setup.log" ] &&
+		! grep -qE 'HomeNet|OtherNet|192\.0\.2\.|192\.168\.4\.1[0-9]|02:00:00:' "$T/new-setup.log"
+}
+check "25j: the lines it adds hold no network name, address or hardware address" new_setup_lines_clean
+
+# 25k. In the script: the marker is written in one place, after the give-up's
+# client is started and before setup is asked for.
+_gm_mv=$(grep -n 'mv -f "$GIVEUP_MARK.tmp" "$GIVEUP_MARK"' "$WIFI" | cut -d: -f1)
+_gm_bg=$(grep -n 'setsid "$DHCP" start-bg' "$WIFI" | cut -d: -f1)
+_gm_es=$(grep -n '^enter_setup "saved credentials failed' "$WIFI" | cut -d: -f1)
+check "25k: the marker is named in three lines only (its path, its write, its rename)" \
+	count_is "$(grep -v '^[[:space:]]*#' "$WIFI" | grep -c 'GIVEUP_MARK')" 3
+check "25k: after the give-up's client, before setup is asked for (lines ${_gm_bg:-?}, ${_gm_mv:-?}, ${_gm_es:-?})" \
+	sh -c "[ '${_gm_mv:-0}' -gt '${_gm_bg:-999999}' ] && [ '${_gm_mv:-0}' -lt '${_gm_es:-0}' ]"
+
+# 25l. A link that comes and goes (flap: associated two seconds in three),
+# with an address: never BACK_POLLS good looks in a row, 2 s apart, so the
+# setup network is raised and the window runs out, as before. On the fake
+# clock (setup-clock.sh: its 600 s window, which the 4 s one here would cut
+# short of the count), from three start seconds, so that the first look
+# falls on each second of the three.
+for _st in 500 501 502; do
+	newcase "25l a give-up's session, the link coming and going (clock $_st)"
+	mkconf "$CONF" HomeNet
+	owner
+	clock_on $_st
+	echo $_st > "$FX/run/biscuit-setup.giveup"
+	cp "$CONF" "$FAKE/sup_conf"
+	: > "$FAKE/sup_running"
+	echo 0 > "$FAKE/ap_at"
+	echo 0 > "$FAKE/dhcp_at"
+	: > "$FAKE/sta_ip"
+	: > "$FAKE/dnsmasq_logs"
+	: > "$FAKE/flap"
+	RUN_TIMEOUT=600 SSCRIPT=$T/setup-clock.sh run_session
+	check "25l $_st: the session takes the give-up's marker" haslog "$OPENED"
+	check "25l $_st: the setup network is raised" sh -c "grep -qF 'FAKE hostapd' '$LOGF' && ! grep -qF '$NOTRAISED' '$LOGF'"
+	check "25l $_st: not closed early" nolog "closing it early"
+	check "25l $_st: the window ran out" haslog "setup window expired with no submission"
+done
+
+# --- 26. wifi.start on the fake clock ------------------------------------------
+# The whole start, its wait for association as it is, against an air that
+# changes (see $T/lib/clock.sh): wlan0 comes up at uptime 36, as on
+# 2026-11-23, when the unit's clock read 19:00:36. The setup it asks for is
+# the logging fake; what it detaches is waited for (wait_detached).
+clock_case() { # NAME: a saved network, the owner account, the clock at 36
+	newcase "$1"
+	mkconf "$CONF" HomeNet
+	owner
+	clock_on 36
+}
+run_clock() { # [SCRIPT]: the start on the fake clock (the tree's by default)
+	RUN_TIMEOUT=600 WSCRIPT=${1:-$T/wifi-clock.start} run_wifi
+	wait_detached
+}
+
+# 26a. 23 November, on the candidate: the hotspot on the air at 19:02:38 (158),
+# its DHCP server not yet answering. The field's log: attempts 1 and 2 failed
+# to associate at 19:01:39 and 19:02:41, attempts 3 and 4 associated without
+# an address, and the start gave up at 19:03:10. Its times are kept for the
+# cases below that must match the candidate (T26A1, T26A2, T26AG).
+T26A1=""
+T26A2=""
+T26AG=""
+if [ -n "$BASE_V11" ]; then
+	clock_case "26a S2 on the candidate"
+	echo 158 > "$FAKE/ap_at"
+	echo 5745 > "$FAKE/freq"
+	run_clock "$T/base11/wifi-clock.start"
+	cnorm > "$T/cmp.26a"
+	T26A1=$(wat 'attempt 1: association failed (state=SCANNING)')
+	T26A2=$(wat 'attempt 2: association failed (state=SCANNING)')
+	T26AG=$(wat 'giving up after 4 attempts')
+	check "26a: attempt 1 failed to associate at 19:01:39 +-3 (here $(wat 'attempt 1: association failed'))" \
+		at_near 'attempt 1: association failed (state=SCANNING)' 19:01:39 3
+	check "26a: attempt 2 at 19:02:41 +-3 (here $(wat 'attempt 2: association failed'))" \
+		at_near 'attempt 2: association failed (state=SCANNING)' 19:02:41 3
+	check "26a: attempts 3 and 4 associated without an address" count_is "$(wlogn 'but no DHCP - blacklisting')" 2
+	check "26a: the give-up at 19:03:10 +-5 (here $(wat 'giving up after 4 attempts'))" \
+		at_near 'giving up after 4 attempts' 19:03:10 5
+	check "26a: setup is asked for" wlog "entering setup mode: saved credentials failed after 4 attempts"
+else
+	echo "note: BASE_V11 not given; case 26a was not run"
+fi
+
+# The number in the start's "giving up after N attempts" and "up: ...
+# attempt=N" lines (none: 0).
+gave_up_n() { _g=$(sed -n 's/^.* giving up after \([0-9]*\) attempts.*$/\1/p' "$WLOG" | head -n 1); echo "${_g:-0}"; }
+up_n() { _g=$(sed -n 's/^.* up: .* attempt=\([0-9]*\)$/\1/p' "$WLOG" | head -n 1); echo "${_g:-0}"; }
+# The lines the wait for an address adds.
+ASKING="attempt 4: the network accepted the key but gave no address; asking for one until 300s after the first association"
+# The same line at any attempt.
+ASKS="the network accepted the key but gave no address"
+STILL="associated, still no address"
+# The give-up between the first association + DHCP_WAIT and + DHCP_WAIT and
+# the longest attempt (75 s).
+gave_up_in_window() {
+	_fc=$(fake_n first_completed)
+	_gu=$(wsec 'giving up after')
+	between "$_gu" $((_fc + 300)) $((_fc + 375))
+}
+
+# 26b. The same air with the wait for an address: attempts 1 and 2 as before,
+# then the start asks again until 300 s after the first association (attempt
+# 3), and gives up.
+clock_case "26b S2, DHCP never"
+echo 158 > "$FAKE/ap_at"
+ring_tap
+run_clock
+ring_untap
+N26B=$(gave_up_n)
+if [ -n "$T26A1" ]; then
+	check "26b: attempts 1 and 2 at the candidate's seconds ($T26A1, $T26A2)" \
+		sh -c "[ '$(wat 'attempt 1: association failed (state=SCANNING)')' = '$T26A1' ] && [ '$(wat 'attempt 2: association failed (state=SCANNING)')' = '$T26A2' ]"
+fi
+check "26b: says once that it asks again" count_is "$(wlogn "$ASKING")" 1
+check "26b: and at no other attempt" count_is "$(wlogn "$ASKS")" 1
+check "26b: gave up after 5 to 40 attempts ($N26B)" between "$N26B" 5 40
+check "26b: 300 to 375 s after the first association (at $(fake_n first_completed), gave up at $(wsec 'giving up after'))" gave_up_in_window
+check "26b: each later attempt associated without an address" count_is "$(wlogn "$STILL")" $((N26B - 4))
+check "26b: no driver reload (every attempt from 3 associated)" nowlog "reloading driver"
+check "26b: setup is asked for with the same count" wlog "entering setup mode: saved credentials failed after $N26B attempts"
+check "26b: the error light once, as before (later)" count_is "$(grep -cx "play act_wifi_error 4" "$FAKE/rings")" 1
+# The give-up's marker for the setup session: one line, the uptime of the
+# give-up, root only.
+marker_at_giveup() {
+	_mk=$(cat "$FX/run/biscuit-setup.giveup" 2>/dev/null)
+	case "$_mk" in ""|*[!0-9]*) return 1 ;; esac
+	[ "$(wc -l < "$FX/run/biscuit-setup.giveup")" -eq 1 ] && near "$_mk" "$(wsec 'giving up after')" 1
+}
+check "26b: the give-up's marker holds its uptime, within 1 s of the give-up line ($(cat "$FX/run/biscuit-setup.giveup" 2>/dev/null))" marker_at_giveup
+check "26b: the marker is mode 0600" is_mode600 "$FX/run/biscuit-setup.giveup"
+check "26b: no marker left half-written" absent "$FX/run/biscuit-setup.giveup.tmp"
+
+# 26c. 23 November with the hotspot's DHCP server answering 120 s after its
+# radio (19:04:38): joined, no setup.
+clock_case "26c S2, DHCP 120 s after the radio"
+echo 158 > "$FAKE/ap_at"
+echo 278 > "$FAKE/dhcp_at"
+ring_tap
+run_clock
+ring_untap
+check "26c: up after attempt 4 (attempt=$(up_n))" [ "$(up_n)" -ge 5 ]
+check "26c: up at 19:04:38 +-15 (here $(wat ' up: '))" at_near ' up: ' 19:04:38 15
+check "26c: exit 0" count_is "$RC" 0
+check "26c: setup was not asked for" nowlog "entering setup mode"
+check "26c: no give-up marker" absent "$FX/run/biscuit-setup.giveup"
+check "26c: the connecting light stopped, and no error light" \
+	sh -c "grep -qx 'stop act_wifi_connecting' '$FAKE/rings' && ! grep -q act_wifi_error '$FAKE/rings'"
+
+# 26d. No access point on the air: the give-up as before, to the second and
+# to the line.
+clock_case "26d absent"
+run_clock
+cnorm > "$T/cmp.26d"
+T26D=$(wat 'giving up after 4 attempts')
+check "26d: 4 attempts" wlog "giving up after 4 attempts"
+check "26d: about 254 s after wlan0, 19:04:50 +-6 (here $T26D)" at_near 'giving up after 4 attempts' 19:04:50 6
+check "26d: one driver reload (attempt 4)" count_is "$(wlogn 'reloading driver')" 1
+check "26d: no wait for an address" nowlog "asking for one until"
+if [ -n "$BASE_V11" ]; then
+	clock_case "26d absent, on the candidate"
+	run_clock "$T/base11/wifi-clock.start"
+	cnorm > "$T/cmp.26d.base"
+	check "26d: the candidate gave up at the same second ($(wat 'giving up after 4 attempts'))" \
+		[ "$(wat 'giving up after 4 attempts')" = "$T26D" ]
+	check "26d: the same log as the candidate's, line for line, to the second" cmp -s "$T/cmp.26d.base" "$T/cmp.26d"
+	cmp -s "$T/cmp.26d.base" "$T/cmp.26d" || diff "$T/cmp.26d.base" "$T/cmp.26d" | head -20
+fi
+
+# 26e. A saved password the access point refuses: never COMPLETED, so as 26d.
+clock_case "26e wrong key"
+echo 40 > "$FAKE/ap_at"
+echo wrong > "$FAKE/key"
+run_clock
+check "26e: 4 attempts, at 26d's second ($(wat 'giving up after 4 attempts'))" \
+	[ "$(wat 'giving up after 4 attempts')" = "$T26D" ]
+check "26e: no wait for an address" nowlog "accepted the key"
+
+# 26g. The helper missing: no wait (its old udhcpc call leaves a client in the
+# background at every attempt).
+clock_case "26g helper missing"
+echo 158 > "$FAKE/ap_at"
+rm -f "$FX/libexec/biscuit-wlan-dhcp"
+run_clock
+check "26g: 4 attempts" wlog "giving up after 4 attempts"
+check "26g: the old call in attempts 3 and 4 only" count_is "$(wlogn "$OLDCALL")" 2
+check "26g: no wait for an address" nowlog "asking for one until"
+
+# 26h. A setup trial ends at attempt 1, kept or failed, as before: (i) it
+# associates and gets no address; (ii) it is not on the air.
+for how in nodhcp absent; do
+	newcase "26h a setup trial, $how"
+	mkconf "$CONF" OtherNet
+	mkconf "$PREV" HomeNet
+	cp "$PREV" "$FX/S"
+	marker
+	owner
+	clock_on 36
+	echo OtherNet > "$FAKE/good_ssid"
+	[ $how = nodhcp ] && echo 40 > "$FAKE/ap_at"
+	run_clock
+	if [ $how = nodhcp ]; then
+		check "26h (i): the trial failed for want of an address" wlog "did not connect (associated, but no address)"
+	else
+		check "26h (ii): the trial failed to associate" wlog "did not connect (not connected (state=SCANNING))"
+	fi
+	check "26h $how: no attempt 2" nowlog "attempt 2:"
+	check "26h $how: no wait for an address" nowlog "asking for one until"
+	check "26h $how: one restart asked for" count_is "$(wlogn "FAKE setsid $FX/bin/biscuit-setup.sh reboot-checked")" 1
+	check "26h $how: the network that worked is back" same "$CONF" "$FX/S"
+done
+
+# 26i. Associated in attempt 3, the access point gone before attempt 4: attempt
+# 4 reloads the driver as before, later attempts restart the supplicant only.
+clock_case "26i associated in 3, gone in 4"
+echo 158 > "$FAKE/ap_at"
+echo 176 > "$FAKE/ap_off"
+run_clock
+check "26i: one driver reload (attempt 4)" count_is "$(wlogn 'reloading driver')" 1
+check "26i: attempt 4 reloaded it" wlog "attempt 4: association failed (state=SCANNING) - reloading driver"
+check "26i: later attempts restart the supplicant" \
+	grep -qE '^[0-9:]{8} attempt ([5-9]|[1-3][0-9]|40): association failed \(state=SCANNING\) - restarting supplicant$' "$WLOG"
+check "26i: the give-up no later than the first association + 375 s" \
+	[ "$(wsec 'giving up after')" -le $(($(fake_n first_completed) + 375)) ]
+check "26i: and after it" [ "$(wsec 'giving up after')" -gt "$(fake_n first_completed)" ]
+
+# 26j. Attempt 4's reload leaves no wlan0: the give-up at once, which reloads.
+# (The module is not loaded when the start begins, as at boot; its first
+# load works, the reload does not.)
+clock_case "26j wlan0 gone"
+echo 158 > "$FAKE/ap_at"
+echo 176 > "$FAKE/ap_off"
+echo unloaded > "$FAKE/mod"
+rm -rf "$FX/sys/class/net/wlan0"
+: > "$FAKE/reload_fails"
+run_clock
+check "26j: the start's own load worked" wlog "wlan0 up after load attempt 1"
+check "26j: the reload failed" wlog "driver reload failed; wlan0 is gone"
+check "26j: 4 attempts" wlog "giving up after 4 attempts"
+check "26j: the give-up reloads" wlog "wlan0 missing at give-up; reloading so it can still be configured"
+check "26j: no attempt 5" nowlog "attempt 5:"
+
+# 26k. A setup session holds its lock (no owner account: it runs beside the
+# attempts): the give-up at attempt 4, and the session is restarted as before
+# (which raises its network again). (i) DHCP never; (ii) no access point, the
+# module reloaded by attempt 4 (the fake rmmod takes p2p0 too).
+clock_case "26k a setup session's lock, DHCP never"
+echo 158 > "$FAKE/ap_at"
+mkdir -p "$FX/run/biscuit-setup.lock"
+run_clock
+if [ -n "$T26AG" ]; then
+	check "26k (i): 4 attempts, at 26a's second ($T26AG)" [ "$(wat 'giving up after 4 attempts')" = "$T26AG" ]
+else
+	check "26k (i): 4 attempts" wlog "giving up after 4 attempts"
+fi
+check "26k (i): no wait for an address" nowlog "asking for one until"
+wlog_soon "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
+wlog_soon "FAKE setsid rc-service biscuit-setup restart"
+check "26k (i): the give-up's client" wlog "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
+check "26k (i): the running session is restarted, as before" wlog "FAKE setsid rc-service biscuit-setup restart"
+check "26k (i): no give-up marker (a session holds its lock)" absent "$FX/run/biscuit-setup.giveup"
+clock_case "26k a setup session's lock, no access point, the module reloaded"
+mkdir -p "$FX/run/biscuit-setup.lock"
+# Not loaded when the start begins; p2p0 is the session's network.
+echo unloaded > "$FAKE/mod"
+rm -rf "$FX/sys/class/net/wlan0"
+run_clock
+check "26k (ii): one driver reload" count_is "$(wlogn 'reloading driver')" 1
+check "26k (ii): the module was removed once, by attempt 4's reload" count_is "$(wlogn 'FAKE rmmod')" 1
+check "26k (ii): 4 attempts" wlog "giving up after 4 attempts"
+check "26k (ii): p2p0 is gone at the give-up" absent "$FX/sys/class/net/p2p0"
+wlog_soon "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
+wlog_soon "FAKE setsid rc-service biscuit-setup restart"
+check "26k (ii): the give-up's client" wlog "FAKE setsid $FX/libexec/biscuit-wlan-dhcp start-bg"
+check "26k (ii): the running session is restarted, which raises its network again" \
+	wlog "FAKE setsid rc-service biscuit-setup restart"
+check "26k (ii): no give-up marker (a session holds its lock)" absent "$FX/run/biscuit-setup.giveup"
+
+# 26t. A setup session takes its lock during the wait (a person asked for
+# setup): the start gives up at the end of that attempt and restarts the
+# session, as 26k, and writes no give-up marker, so the session that takes
+# its place keeps its whole window.
+clock_case "26t a setup session's lock during the wait"
+echo 158 > "$FAKE/ap_at"
+echo 4 > "$FAKE/lock_after"
+run_clock
+check "26t: the lock came in the wait" wlog "FAKE a setup session takes its lock"
+check "26t: the give-up at the end of that attempt (attempt 6; here $(gave_up_n))" count_is "$(gave_up_n)" 6
+check "26t: no give-up marker" absent "$FX/run/biscuit-setup.giveup"
+wlog_soon "FAKE setsid rc-service biscuit-setup restart"
+check "26t: the running session is restarted, as before" wlog "FAKE setsid rc-service biscuit-setup restart"
+
+# 26l. However fast the attempts go, no more than MAX_ATTEMPTS.
+clock_case "26l MAX_ATTEMPTS"
+echo 40 > "$FAKE/ap_at"
+: > "$FAKE/dhcp_instant"
+run_clock
+check "26l: giving up after 40 attempts" wlog "giving up after 40 attempts"
+check "26l: setup is asked for" wlog "entering setup mode: saved credentials failed after 40 attempts"
+check "26l: no attempt 41" nowlog "attempt 41:"
+
+# 26n. Two saved networks: one present without DHCP, one not on the air.
+clock_case "26n two saved networks"
+( umask 077
+  printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\nnetwork={\n\tssid="HomeNet"\n\tpsk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n}\nnetwork={\n\tssid="OtherNet"\n\tpsk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n}\n' > "$CONF" )
+echo 158 > "$FAKE/ap_at"
+run_clock
+check "26n: says once that it asks again" count_is "$(wlogn "$ASKING")" 1
+check "26n: and at no other attempt" count_is "$(wlogn "$ASKS")" 1
+check "26n: gives up 300 to 375 s after the first association" gave_up_in_window
+check "26n: no driver reload" nowlog "reloading driver"
+
+# 26o. Two BSSes of the one network: the blacklist still moves the station
+# between them in the wait. (i) BSS 1 carries no data, DHCP from 278: up on
+# BSS 2; (ii) DHCP never.
+clock_case "26o two BSSes, one dead"
+: > "$FAKE/two_bss"
+echo 1 > "$FAKE/dead_bss"
+echo 158 > "$FAKE/ap_at"
+echo 278 > "$FAKE/dhcp_at"
+run_clock
+check "26o (i): up on BSS 2 after attempt 4 (attempt=$(up_n))" \
+	sh -c "grep -qE ' up: (.* )?freq=2437 attempt=[0-9]+\$' '$WLOG' && [ $(up_n) -ge 5 ]"
+check "26o (i): within 30 s of 19:04:38 (here $(wat ' up: '))" at_near ' up: ' 19:04:38 30
+check "26o (i): setup was not asked for" nowlog "entering setup mode"
+clock_case "26o two BSSes, DHCP never"
+: > "$FAKE/two_bss"
+echo 158 > "$FAKE/ap_at"
+run_clock
+check "26o (ii): gives up 300 to 375 s after the first association" gave_up_in_window
+check "26o (ii): no driver reload" nowlog "reloading driver"
+check "26o (ii): one blacklist per attempt without an address" \
+	count_is "$(wlogn 'FAKE wpa_cli blacklist')" $(($(wlogn 'but no DHCP - blacklisting') + $(wlogn "$STILL")))
+check "26o (ii): both BSSes were tried" sh -c "grep -qF '(5745 MHz) but no DHCP' '$WLOG' && grep -qF '(2437 MHz) but no DHCP' '$WLOG'"
+
+# 26p. A hidden network: (i) saved as setup writes it (no scan_ssid), so never
+# found: as 26d; (ii) saved with scan_ssid=1: as 26c.
+clock_case "26p hidden, no scan_ssid"
+: > "$FAKE/hidden"
+echo 40 > "$FAKE/ap_at"
+run_clock
+check "26p (i): 4 attempts, at 26d's second ($(wat 'giving up after 4 attempts'))" \
+	[ "$(wat 'giving up after 4 attempts')" = "$T26D" ]
+check "26p (i): one driver reload" count_is "$(wlogn 'reloading driver')" 1
+check "26p (i): no wait for an address" nowlog "asking for one until"
+clock_case "26p hidden, scan_ssid=1"
+( umask 077
+  printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\nnetwork={\n\tssid="HomeNet"\n\tscan_ssid=1\n\tpsk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n}\n' > "$CONF" )
+: > "$FAKE/hidden"
+echo 158 > "$FAKE/ap_at"
+echo 278 > "$FAKE/dhcp_at"
+run_clock
+check "26p (ii): up after attempt 4 (attempt=$(up_n))" [ "$(up_n)" -ge 5 ]
+check "26p (ii): up at 19:04:38 +-15 (here $(wat ' up: '))" at_near ' up: ' 19:04:38 15
+check "26p (ii): setup was not asked for" nowlog "entering setup mode"
+
+# 26q. The switch off (DHCP_WAIT=0): the candidate's start, to the second and
+# to the line (26a).
+sed -e 's#^DHCP_WAIT=300$#DHCP_WAIT=0#' "$T/wifi-clock.start" > "$T/wifi-clock-wait0.start"
+check "26q: the copy has the wait off" grep -qx 'DHCP_WAIT=0' "$T/wifi-clock-wait0.start"
+clock_case "26q the wait off"
+echo 158 > "$FAKE/ap_at"
+echo 5745 > "$FAKE/freq"
+run_clock "$T/wifi-clock-wait0.start"
+cnorm > "$T/cmp.26q"
+check "26q: no wait for an address" nowlog "asking for one until"
+if [ -n "$T26AG" ]; then
+	check "26q: 4 attempts, at 26a's second ($T26AG)" [ "$(wat 'giving up after 4 attempts')" = "$T26AG" ]
+	check "26q: the candidate's log (26a), line for line, to the second" cmp -s "$T/cmp.26a" "$T/cmp.26q"
+	cmp -s "$T/cmp.26a" "$T/cmp.26q" || diff "$T/cmp.26a" "$T/cmp.26q" | head -20
+else
+	check "26q: 4 attempts" wlog "giving up after 4 attempts"
+fi
+
+# 26r. A supplicant that takes 5 s to exit (slow_exit), 26i's air: after
+# attempt 4 an attempt that stops the supplicant waits for it to exit, so the
+# next one starts a new one. (Attempt 5 follows attempt 4's driver reload,
+# which on the Echo takes the module out and waits 2 s first; here the
+# module is not modelled, so attempt 5 is not looked at.)
+clock_case "26r a supplicant slow to exit"
+echo 158 > "$FAKE/ap_at"
+echo 176 > "$FAKE/ap_off"
+echo 5 > "$FAKE/slow_exit"
+run_clock
+check "26r: a stopped supplicant was slow to exit" wlog "FAKE supplicant exiting until"
+check "26r: no attempt from 6 on ran without a supplicant" \
+	sh -c "! grep -qE ' attempt ([6-9]|[1-3][0-9]|40): association failed \(state=\) ' '$WLOG'"
+check "26r: no supplicant start refused from attempt 5 on" \
+	sh -c "[ \$(sed -n '/ attempt 5: /,\$p' '$WLOG' | grep -c 'FAKE wpa_supplicant refused') -eq 0 ]"
+check "26r: the give-up no later than the first association + 375 s" \
+	[ "$(wsec 'giving up after')" -le $(($(fake_n first_completed) + 375)) ]
+
+# 26s. The clock lost in the wait (now() fails from then): the give-up at the
+# end of that attempt, not at MAX_ATTEMPTS, and no marker. A copy of the start
+# reads its uptime from a file that follows the clock until 30 s after the
+# first association (uptime_lost).
+sed -e 's#^UPTIME=${FX}/proc/uptime$#UPTIME=${FX}/proc/uptime.start#' "$T/wifi-clock.start" > "$T/wifi-clock-lost.start"
+check "26s: the copy reads its own uptime file" grep -qxF 'UPTIME=${FX}/proc/uptime.start' "$T/wifi-clock-lost.start"
+clock_case "26s the clock lost in the wait"
+echo "36.00 36.00" > "$FX/proc/uptime.start"
+echo 30 > "$FAKE/uptime_lost"
+echo 158 > "$FAKE/ap_at"
+run_clock "$T/wifi-clock-lost.start"
+N26S=$(gave_up_n)
+check "26s: the wait began" wlog "$ASKING"
+check "26s: the give-up within one attempt of the loss (first association at $(fake_n first_completed), gave up at $(wsec 'giving up after'))" \
+	between "$(wsec 'giving up after')" $(($(fake_n first_completed) + 30)) $(($(fake_n first_completed) + 30 + 75))
+check "26s: well before MAX_ATTEMPTS ($N26S attempts)" between "$N26S" 5 39
+check "26s: setup is asked for with the same count" wlog "entering setup mode: saved credentials failed after $N26S attempts"
+check "26s: no give-up marker (no clock to write it with)" absent "$FX/run/biscuit-setup.giveup"
+
+# --- 27. the give-up and a real setup session on one fake clock --------------
+# wifi.start and the setup session its give-up asks for, both the tree's
+# (new) or both the v1.1 candidate's (today), on one fake clock and one air:
+# the start (its wait for association as it is), then, when it asked for
+# setup, the service's restart of setup-clock.sh (stop, then run; its window
+# as it is), then the clock on, the air moving, until the station has an
+# address or W+1800 (uptime 1836). What is compared: when the station first
+# had an address (online; none: never), when the setup network went up (the
+# first hostapd start) and down (the last stop; 0: never raised), how many
+# times hostapd started, and any restart asked for. Each air is run once per
+# pair of scripts: the cases and the grid share the runs.
+mkdir -p "$T/e2e"
+# e2e new|today NAME AIR...: AIR is FILE=VALUE, or FILE for an empty one, in
+# $FAKE (the air of $T/lib/clock.sh). The results: E_ON, E_UP, E_GONE, E_NAP
+# (hostapd starts), E_RB (restart lines in either log), E_RC (the session's
+# status; empty: no session), E_FC (the first association), E_GU (the
+# give-up's second; -100000: none), E_E1 (yes: the start blacklisted an
+# access point that gave no address, and asked for setup) and E_APON (yes:
+# hostapd still runs at the end). FX, FAKE, LOGF,
+# WLOG and CONF are then the run's.
+e2e() {
+	_ew=$1
+	_en=$2
+	shift 2
+	_ef=$T/e2e/$(echo "$_ew $*" | tr ' =' '_-')
+	if [ ! -f "$_ef" ]; then
+		newcase "27 $_en ($_ew)"
+		mkconf "$CONF" HomeNet
+		owner
+		clock_on 36
+		: > "$FAKE/dnsmasq_logs"
+		for _ea in "$@"; do
+			case "$_ea" in
+			*=*) echo "${_ea#*=}" > "$FAKE/${_ea%%=*}" ;;
+			*) : > "$FAKE/$_ea" ;;
+			esac
+		done
+		if [ "$_ew" = today ]; then
+			_ews=$T/base11/wifi-clock.start
+			_ess=$T/base11/setup-clock.sh
+		else
+			_ews=$T/wifi-clock.start
+			_ess=$T/setup-clock.sh
+		fi
+		RUN_TIMEOUT=600 WSCRIPT=$_ews run_wifi
+		wait_detached
+		_erc=""
+		if wlog "entering setup mode"; then
+			RUN_TIMEOUT=600 SSCRIPT=$_ess run_setup_stop
+			RUN_TIMEOUT=600 SSCRIPT=$_ess run_session
+			_erc=$RC
+		fi
+		# The background client asks on, its lease coming with the air.
+		ck_now
+		while [ ! -f "$FAKE/sta_ip" ] && [ "$CK_NOW" -lt 1836 ]; do
+			clk_add 1
+		done
+		_ee1=no
+		wlog "but no DHCP - blacklisting" && wlog "entering setup mode" && _ee1=yes
+		{
+			echo "E_FX=$FX"
+			echo "E_ON=$(cat "$FAKE/online_at" 2>/dev/null)"
+			echo "E_UP=$(head -n 1 "$FAKE/ap_up_at" 2>/dev/null)"
+			echo "E_GONE=$(tail -n 1 "$FAKE/ap_down_at" 2>/dev/null)"
+			echo "E_NAP=$(cat "$FAKE/ap_up_at" 2>/dev/null | grep -c .)"
+			echo "E_RB=$(cat "$WLOG" "$LOGF" 2>/dev/null | grep -cE 'FAKE reboot|reboot-checked')"
+			echo "E_RC=$_erc"
+			echo "E_FC=$(cat "$FAKE/first_completed" 2>/dev/null)"
+			echo "E_GU=$(wsec 'giving up after')"
+			echo "E_E1=$_ee1"
+			if [ -f "$FAKE/hostapd_running" ]; then echo "E_APON=yes"; else echo "E_APON=no"; fi
+		} > "$_ef"
+	fi
+	. "$_ef"
+	E_UP=${E_UP:-0}
+	E_GONE=${E_GONE:-0}
+	FX=$E_FX
+	FAKE=$FX/fake
+	LOGF=$FX/var/log/biscuit-setup.log
+	WLOG=$FX/var/log/wifi-start.log
+	CONF=$FX/etc/wpa_supplicant/wpa_supplicant.conf
+}
+# e2e_today NAME AIR...: the candidate's run, its results also in T_*.
+e2e_today() {
+	e2e today "$@"
+	T_ON=$E_ON
+	T_UP=$E_UP
+	T_GONE=$E_GONE
+	T_NAP=$E_NAP
+	T_RB=$E_RB
+	T_E1=$E_E1
+}
+# no_later TODAY NEW TOL: NEW no later than TODAY + TOL; empty is never, which
+# is no later than never, and later than any time.
+no_later() {
+	if [ -z "$2" ]; then
+		[ -z "$1" ]
+		return
+	fi
+	[ -z "$1" ] || [ "$2" -le $(($1 + $3)) ]
+}
+at_most() { [ -n "$1" ] && [ "$1" -le "$2" ]; } # TIME LIMIT (never: false)
+span() { [ -n "$1" ] && [ -n "$2" ] && between $(($2 - $1)) "$3" "$4"; } # A B LOW HIGH: B - A
+# The setup network up and down at the candidate's seconds, +-TOL.
+up_down_near() { near "$E_UP" "$T_UP" "$1" && near "$E_GONE" "$T_GONE" "$1"; }
+# Down, and online, at the candidate's seconds, +-TOL (never and never agree).
+gone_on_near() {
+	near "$E_GONE" "$T_GONE" "$1" || return 1
+	[ -z "$E_ON$T_ON" ] && return 0
+	[ -n "$E_ON" ] && [ -n "$T_ON" ] && near "$E_ON" "$T_ON" "$1"
+}
+# A phone took an address on the setup network (dnsmasq's log).
+phone_dhcp() { grep -qE 'DHCP(DISCOVER|OFFER|REQUEST|ACK|INFORM)' "$FX/run/biscuit-setup/dnsmasq.log" 2>/dev/null; }
+no_phone_dhcp() { ! phone_dhcp; }
+
+# 27a. 23 November with the hotspot's DHCP server answering 600 s after its
+# radio, branch A (the Echo can use its network beside the setup network):
+# the give-up comes later, and its session closes the setup network within
+# 14 s of the address.
+e2e new "27a S2 L600 A" ap_at=158 dhcp_at=758 branch=A
+check "27a: closed early" haslog "$CLOSED"
+check "27a: down within 14 s of the address (online at $E_ON, down at $E_GONE)" span "$E_ON" "$E_GONE" 0 14
+check "27a: the session's exit 0" count_is "$E_RC" 0
+check "27a: no supplicant stopped after the close" [ "$(lastline 'FAKE pkill wpa_supplicant')" -lt "$(firstline "$CLOSED")" ]
+check "27a: one hostapd start" count_is "$E_NAP" 1
+check "27a: the marker is used up" absent "$FX/run/biscuit-setup.giveup"
+
+# 27b. The same in branch B (it cannot): the window runs out as before, then
+# the Echo joins, at most 380 s later than today (exception E1).
+[ -n "$BASE_V11" ] && e2e_today "27b S2 L600 B" ap_at=158 dhcp_at=758 branch=B
+e2e new "27b S2 L600 B" ap_at=158 dhcp_at=758 branch=B
+check "27b: the window ran out" haslog "setup window expired with no submission"
+check "27b: then back on the saved network" haslog "$RESYNC"
+check "27b: online after the setup network went down (down at $E_GONE, online at $E_ON)" span "$E_GONE" "$E_ON" 1 1800
+if [ -n "$BASE_V11" ]; then
+	check "27b: online at most 380 s after the candidate (E1; candidate at $T_ON, here at $E_ON)" span "$T_ON" "$E_ON" -1800 380
+fi
+
+# 27c. 23 November with the DHCP server 120 s after the radio, both branches:
+# no setup network, online by W+265.
+for _b27 in A B; do
+	e2e new "27c S2 L120 $_b27" ap_at=158 dhcp_at=278 branch=$_b27
+	check "27c $_b27: no setup network" count_is "$E_NAP" 0
+	check "27c $_b27: online by W+265 (at $E_ON)" at_most "$E_ON" 301
+done
+
+# 27d. The network gone (S4), branch A: the whole window, as today. hostapd
+# starts 6 s before the window (start_ap's own waits), so the network is down
+# 606 s after its start.
+[ -n "$BASE_V11" ] && e2e_today "27d S4 A" branch=A
+e2e new "27d S4 A" branch=A
+check "27d: down 606 +-4 s after hostapd's start, the window's 600 s after start_ap (here $((E_GONE - E_UP)))" \
+	near $((E_GONE - E_UP)) 606 4
+if [ -n "$BASE_V11" ]; then
+	check "27d: up and down at the candidate's seconds +-2 (candidate $T_UP to $T_GONE, here $E_UP to $E_GONE)" up_down_near 2
+fi
+
+# 27e. A wrong password (S3), branch B: the setup network as today.
+if [ -n "$BASE_V11" ]; then
+	e2e_today "27e S3 B" ap_at=40 key=wrong branch=B
+	e2e new "27e S3 B" ap_at=40 key=wrong branch=B
+	check "27e: up and down at the candidate's seconds +-2 (candidate $T_UP to $T_GONE, here $E_UP to $E_GONE)" up_down_near 2
+fi
+
+# 27f. A phone on the setup network from 30 s after it is up, for 200 s; the
+# router's Wi-Fi and DHCP back at W+300 (during the window), branch A: no
+# early close, the window and the address as today. (Today's scripts never
+# look for a phone, so their run of this air without one is the same run.)
+S1R300A="ap_at=336 dhcp_at=336 branch=A"
+if [ -n "$BASE_V11" ]; then
+	e2e_today "27f S1 R300 D0 A" $S1R300A
+	_pu=$T_UP
+else
+	e2e new "27f S1 R300 D0 A" $S1R300A
+	_pu=$E_UP
+fi
+e2e new "27f a phone on the setup network" $S1R300A phone_from=$((_pu + 30)) phone_to=$((_pu + 230))
+check "27f: the phone took an address (dnsmasq's log)" phone_dhcp
+check "27f: not closed early" nolog "closing it early"
+if [ -n "$BASE_V11" ]; then
+	check "27f: down and online at the candidate's seconds +-2 (candidate $T_GONE and $T_ON, here $E_GONE and $E_ON)" gone_on_near 2
+fi
+
+# 27g. An access point that accepts the key and never gives an address (S11),
+# branch A: the give-up 300 to 375 s after the first association, then the
+# whole window; never online, no restart.
+e2e new "27g S11 A" ap_at=40 branch=A
+check "27g: the give-up 300 to 375 s after the first association (at $E_FC, gave up at $E_GU)" span "$E_FC" "$E_GU" 300 375
+check "27g: down 606 +-4 s after hostapd's start (here $((E_GONE - E_UP)))" near $((E_GONE - E_UP)) 606 4
+check "27g: never online" [ -z "$E_ON" ]
+check "27g: no restart" count_is "$E_RB" 0
+
+# 27h. The router's Wi-Fi back at W+60, its DHCP 90 s later (S1): today a
+# setup network; now none, and online by W+157.
+if [ -n "$BASE_V11" ]; then
+	e2e_today "27h S1 R60 D90 A" ap_at=96 dhcp_at=186 branch=A
+	check "27h: the candidate raised the setup network once" count_is "$T_NAP" 1
+fi
+e2e new "27h S1 R60 D90 A" ap_at=96 dhcp_at=186 branch=A
+check "27h: no setup network" count_is "$E_NAP" 0
+check "27h: online by W+157 (at $E_ON)" at_most "$E_ON" 193
+
+# 27i. A phone hostapd lists from 8 s after the network is up until 20 s, that
+# takes no address and has left before the Echo is back (S9): no early
+# close, as today. (A session that asked only while the station was back
+# would have closed it.) Compared with 27f's run of the candidate (T_* again).
+[ -n "$BASE_V11" ] && e2e_today "27f S1 R300 D0 A" $S1R300A
+e2e new "27i a phone seen, gone before the Echo is back" $S1R300A phone_from=$((_pu + 8)) phone_to=$((_pu + 20)) phone_nodhcp
+check "27i: the phone took no address (dnsmasq's log)" no_phone_dhcp
+check "27i: not closed early" nolog "closing it early"
+if [ -n "$BASE_V11" ]; then
+	check "27i: down and online at the candidate's seconds +-2 (candidate $T_GONE and $T_ON, here $E_GONE and $E_ON)" gone_on_near 2
+fi
+
+# The grid: never later than today. Each point is an air, run on the
+# candidate's scripts and on the tree's. S1: the router's Wi-Fi back R s after
+# wlan0, its DHCP D s after that; S2: 23 November, DHCP L s after the radio;
+# S3: a wrong password; S4: the network gone; S11: DHCP never; each in branch
+# A and B. Exception E1, the only one: where today's start blacklisted an
+# access point that gave no address and then asked for setup, the tree's may
+# be up to 380 s later (the wait for an address); everywhere else 2 s. Where
+# the tree's never gets online, its setup network goes down no sooner than
+# today's (-2 s): an early end there takes setup mode from a person who
+# needs it (S3, S4). And nowhere a restart, a hostapd start more than one
+# beyond today's, or a setup network left up at the end.
+# grid_air POINT: its air in GA.
+grid_air() {
+	case $1 in
+	S1_R*)
+		_gr=${1#S1_R}
+		_gd=${_gr#*_D}
+		_gr=${_gr%%_*}
+		_gb=${_gd#*_}
+		_gd=${_gd%%_*}
+		GA="ap_at=$((36 + _gr)) dhcp_at=$((36 + _gr + _gd)) branch=$_gb" ;;
+	S2_L*)
+		_gl=${1#S2_L}
+		_gb=${_gl#*_}
+		_gl=${_gl%%_*}
+		GA="ap_at=158 dhcp_at=$((158 + _gl)) branch=$_gb" ;;
+	S3_*) GA="ap_at=40 key=wrong branch=${1#S3_}" ;;
+	S4_*) GA="branch=${1#S4_}" ;;
+	S11_*) GA="ap_at=40 branch=${1#S11_}" ;;
+	esac
+}
+# The tree's run (E_*) no later than the candidate's (T_*), +TOL; never
+# online, its setup network down no sooner (-2 s).
+grid_later_ok() {
+	no_later "$T_ON" "$E_ON" "$1" && no_later "$T_GONE" "$E_GONE" "$1" &&
+		{ [ -n "$E_ON" ] || [ "$E_GONE" -ge $((T_GONE - 2)) ]; }
+}
+grid_starts_ok() { [ "$E_RB" -eq 0 ] && [ "$E_NAP" -le $((T_NAP + 1)) ] && [ "$E_APON" = no ]; }
+if [ "${FULL_GRID:-0}" = 1 ]; then
+	GRID=""
+	for _gr in 60 180 300 480 1200; do
+		for _gd in 0 45 90; do
+			GRID="$GRID S1_R${_gr}_D${_gd}_A S1_R${_gr}_D${_gd}_B"
+		done
+	done
+	for _gl in 30 120 280 600; do
+		GRID="$GRID S2_L${_gl}_A S2_L${_gl}_B"
+	done
+	GRID="$GRID S3_A S3_B S4_A S4_B S11_A S11_B"
+else
+	GRID="S2_L120_B S2_L600_A S2_L600_B S1_R300_D0_A S1_R300_D0_B S3_B S4_A S11_A"
+fi
+if [ -n "$BASE_V11" ]; then
+	_gn=0
+	for _gp in $GRID; do
+		_gn=$((_gn + 1))
+		grid_air "$_gp"
+		e2e_today "grid $_gp" $GA
+		e2e new "grid $_gp" $GA
+		if [ "$T_E1" = yes ]; then _gt=380; _gx=", E1"; else _gt=2; _gx=""; fi
+		check "grid $_gp: no later than the candidate (+${_gt} s$_gx), and down no sooner when never online (online ${T_ON:-never} / ${E_ON:-never}, down $T_GONE / $E_GONE)" \
+			grid_later_ok "$_gt"
+		check "grid $_gp: no restart, no hostapd start more than one beyond the candidate's, none left up (restart lines $E_RB; hostapd $T_NAP / $E_NAP; up at the end: $E_APON)" \
+			grid_starts_ok
+	done
+	echo "note: the grid ran $_gn points (FULL_GRID=1 runs all 44)"
+fi
+
+# 26m. The lines this wait adds hold no network name, the station's address
+# or a hardware address; nor does any line of any start log the tree's
+# wifi.start wrote (the up line and the no-address line no longer name the
+# address or the access point). The comparison bases' runs are left out
+# (base_start): their logs hold both. After section 27, so that its starts,
+# and the helper's lines from its sessions, are read too.
+NEWWIFI='asking for one until|associated, still no address|giving up after [0-9]+ attempts|saved credentials failed after [0-9]+ attempts'
+PRIVATE='HomeNet|OtherNet|NoSuchNet|192\.0\.2\.|02:00:00:'
+check "26m: the wait's lines hold no network name, address or hardware address" \
+	sh -c "! cat '$T'/case*/var/log/wifi-start.log* | grep -E '$NEWWIFI' | grep -qE 'HomeNet|OtherNet|192\\.0\\.2\\.|02:00:00:'"
+# Every start log of the tree's cases, into one file (base_start cases out).
+tree_start_logs() {
+	: > "$T/tree-start.log"
+	for _c in "$T"/case*; do
+		[ -f "$_c/fake/base_start" ] && continue
+		cat "$_c"/var/log/wifi-start.log* >> "$T/tree-start.log" 2>/dev/null
+	done
+	return 0
+}
+tree_start_logs
+check "26m: no start log line holds a network name, the station's address or a hardware address ($(grep -c ' up: freq=' "$T/tree-start.log") up lines read)" \
+	sh -c "grep -q ' up: freq=' '$T/tree-start.log' && ! grep -qE '$PRIVATE' '$T/tree-start.log'"
+# 25j again, now that section 27's sessions have written the same lines.
+check "27: the lines a give-up's session adds (25 and 27) hold no network name, address or hardware address" new_setup_lines_clean
+
+# --- 28. the documents follow the switches -------------------------------------
+# The tree's DHCP_WAIT (wifi.start) and EARLY_CLOSE (biscuit-setup.sh) against
+# the v1.1 part of CHANGELOG.md and against SECURITY.md: a release that turns
+# either part off must change the sentences that describe it in the same
+# commit. The documents are read with their lines joined, so that a rewrap
+# changes nothing.
+#
+# The parts of the CHANGELOG bullet "Wi-Fi after a power cut" (SPEC 6.1, with
+# [W] in one block), in order: [W], only with DHCP_WAIT=300, from "When your
+# router is back" to "asked for over USB."; [E], only with EARLY_CLOSE=yes, from
+# "The setup hotspot of an Echo that has been set up" to "10 minutes are over,
+# as before."; [S], with [W] or [E], "A changed router password ... as before.";
+# [P], always, the last two sentences. With both switches off the bullet is [P]
+# alone, without its bold title. In SECURITY.md, [W] is ", and up to about six
+# minutes more ... gives the Echo no address", and [E] is "up to " before "10
+# minutes" and the sentence "When it opened on a device that is already set up
+# ...". One phrase of each group of sentences is checked, so that a part cannot
+# be half removed.
+#
+# After the v1.1 release its entry is history and says what v1.1 did: a later
+# release that sets a switch to its other value points these checks at its
+# own entry, or retires them.
+DOC_W=$(sed -n 's/^DHCP_WAIT=//p' "$WIFI")
+DOC_E=$(sed -n 's/^EARLY_CLOSE=//p' "$SETUP")
+DOC_CL=$(sed -n '/^## v1\.1/,/^## v1\.0/p' "$HERE/../../CHANGELOG.md" | tr '\n' ' ' | tr -s ' ')
+DOC_SEC=$(tr '\n' ' ' < "$HERE/../../SECURITY.md" | tr -s ' ')
+# says VALUE ON TEXT PHRASE: TEXT holds PHRASE exactly when VALUE is ON.
+says() {
+	if [ "$1" = "$2" ]; then
+		printf '%s\n' "$3" | grep -qF -- "$4"
+	else
+		! printf '%s\n' "$3" | grep -qF -- "$4"
+	fi
+}
+case "$DOC_W:$DOC_E" in
+0:yes|0:no|300:yes|300:no) pass "28a: the switches hold values the documents describe (DHCP_WAIT=$DOC_W, EARLY_CLOSE=$DOC_E)" ;;
+*) fail "28a: a switch value the documents do not describe (DHCP_WAIT=$DOC_W, EARLY_CLOSE=$DOC_E)" ;;
+esac
+check "28: CHANGELOG.md has its v1.1 part" [ -n "$DOC_CL" ]
+check "28b: the CHANGELOG's v1.1 part says the wait for an address exactly when DHCP_WAIT=300" \
+	says "$DOC_W" 300 "$DOC_CL" "keeps asking for up to five minutes"
+check "28b: SECURITY.md says it exactly when DHCP_WAIT=300" \
+	says "$DOC_W" 300 "$DOC_SEC" "up to about six minutes more"
+check "28b: the CHANGELOG's v1.1 part gives the wait's costs exactly when DHCP_WAIT=300" \
+	says "$DOC_W" 300 "$DOC_CL" "Two cases now take four to six minutes longer"
+check "28b: and says the boot sound waits for the address exactly when DHCP_WAIT=300" \
+	says "$DOC_W" 300 "$DOC_CL" "the boot sound waits too"
+check "28c: the CHANGELOG's v1.1 part says the early close exactly when EARLY_CLOSE=yes" \
+	says "$DOC_E" yes "$DOC_CL" "closes by itself"
+check "28c: SECURITY.md says it exactly when EARLY_CLOSE=yes" \
+	says "$DOC_E" yes "$DOC_SEC" "it can close early"
+check "28c: the CHANGELOG's v1.1 part says for which routers exactly when EARLY_CLOSE=yes" \
+	says "$DOC_E" yes "$DOC_CL" "works if the router is on 2.4 GHz channel 6"
+check "28c: SECURITY.md says 'up to 10 minutes' exactly when EARLY_CLOSE=yes" \
+	says "$DOC_E" yes "$DOC_SEC" "stays up for up to 10 minutes"
+
+# --- 29. the country the driver gets in set-up --------------------------------
+# country_file [CC]: the driver's proc entry, holding what a start left there.
+country_file() {
+	mkdir -p "$FX/proc/net/wlan"
+	echo "${1:-US}" > "$FX/proc/net/wlan/country"
+}
+drv_is() { [ "$(cat "$FX/proc/net/wlan/country")" = "$1" ]; }
+reg_is() {
+	_rg=$(cat "$FAKE/reg" 2>/dev/null | tr '\n' ';')
+	[ "$_rg" = "$1" ] || { echo "  got [$_rg], want [$1]"; return 1; }
+}
+shown() { grep -qx "$1" "$FAKE/networks_shown"; }
+not_shown() { ! shown "$1"; }
+fn_of() { sed -n -e '/^drv_list() {/p' -e '/^set_country() {/,/^}$/p' "$1"; }
+check "29: drv_list and set_country are there, the same in wifi.start and in set-up" sh -c \
+	'[ "$(printf "%s\n" "$1" | grep -c "() {")" = 2 ] && [ "$1" = "$2" ]' _ "$(fn_of "$SETUP")" "$(fn_of "$WIFI")"
+
+# A first set-up in Germany, the router on channel 13.
+newcase "29a first set-up, the neighbours name DE"
+country_file
+echo DE > "$FAKE/scan_country"
+echo FarNet > "$FAKE/good_ssid"
+: > "$FAKE/router_up"
+printf DE > "$FAKE/x_region"
+submit FarNet "a passphrase"
+run_session
+check "29a: the network on channel 13 is in the list" shown FarNet
+check "29a: with those of the first scan" sh -c 'grep -qx HomeNet "$1" && grep -qx NearNet "$1"' _ "$FAKE/networks_shown"
+check "29a: logged" haslog "scanning again on the channels of DE, the country the neighbours name"
+check "29a: joined (exit 0)" count_is "$RC" 0
+check "29a: the region is saved" [ "$(cat "$FX/persist/region")" = DE ]
+check "29a: the driver has it as the supplicant starts" [ "$(cat "$FAKE/country_at_sup")" = DE ]
+check "29a: at each step the kernel has the country before the driver" \
+	reg_is "DE driver=US;00 driver=DE;DE driver=DE;DE driver=DE;"
+check "29a: not given to the driver again at the join" nolog "the driver is on the channels of"
+
+# The neighbours name none: the join gives the driver what the owner chose,
+# before the supplicant starts, and once, though the first join fails.
+newcase "29a2 no country in the air, the owner chooses JP"
+country_file
+printf JP > "$FAKE/x_region"
+submit OtherNet "a passphrase"
+run_session
+check "29a2: three passes" haslog "setup gave up after 3 attempts"
+check "29a2: the driver has JP as the supplicant starts" [ "$(cat "$FAKE/country_at_sup")" = JP ]
+check "29a2: given to the driver once" count_is "$(logn 'the driver is on the channels of JP now')" 1
+check "29a2: the kernel had it before the driver, and ends on it" \
+	reg_is "JP driver=US;JP driver=US;00 driver=JP;JP driver=JP;JP driver=JP;JP driver=JP;"
+
+# The United States, and Canada and Mexico, whose list is the same one: as
+# before this, the driver gets nothing.
+for r in US CA MX; do
+	newcase "29a3 the owner chooses $r"
+	country_file
+	: > "$FAKE/router_up"
+	printf $r > "$FAKE/x_region"
+	submit HomeNet "a passphrase"
+	run_session
+	check "29a3: $r: joined (exit 0)" count_is "$RC" 0
+	check "29a3: $r: the kernel is told once, as before, the driver nothing" reg_is "$r driver=US;"
+	check "29a3: $r: no line about the driver" nolog "the driver is on the channels of"
+done
+
+# A second set-up: a saved FR, chosen again, and then DE, and US.
+for r in FR DE US; do
+	newcase "29a4 set up again, FR saved, the owner chooses $r"
+	country_file FR
+	echo FR > "$FX/persist/region"
+	: > "$FAKE/router_up"
+	printf $r > "$FAKE/x_region"
+	submit HomeNet "a passphrase"
+	run_session
+	case $r in FR) n=0 ;; *) n=1 ;; esac
+	check "29a4: $r: the driver has it as the supplicant starts" [ "$(cat "$FAKE/country_at_sup")" = $r ]
+	check "29a4: $r: given to the driver $n times" count_is "$(logn 'the driver is on the channels of')" $n
+done
+
+# The neighbours name one country, the owner confirms another.
+for r in US CA FR; do
+	newcase "29b the neighbours name DE, the owner chooses $r"
+	country_file
+	echo DE > "$FAKE/scan_country"
+	: > "$FAKE/router_up"
+	printf $r > "$FAKE/x_region"
+	submit HomeNet "a passphrase"
+	run_session
+	case $r in FR) d=FR ;; *) d=US ;; esac
+	check "29b: $r: joined (exit 0)" count_is "$RC" 0
+	check "29b: $r: the driver has $d as the supplicant starts" [ "$(cat "$FAKE/country_at_sup")" = $d ]
+	check "29b: $r: the kernel ends on $r, after the driver" [ "$(tail -n 1 "$FAKE/reg")" = "$r driver=$d" ]
+	check "29b: $r: the kernel had $d before the driver" sh -c \
+		'[ "$(tail -n 3 "$1" | head -n 1)" = "$2 driver=DE" ]' _ "$FAKE/reg" $d
+done
+
+# Neighbours in the US, Canada or Mexico, or that name none: nothing is given
+# at the scan (the driver is on the US list already).
+for c in US CA MX ""; do
+	newcase "29c neighbours: ${c:-none}"
+	country_file
+	[ -n "$c" ] && echo "$c" > "$FAKE/scan_country"
+	run_session
+	check "29c: neighbours ${c:-none}: nothing given to the kernel" absent "$FAKE/reg"
+	check "29c: neighbours ${c:-none}: the driver as it was" drv_is US
+	check "29c: neighbours ${c:-none}: no second-scan line" nolog "scanning again on the channels"
+done
+
+# A saved region: the start gave it to the driver, and the scan leaves it.
+newcase "29d a saved region"
+country_file FR
+echo FR > "$FX/persist/region"
+echo DE > "$FAKE/scan_country"
+run_session
+check "29d: the scan gives nothing" absent "$FAKE/reg"
+check "29d: the driver keeps the saved one" drv_is FR
+check "29d: the saved one is as it was" [ "$(cat "$FX/persist/region")" = FR ]
+
+# A running supplicant: the country is left alone at the scan.
+newcase "29e a supplicant running, no saved region"
+mkconf "$CONF" HomeNet
+working_echo
+country_file
+echo DE > "$FAKE/scan_country"
+run_session
+check "29e: the scan gives nothing" absent "$FAKE/reg"
+check "29e: the driver as it was" drv_is US
+check "29e: the supplicant was not stopped" nolog "FAKE pkill wpa_supplicant"
+
+# No region chosen: nothing is saved, and the join gives the driver nothing.
+newcase "29f no region chosen"
+country_file
+: > "$FAKE/router_up"
+submit HomeNet "a passphrase"
+run_session
+check "29f: joined (exit 0)" count_is "$RC" 0
+check "29f: nothing saved, nothing given" sh -c '[ ! -e "$1" ] && [ ! -e "$2" ]' _ "$FX/persist/region" "$FAKE/reg"
+check "29f: the driver as it was" drv_is US
+
+# A station the driver keeps linked: the join is made after a restart, whose
+# start gives the driver the country; the link is not disturbed here.
+newcase "29g a station still linked"
+owner
+mkconf "$CONF" HomeNet
+working_echo
+: > "$FAKE/linked"
+country_file
+printf DE > "$FAKE/x_region"
+submit OtherNet "a passphrase"
+run_session
+check "29g: restarts for the join" haslog "FAKE reboot"
+check "29g: the region is saved for that start" [ "$(cat "$FX/persist/region")" = DE ]
+check "29g: the driver is not touched" drv_is US
+check "29g: the kernel is told as before, once a pass" sh -c \
+	'[ -s "$1" ] && [ -z "$(grep -v "^DE driver=US$" "$1")" ]' _ "$FAKE/reg"
+
+# The driver refuses: said so, and the join is made.
+newcase "29h a refused country"
+mkdir -p "$FX/proc/net/wlan"
+ln -s /dev/full "$FX/proc/net/wlan/country"
+: > "$FAKE/router_up"
+printf DE > "$FAKE/x_region"
+submit HomeNet "a passphrase"
+run_session
+check "29h: joined (exit 0)" count_is "$RC" 0
+check "29h: logged" haslog "the driver refused the region DE"
+check "29h: the kernel still ends on DE" [ "$(tail -n 1 "$FAKE/reg")" = "DE driver=" ]
+
 echo
 [ -n "$BASE_NOTE" ] && echo "note: $BASE_NOTE"
+[ -n "$BASE11_NOTE" ] && echo "note: $BASE11_NOTE"
+if [ "${REQUIRE_BASE:-0}" = 1 ]; then
+	[ -n "$BASE_WIFI" ] || fail "the comparison base is missing: BASE_WIFI (r330's wifi.start)"
+	[ -n "$BASE_V11" ] || fail "the comparison base is missing: BASE_V11 (the v1.1 candidate's wifi.start and biscuit-setup.sh)"
+fi
+_notes="$BASE_NOTE${BASE_NOTE:+${BASE11_NOTE:+; }}$BASE11_NOTE"
 if [ "$fails" -eq 0 ]; then
-	echo "all checks passed ($JOB_SH)${BASE_NOTE:+; $BASE_NOTE}"
+	echo "all checks passed ($JOB_SH)${_notes:+; $_notes}"
 else
 	echo "$fails check(s) FAILED ($JOB_SH)"
 	exit 1

@@ -32,11 +32,21 @@ STA=wlan0
 # hand, so a dead radio must not keep them off the setup page entirely.
 SCAN_TRIES=10
 PROC=/proc/net/wlan/p2p_mode
+# The Wi-Fi driver's own country, and the one join() saves (wifi.start gives
+# it to the driver at every start).
+DRV_COUNTRY=/proc/net/wlan/country
+REGION_SAVED=/opt/persist/region
+# The country whose list the driver uses now (drv_list): what wifi.start gave
+# it, until this session gives it another. Canada and Mexico use the US one.
+DRV_NOW=$(cat "$REGION_SAVED" 2>/dev/null)
+case "$DRV_NOW" in CA|MX) DRV_NOW=US ;; [A-Z][A-Z]) ;; *) DRV_NOW=US ;; esac
 ADDR=192.168.4.1
 PREFIX=24
 DHCP_FROM=192.168.4.10
 DHCP_TO=192.168.4.100
 CHANNEL=6
+# A session wifi.start's give-up asked for closes sooner when the Echo is
+# back on its saved network (GIVEUP_MARK).
 WINDOW=600                     # matches stock's provisioning timeout
 # The portal extends the window while someone is using the page, so a person
 # halfway through the form is not cut off - but never past this.
@@ -182,6 +192,53 @@ has_ctrl() { [ "$(printf '%s' "$1" | tr -d '\000-\037\177')" != "$1" ]; }
 sta_ok() {
 	wpa_cli -i $STA status 2>/dev/null | grep -q '^wpa_state=COMPLETED' &&
 		ip -o -4 addr show $STA 2>/dev/null | grep -q 'inet '
+}
+
+# A session wifi.start's give-up asked for (it writes the uptime of the
+# give-up to GIVEUP_MARK just before): its setup network is closed early once
+# the Echo is back on its saved network, associated and addressed, on
+# BACK_POLLS looks in a row 2 s apart, while no phone uses or has used the
+# setup network - or not raised at all when the Echo is back before. Taken
+# only by the first session, within GIVEUP_FRESH seconds, with a saved
+# network, an owner account and no published password live, so a fresh Echo
+# keeps its window for the wizard. EARLY_CLOSE=no turns it off.
+GIVEUP_MARK=/run/biscuit-setup.giveup
+GIVEUP_FRESH=60
+BACK_POLLS=5
+EARLY_CLOSE=yes
+FROM_GIVEUP=no
+SETUP_USED=no
+# The deadline as this pass's window opened (the portal only ever moves it on).
+_dl0=""
+owner_ok() {
+	_o=$(cat "$PROVISIONED" 2>/dev/null)
+	[ -n "$_o" ] && id "$_o" >/dev/null 2>&1
+}
+# A phone on the setup network now, or earlier in this session: a station
+# hostapd lists, a DHCP exchange in dnsmasq's log, or a deadline the page has
+# moved on. Only a clean "none" from each counts as unused: a command that
+# fails or prints anything, or a log that cannot be read, means in use, for
+# the rest of the session. What the checks read is never logged.
+setup_in_use() {
+	[ "$SETUP_USED" = yes ] && return 0
+	if _s=$(hostapd_cli -i $IFACE -p /var/run/hostapd list_sta 2>/dev/null) && [ -z "$_s" ] &&
+		{ grep -Eq 'DHCP(DISCOVER|OFFER|REQUEST|ACK|INFORM)' "$RUNDIR/dnsmasq.log" 2>/dev/null; [ $? -eq 1 ]; } &&
+		[ "$(cat "$RUNDIR/deadline" 2>/dev/null)" = "$_dl0" ]; then
+		return 1
+	fi
+	SETUP_USED=yes
+	return 0
+}
+# Back on the saved network on BACK_POLLS looks, 2 s apart. False at once
+# when it is not, and in a session that tried a join.
+back_on_saved() {
+	_b=0
+	while [ "$JOIN_TRIED" = no ] && sta_ok; do
+		_b=$((_b + 1))
+		[ $_b -ge $BACK_POLLS ] && return 0
+		sleep 2
+	done
+	return 1
 }
 
 # wlan0's DHCP client, through biscuit-wlan-dhcp (see there and wifi.start's
@@ -474,6 +531,26 @@ ssid_name() {
 	fi
 }
 
+# The country most of the access points in the scan name in their beacons;
+# nothing when none names one.
+country_hint() {
+	awk '/^\tCountry: / { print $2 }' "$RUNDIR/scan.raw" \
+		| grep -E '^[A-Z][A-Z]$' | sort | uniq -c | sort -rn \
+		| head -1 | awk '{ print $2 }'
+}
+
+# Whose list the driver uses for a country, and giving it one (false when it
+# refused it). Both are the same in wifi.start, which says why.
+drv_list() { case "$1" in CA|MX) echo US ;; *) echo "$1" ;; esac; }
+set_country() { # CC
+	_drv=$(drv_list "$1")
+	iw reg set $_drv 2>/dev/null
+	{ echo $_drv > "$DRV_COUNTRY"; } 2>/dev/null
+	_rc=$?
+	iw reg set 00 2>/dev/null && iw reg set "$1" 2>/dev/null
+	return $_rc
+}
+
 # Scan BEFORE raising the AP.
 #
 # wlan0 can in fact still scan while the AP beacons - measured, 7-9 BSSes - so
@@ -508,6 +585,25 @@ scan_networks() {
 		[ "$_try" -gt 1 ] && log "radio answered on scan attempt $_try"
 	else
 		log "no scan after $_try attempts: $(tail -1 "$RUNDIR/scan.err" 2>/dev/null)"
+	fi
+	# No country saved: the driver is on US (wifi.start), whose list ends at
+	# 2.4 GHz channel 11, and a network on 12 or 13 would be missing from the
+	# list the owner picks from. The neighbours' country, if they name another
+	# one, is used for the second scan and until join() sets the one the owner
+	# confirms (Canada and Mexico keep the US list: see wifi.start). Not while
+	# a supplicant runs: a change of country could cost it its network.
+	if [ ! -s "$REGION_SAVED" ] && ! pgrep wpa_supplicant >/dev/null 2>&1; then
+		_hint=$(country_hint)
+		case "$_hint" in
+		""|US|CA|MX) ;;
+		*)
+			if set_country "$_hint"; then
+				DRV_NOW=$(drv_list "$_hint")
+				log "scanning again on the channels of $_hint, the country the neighbours name"
+			else
+				log "the driver refused the country the neighbours name ($_hint)"
+			fi ;;
+		esac
 	fi
 	sleep 2
 	iw dev $STA scan 2>>"$RUNDIR/scan.err" >> "$RUNDIR/scan.raw"
@@ -553,11 +649,9 @@ scan_networks() {
 	# own ISO country code cold - and a wrong guess is one dropdown away from
 	# being fixed, because it is only a default.
 	#
-	# Only a hint. The kernel is NOT told anything here: the region is applied
-	# at join time from what the user actually confirmed.
-	awk '/^\tCountry: / { print $2 }' "$RUNDIR/scan.raw" \
-		| grep -E '^[A-Z][A-Z]$' | sort | uniq -c | sort -rn \
-		| head -1 | awk '{ print $2 }' > "$RUNDIR/country_hint" 2>/dev/null
+	# Only a hint. Nothing is saved here: the region is saved, and applied for
+	# good, at join time from what the user actually confirmed.
+	country_hint > "$RUNDIR/country_hint" 2>/dev/null
 	[ -s "$RUNDIR/country_hint" ] &&
 		log "beacons suggest region $(cat "$RUNDIR/country_hint")"
 
@@ -803,7 +897,7 @@ join() {
 	if [ -n "$region" ]; then
 		iw reg set "$region" 2>/dev/null
 		mkdir -p /opt/persist
-		echo "$region" > /opt/persist/region 2>/dev/null
+		echo "$region" > "$REGION_SAVED" 2>/dev/null
 		log "regulatory region set to $region"
 	fi
 
@@ -882,6 +976,20 @@ join() {
 	if [ "$held" = yes ]; then
 		trial_restart "$ssid"
 		return 1
+	fi
+
+	# The driver has a country of its own, which `iw reg set` does not reach.
+	# Here, with no link and no supplicant; a join made after a restart (held,
+	# above) gets it from wifi.start. Only when it uses another list: the setup
+	# network is up on the same radio, and the scan, before that network was
+	# raised, has mostly set the right one already.
+	if [ -n "$region" ] && [ "$(drv_list "$region")" != "$DRV_NOW" ]; then
+		if set_country "$region"; then
+			DRV_NOW=$(drv_list "$region")
+			log "the driver is on the channels of $region now"
+		else
+			log "the driver refused the region $region"
+		fi
 	fi
 
 	ip link set $STA up 2>/dev/null
@@ -1284,6 +1392,14 @@ run_setup() {
 
 	scan_networks
 
+	# Back already (the DHCP client wifi.start's give-up left running got its
+	# address while this scanned): no setup network at all.
+	if [ "$FROM_GIVEUP" = yes ] && back_on_saved; then
+		log "the Echo is back on its saved network; the setup network is not raised"
+		ring "play $SETUP_OK_ANIM 4"
+		return 3
+	fi
+
 	if ! start_ap; then
 		stop_ap
 		ring "play $SETUP_ERR_ANIM 4"
@@ -1299,6 +1415,7 @@ run_setup() {
 	echo "$_up" > "$RUNDIR/window_start"
 	echo "$MAX_WINDOW" > "$RUNDIR/window_max"
 	echo $((_up + WINDOW)) > "$RUNDIR/deadline"
+	_dl0=$((_up + WINDOW))
 
 	# Again, now that scanning and raising the AP have taken their time: a
 	# settings start an earlier session left in flight has finished by now.
@@ -1319,18 +1436,34 @@ run_setup() {
 	earcon setup_mode
 	log "portal listening on http://$ADDR/ - window ${WINDOW}s, up to ${MAX_WINDOW}s while in use"
 
-	# Wait for a submission or for the window to close.
+	# Wait for a submission or for the window to close - or, in a session the
+	# give-up asked for, for the Echo to be back on its saved network while
+	# nobody uses the setup network.
+	_back=0
 	while [ ! -f "$RUNDIR/submitted" ]; do
 		_now=$(cut -d. -f1 /proc/uptime)
 		_dl=$(cat "$RUNDIR/deadline" 2>/dev/null)
 		case "$_dl" in ""|*[!0-9]*) _dl=0 ;; esac
 		[ "$_now" -ge "$_dl" ] && break
+		if [ "$FROM_GIVEUP" = yes ] && [ "$JOIN_TRIED" = no ] &&
+			! setup_in_use && sta_ok; then
+			_back=$((_back + 1))
+			[ $_back -ge $BACK_POLLS ] && break
+		else
+			_back=0
+		fi
 		sleep 2
 	done
 
 	ring "stop $SETUP_ANIM"
 
 	if [ ! -f "$RUNDIR/submitted" ]; then
+		if [ $_back -ge $BACK_POLLS ]; then
+			log "the Echo is back on its saved network and no phone has used the setup network; closing it early"
+			stop_ap
+			ring "play $SETUP_OK_ANIM 4"
+			return 3
+		fi
 		log "setup window expired with no submission"
 		stop_ap
 		return 2
@@ -1441,6 +1574,24 @@ run)
 		rm -f "$TRIAL" && sync
 		log "removed the marker of a network setup saved and no start has tried"
 	fi
+	# Asked for by wifi.start's give-up a moment ago (GIVEUP_MARK). Taken by
+	# this session whatever it says, so a later one (the button) does not
+	# inherit it. After the restore above, so CONF is the saved network.
+	_gu=$(cat "$GIVEUP_MARK" 2>/dev/null)
+	rm -f "$GIVEUP_MARK"
+	case "$_gu" in
+	""|*[!0-9]*) ;;
+	*)
+		_gn=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+		case "$_gn" in ""|*[!0-9]*) _gn=0 ;; esac
+		if [ "$EARLY_CLOSE" = yes ] && [ "$_gn" -ge "$_gu" ] &&
+			[ $((_gn - _gu)) -le $GIVEUP_FRESH ] &&
+			grep -q '^network=' "$CONF" 2>/dev/null &&
+			owner_ok && ! default_account_live; then
+			FROM_GIVEUP=yes
+			log "opened by the Wi-Fi start's give-up: the setup network closes early if the Echo gets back on its saved network while no phone uses it"
+		fi ;;
+	esac
 	# A new session starts with every app box clear; see below.
 	rm -f "$RUNDIR/packages.last"
 	# Fresh, so the pause below sees a password changed since boot.
@@ -1456,6 +1607,11 @@ run)
 		[ $rc -eq 0 ] && exit 0
 		if [ $rc -eq 2 ]; then
 			log "no submission; back on the saved network. The button set to Enter setup mode, or a restart, reopens setup (USB networking at 172.16.42.1 only if it was turned on under Connected devices, USB)"
+			rejoin_saved
+			exit 0
+		fi
+		if [ $rc -eq 3 ]; then
+			log "no submission needed: the Echo is back on its saved network. The button set to Enter setup mode reopens setup"
 			rejoin_saved
 			exit 0
 		fi

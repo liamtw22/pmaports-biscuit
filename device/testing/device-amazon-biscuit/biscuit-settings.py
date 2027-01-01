@@ -52,6 +52,7 @@ import time
 import importlib.util
 import ipaddress
 import json
+import re
 import biscuit_ring_config as ring_config
 import biscuit_services as services
 import biscuit_system as system
@@ -65,6 +66,7 @@ STOCK_UPLOAD_MAX = 2 << 20
 # file is capped above; this caps them all together.
 STOCK_STAGING_MAX = 16 << 20
 import os
+import signal
 import socket
 import socketserver
 import subprocess
@@ -109,6 +111,92 @@ def _durable_replace(tmp, dest):
         pass
     finally:
         os.close(fd)
+
+
+def _write_atomic(path, text, mode=0o644):
+    """Write TEXT to PATH whole or not at all: a temporary file beside it,
+    created with MODE (never wider, not even for a moment), written and
+    flushed to disk, then renamed over PATH, with the rename made durable
+    (_durable_replace). The directory is made if it is missing."""
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, ".%s.%s.tmp" % (os.path.basename(path), secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode)
+    try:
+        try:
+            os.fchmod(fd, mode)       # whatever the umask
+        except (AttributeError, OSError):
+            pass
+        with os.fdopen(fd, "wb") as f:
+            fd = None
+            f.write(text.encode("utf-8"))
+            f.flush()
+            os.fsync(f.fileno())
+        _durable_replace(tmp, path)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _durable_unlink(path):
+    """os.unlink, then the directory synced so the removal survives a power
+    cut (best effort, as _durable_replace). FileNotFoundError when there was
+    nothing to remove."""
+    os.unlink(path)
+    try:
+        fd = os.open(os.path.dirname(os.fspath(path)) or ".", os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _read_line(path, limit=300):
+    """The first line of a small file (at most LIMIT bytes read), without
+    its line end, or None when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(limit)
+    except OSError:
+        return None
+    return raw.split(b"\n", 1)[0].decode("utf-8", "replace")
+
+
+def _run_fixed(argv, timeout, cap=1 << 20):
+    """Run a fixed command - a constant of this file, nothing from a request
+    in it - with stdin and stderr closed, for at most TIMEOUT seconds.
+    (returncode, stdout bytes, at most CAP kept: the cap bounds what is
+    kept, not what is read); returncode None when the time
+    ran out. In a session of its own, so the end of the time ends the whole
+    process group: a child that kept stdout open would otherwise hold the
+    read past the limit. OSError when it cannot be started at all."""
+    proc = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        out, _err = proc.communicate(timeout=timeout)
+        return proc.returncode, out[:cap]
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (AttributeError, OSError):
+            proc.kill()
+        try:
+            out, _err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            # Something outside the group still holds the pipe.
+            out = b""
+            if proc.stdout:
+                proc.stdout.close()
+        return None, out[:cap]
 
 
 def _log(fmt, *args):
@@ -716,6 +804,7 @@ SOUND_ACTIVITIES = [
     ("start_listening",    "Listening started",     "Voice assistant"),
     ("stt_text",           "Finished speaking",     "Voice assistant"),
     ("thinking",           "Thinking",              "Voice assistant"),
+    ("pipeline_ended",     "Run ended without a reply", "Voice assistant"),
     ("pipeline_error",     "Error",                 "Voice assistant"),
     ("timer_ringing",      "Timer ringing",         "Voice assistant"),
 
@@ -1548,6 +1637,206 @@ def wifi_change_notice():
     return {"change": change, "restart_needed": needed}
 
 
+# ---------------------------------------------------------------------------
+# The Wi-Fi antenna (A-1): biscuit-antenna, by its fixed verbs only
+#
+# The helper selects the switch in front of the radio - Antenna A, Antenna B,
+# or neither, as in v1.0 - and keeps the choice. "try" selects a choice for
+# 90 s, and a watcher of the helper's own (in a session of its own, so it
+# outlives this server) goes back to the saved choice then unless "keep" came
+# first; "revert" goes back at once; "set" saves and selects. A request names
+# an action and a choice, which are only looked up in ANTENNA_VERBS: the
+# command is the table's. The helper refuses a trial while a Wi-Fi change
+# runs or waits; the page refuses "set" then too. "set auto" selects Antenna A
+# and lets biscuit-antenna-auto change to the clearly stronger one.
+# ---------------------------------------------------------------------------
+ANTENNA_HELPER = "/usr/libexec/biscuit-antenna"
+# The helper ends every call within 20 s by itself; this is the backstop.
+ANTENNA_TIMEOUT = 30
+ANTENNA_VERBS = {
+    ("try", "a"): ("try", "a"), ("try", "b"): ("try", "b"), ("try", "off"): ("try", "off"),
+    ("set", "a"): ("set", "a"), ("set", "b"): ("set", "b"), ("set", "off"): ("set", "off"),
+    ("set", "auto"): ("set", "auto"),
+    ("keep", None): ("keep",), ("revert", None): ("revert",),
+}
+# What the page takes from "biscuit-antenna status", and nothing else.
+ANTENNA_WORDS = {
+    "setting": ("a", "b", "off", "auto"), "setting_file": ("none", "empty", "ok", "unknown"),
+    "applied": ("a", "b", "off", "none"), "holder": ("running", "ended", "none"),
+    "held": ("yes", "no", "unknown"), "trial": ("none", "a", "b", "off"),
+    "trial_previous": ("a", "b", "off", "auto"), "tools": ("ok", "missing"),
+    "auto": ("none", "watching", "checking", "confirming", "stopped", "ended"),
+    "auto_result": ("none", "changed", "undone", "no_gain", "lost", "in_use", "failed"),
+}
+ANTENNA_NUMBERS = ("applied_at", "trial_left", "boot_count", "boot_limit", "auto_ago")
+# wifi_change_refusal(plain=True)'s codes for a Wi-Fi change that runs or
+# waits: the helper refuses a trial on the same marks.
+ANTENNA_WIFI_BUSY = ("busy", "trial", "setup", "change_pending", "restart_needed")
+_antenna_lock = threading.Lock()
+
+
+def antenna_state():
+    """The switch as the helper's status reads it: {"available": False}
+    without the helper, else its known keys with known values."""
+    if not os.path.isfile(ANTENNA_HELPER):
+        return {"available": False}
+    try:
+        rc, out = _run_fixed((ANTENNA_HELPER, "status"), ANTENNA_TIMEOUT, 16 << 10)
+    except OSError:
+        return {"available": False}
+    if rc != 0:
+        return {"available": True, "error": "The antenna's state could not be read."}
+    st = {"available": True}
+    for line in out.decode("utf-8", "replace").split("\n"):
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        if key in ANTENNA_WORDS:
+            if value in ANTENNA_WORDS[key]:
+                st[key] = value
+        elif key in ANTENNA_NUMBERS:
+            if re.fullmatch(r"[0-9]{1,9}", value):
+                st[key] = int(value)
+        elif key == "last":
+            st[key] = value[:200]
+    return st
+
+
+def antenna_wifi_busy():
+    """Why a "set" must wait for a Wi-Fi change, or None."""
+    try:
+        why = netcfg.wifi_change_refusal(plain=True)
+    except Exception as err:          # noqa: BLE001 - the helper still decides
+        _LOGGER.warning("the Wi-Fi change state could not be read (%s)", type(err).__name__)
+        return None
+    if isinstance(why, dict) and why.get("code") in ANTENNA_WIFI_BUSY:
+        return str(why.get("message") or "A Wi-Fi change is running or waiting.")
+    return None
+
+
+def antenna_line(out):
+    """The helper's one line, without its "antenna: " lead."""
+    line = out.decode("utf-8", "replace").split("\n", 1)[0].strip()[:200]
+    return line[len("antenna: "):] if line.startswith("antenna: ") else line
+
+
+# ---------------------------------------------------------------------------
+# The hardware report (L-1): biscuit-hwreport, for an issue
+#
+# The tool prints named fields only, scrubbed of addresses and serial-shaped
+# text (see its header), and always exits 0. The page shows its stdout as
+# text to read and copy; nothing of the request reaches the command.
+# ---------------------------------------------------------------------------
+HWREPORT_CMD = ("/usr/bin/biscuit-hwreport",)
+HWREPORT_TIMEOUT = 30
+HWREPORT_MAX = 1 << 20
+_hwreport_lock = threading.Lock()
+
+# ---------------------------------------------------------------------------
+# The voice assistant's encrypted connection (N-1, the page's part)
+#
+# The key Home Assistant needs for this Echo's ESPHome API, as upstream Linux
+# Voice Assistant writes one: 32 random bytes, base64, one line, mode 0600,
+# written atomically (this server runs as root, so the file is root's). Off
+# by default: no file. The key is shown once, in the answer to "create"
+# (behind the sign-in, never logged; every answer carries Cache-Control:
+# no-store), and nothing shows it again: a lost key is replaced by "remove"
+# and "create". The require flag has the voice assistant refuse a
+# connection without the key. The voice service restarts through
+# biscuit_services' fixed action to read them. A network reset (and erasing
+# everything) removes both (biscuit-reset.conf).
+# ---------------------------------------------------------------------------
+ENCRYPTION_KEY_FILE = "/opt/persist/encryption.key"
+ENCRYPTION_REQUIRE_FILE = "/opt/persist/voice-require-encryption"
+_encryption_lock = threading.Lock()
+
+
+def encryption_state():
+    """Whether there is a key and whether it is required. Never the key."""
+    return {"key": os.path.isfile(ENCRYPTION_KEY_FILE),
+            "require": os.path.lexists(ENCRYPTION_REQUIRE_FILE)}
+
+
+def new_encryption_key():
+    """32 random bytes, base64 (44 characters), as upstream's own key file."""
+    return base64.b64encode(os.urandom(32)).decode("ascii")
+
+
+def restart_voice():
+    """biscuit_services' fixed restart of the voice assistant; False when it
+    is not running (or the restart could not be asked for), and it reads the
+    files at its next start instead."""
+    try:
+        return bool(services.restart_voice())
+    except (ValueError, OSError) as err:
+        _LOGGER.warning("the voice assistant could not be restarted: %s", err)
+        return False
+
+
+def encryption_answer(message, restarting, **extra):
+    then = (" The voice assistant restarts to use it." if restarting
+            else " The voice assistant uses it when it next starts.")
+    return dict(extra, ok=True, encryption=encryption_state(), restarting=restarting,
+                message=message + then)
+
+
+def encryption_action(body):
+    """POST /api/encryption: (status, answer). Under one lock, so two
+    requests cannot both find no key and both write one."""
+    action = body.get("action") if isinstance(body, dict) else None
+    if not isinstance(action, str) or action not in ("create", "require", "remove"):
+        return 400, {"error": "unknown action"}
+    confirmed = body.get("confirm") is True
+    with _encryption_lock:
+        st = encryption_state()
+        if action == "create":
+            if st["key"]:
+                return 409, {"error": "This Echo has a key already. Remove it first to make a new one."}
+            key = new_encryption_key()
+            try:
+                _write_atomic(ENCRYPTION_KEY_FILE, key + "\n", 0o600)
+            except OSError as err:
+                _LOGGER.warning("the encryption key could not be saved (%s)", type(err).__name__)
+                return 500, {"error": "The key could not be saved."}
+            return 200, encryption_answer("Key created.", restart_voice(), key=key)
+        if action == "require":
+            on = body.get("on")
+            if not isinstance(on, bool):
+                return 400, {"error": "on must be true or false"}
+            if on and not confirmed:
+                return 400, {"error": "Requiring encryption needs confirm: true."}
+            if on and not st["key"]:
+                return 409, {"error": "Create a key first."}
+            if on == st["require"]:
+                return 200, dict(ok=True, encryption=st, restarting=False, message="Nothing changed.")
+            try:
+                if on:
+                    _write_atomic(ENCRYPTION_REQUIRE_FILE, "1\n", 0o644)
+                else:
+                    _durable_unlink(ENCRYPTION_REQUIRE_FILE)
+            except OSError as err:
+                _LOGGER.warning("the require flag could not be changed (%s)", type(err).__name__)
+                return 500, {"error": "The setting could not be saved."}
+            return 200, encryption_answer("Encryption required." if on else
+                                          "Encryption no longer required.", restart_voice())
+        # remove
+        if not confirmed:
+            return 400, {"error": "Removing the key needs confirm: true."}
+        if not st["key"] and not st["require"]:
+            return 200, dict(ok=True, encryption=st, restarting=False, message="No key was set.")
+        try:
+            # The flag first: never a flag without its key.
+            for path in (ENCRYPTION_REQUIRE_FILE, ENCRYPTION_KEY_FILE):
+                try:
+                    _durable_unlink(path)
+                except FileNotFoundError:
+                    pass
+        except OSError as err:
+            _LOGGER.warning("the encryption key could not be removed (%s)", type(err).__name__)
+            return 500, {"error": "The key could not be removed."}
+        return 200, encryption_answer("Key removed; encryption is off.", restart_voice())
+
+
 BTPROXY_CONF = "/opt/persist/btproxy.env"
 BTPROXY_STATE = "/run/biscuit-btproxy/state"
 
@@ -1557,10 +1846,15 @@ BTPROXY_STATE = "/run/biscuit-btproxy/state"
 # throughput, so these are presented as how much airtime you are prepared to
 # give away. Values are (scan_secs, idle_secs).
 BTPROXY_CADENCES = [
-    ("light", "Light", 10, 110),
+    # Not slower than this: biscuit-btproxy.py caps the gap between scans at
+    # BTPROXY_MAX_IDLE_SECS, inside Home Assistant's 90 s scanner watchdog.
+    ("light", "Light (every 80 s)", 10, 70),
     ("balanced", "Balanced", 10, 50),
     ("responsive", "Responsive", 15, 25),
 ]
+# biscuit-btproxy.py's MAX_IDLE_SECS: it loads a longer gap as this one, so
+# an old btproxy.env with Light's former 110 s runs, and reads here, as Light.
+BTPROXY_MAX_IDLE_SECS = 70
 
 
 def _read_kv(path):
@@ -1586,7 +1880,7 @@ def btproxy_state():
     cfg = _read_kv(BTPROXY_CONF)
     run = _read_kv(BTPROXY_STATE)
     scan = int(run.get("scan_secs") or cfg.get("scan_secs") or 10)
-    idle = int(run.get("idle_secs") or cfg.get("idle_secs") or 50)
+    idle = min(int(run.get("idle_secs") or cfg.get("idle_secs") or 50), BTPROXY_MAX_IDLE_SECS)
     cadence = "custom"
     for key, _label, sc, idl in BTPROXY_CADENCES:
         if sc == scan and idl == idle:
@@ -1632,6 +1926,12 @@ def set_btproxy(enabled=None, cadence=None, active=None):
                 cur["scan_secs"] = str(sc)
                 cur["idle_secs"] = str(idl)
                 break
+    # Written as the proxy loads it, so the wait below compares like with like.
+    try:
+        if int(cur.get("idle_secs") or 50) > BTPROXY_MAX_IDLE_SECS:
+            cur["idle_secs"] = str(BTPROXY_MAX_IDLE_SECS)
+    except ValueError:
+        pass
     body = [
         "BTPROXY_ENABLED=" + (cur.get("enabled") or "0"),
         "BTPROXY_SCAN_SECS=" + (cur.get("scan_secs") or "10"),
@@ -1885,6 +2185,126 @@ def inventory_state(fresh=False):
     return dict(inv, job=services.JOB)
 
 
+# apk prints one line per package as it goes, "(3/12) Upgrading name (a -> b)",
+# even with --no-progress, and biscuit-pkgjob.sh sends it to *.out in its run
+# directory. The last such line - or the triggers that follow the packages - is
+# how far a running job has got. apk pads the first number to the width of the
+# second, "(  9/170) Upgrading ...", so the count may start with spaces. Read
+# without them, every step with fewer digits than the total had no count.
+_APK_STEP = re.compile(r"^\(\s*(\d+)/(\d+)\)\s+(\w+)\s+(\S+)")
+
+
+# Before a job's first apk call has written anything - or while it is still
+# deciding what to do - there is nothing to count yet.
+_STARTING = {"phase": "start", "done": None, "total": None, "text": "Starting"}
+
+_APK_PROGRESS = re.compile(r"^(\d+)/(\d+)\s+(\w+)")
+
+
+def _apk_progress():
+    """apk's own progress (biscuit-pkgjob.sh PROGRESS), as (percent, phase) of
+    the apk call running now, or None."""
+    try:
+        path = os.path.join(netcfg.PKG_RUNDIR, "progress")
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 512))
+            lines = f.read().decode("ascii", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        m = _APK_PROGRESS.match(line.strip())
+        if m and int(m.group(2)) > 0:
+            return min(100, 100 * int(m.group(1)) // int(m.group(2))), m.group(3)
+    return None
+
+
+def job_progress(since=0):
+    """How far a running package job has got, from apk's own output, or None."""
+    p = _job_progress(since)
+    ap = _apk_progress()
+    if p is not None and ap is not None and p["phase"] != "triggers":
+        pct, phase = ap
+        word = {"download": "Downloading", "install": "Installing"}.get(phase, phase.capitalize())
+        p["percent"] = pct
+        if p["phase"] != "packages" or not p.get("total") or p.get("unit") == "source":
+            p["text"] = word
+            p["phase"] = "packages"
+            p["done"] = p["total"] = None
+    return p
+
+
+def _job_progress(since=0):
+    try:
+        outs = [os.path.join(netcfg.PKG_RUNDIR, n) for n in os.listdir(netcfg.PKG_RUNDIR)
+                if n.endswith(".out")]
+        path = max(outs, key=os.path.getmtime)
+        if os.path.getmtime(path) < since - 5:
+            return None
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 8192))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except (OSError, ValueError):
+        return None
+    if os.path.basename(path) == "update.out":
+        # The package lists: apk update prints a line ending in "[<url>]" as
+        # each source is loaded (apk-tools 2 also "fetch <url>" before it), and
+        # "OK: ..." once it has them all.
+        if any(line.startswith("OK:") for line in lines):
+            return {"phase": "check", "done": None, "total": None,
+                    "text": "Comparing the installed versions"}
+        fetched = [m.group(1) for m in (re.search(r"\[(https?://[^\]]+)\]$", line.strip())
+                                        for line in lines) if m]
+        try:
+            with open("/etc/apk/repositories") as f:
+                total = sum(1 for r in f if r.strip() and not r.lstrip().startswith("#"))
+        except OSError:
+            total = 0
+        if not fetched or not total:
+            return {"phase": "check", "done": None, "total": None, "text": "Checking for updates"}
+        host = urllib.parse.urlparse(fetched[-1]).hostname or fetched[-1]
+        return {"phase": "packages", "done": min(len(fetched), total), "total": total,
+                "text": "Loaded %s" % host, "unit": "source"}
+    step = None
+    for line in reversed(lines):
+        line = line.strip()
+        if line.startswith("Executing ") and line.endswith(".trigger"):
+            return {"phase": "triggers", "done": None, "total": None,
+                    "text": "Finishing: rebuilding the start-up files"}
+        m = _APK_STEP.match(line)
+        if m:
+            step = m
+            break
+    if not step:
+        return {"phase": "fetch", "done": None, "total": None, "text": "Downloading the package list"}
+    done, total = int(step.group(1)), int(step.group(2))
+    return {"phase": "packages", "done": done, "total": total,
+            "text": "%s %s" % (step.group(3), step.group(4))}
+
+
+def job_phase(job):
+    """The phase= word of the status file `job` was read from: "wait" while a
+    system update waits to try its downloads again (biscuit-pkgjob.sh
+    update_system), otherwise empty. Read here because netcfg's reader keeps
+    only the keys it knows; taken only from the same file, by the record's id
+    (inode and modification time, as netcfg builds it), so a status written
+    since is not read as this one's."""
+    try:
+        with open(netcfg.PKG_STATUS, encoding="utf-8", errors="replace") as f:
+            st = os.fstat(f.fileno())
+            text = f.read(65536)
+    except (OSError, TypeError):
+        return ""
+    if not job or job.get("id") != "%d-%d" % (st.st_ino, st.st_mtime_ns):
+        return ""
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key.strip() == "phase":
+            return value.strip()
+    return ""
+
+
 def updates_state():
     """The Updates page: what is installed, the last check, and any job.
 
@@ -1894,10 +2314,188 @@ def updates_state():
     u = system.updates()
     job = netcfg.package_job()
     u["job"] = job if job and job.get("action") in system.JOB_ACTIONS else None
+    # Installing or putting back the boot image runs no apk: its boot.out is
+    # the newest output then, and read as apk's it said "Downloading the
+    # package list". Those jobs show their own title and no bar.
+    if u["job"] and u["job"]["state"] == "running" and \
+            u["job"].get("action") not in ("boot", "bootrollback"):
+        if job_phase(u["job"]) == "wait":
+            # Between two runs of an update whose downloads did not all
+            # arrive: the message says when it tries again. Its output is
+            # older than that status, so it would read as "Starting".
+            u["job"]["progress"] = None
+        else:
+            u["job"]["progress"] = job_progress(u["job"].get("time") or 0) or _STARTING
     run = running_job()
     u["app_job"] = _with_labels(run) if run and run.get("action") in ("add", "del") else None
+    if u["app_job"]:
+        u["app_job"]["progress"] = job_progress(u["app_job"].get("time") or 0) or _STARTING
     u["now"] = int(time.time())
     return u
+
+
+# ---------------------------------------------------------------------------
+# Music Assistant: the player's stream choice (N-2) and its server (N-3)
+#
+# biscuit-sendspin.initd reads the choice when the player starts: the first
+# line of audio-format, one of three words, mono with no file or anything
+# else. A SENDSPIN_AUDIO_FORMAT set by hand in its conf.d file wins over the
+# file, and the page says so. A change is saved, then the player restarts
+# through biscuit_services' fixed action, never a command built here.
+#
+# The server: a typed address in server-url.manual replaces the player's own
+# search at its start; without it the player finds one over mDNS. The start
+# publishes the address it connects to under /run. "Find servers" runs the
+# player's own finder in --list mode, which listens for 6 s, in a thread of
+# its own under a 10 s limit; the page asks for the result.
+# ---------------------------------------------------------------------------
+SENDSPIN_FORMAT_FILE = "/opt/persist/sendspin/audio-format"
+SENDSPIN_CONF = "/etc/conf.d/biscuit-sendspin"
+SENDSPIN_FORMATS = ("mono", "stereo", "player")
+SENDSPIN_MANUAL_FILE = "/opt/persist/sendspin/server-url.manual"
+SENDSPIN_IN_USE_FILE = "/run/biscuit-sendspin/server-url"
+SENDSPIN_LIST_CMD = ("/usr/bin/biscuit-sendspin-server", "--list")
+SENDSPIN_LIST_TIMEOUT = 10
+SENDSPIN_LIST_MAX = 20
+# ws://HOST:PORT/PATH. The pattern of spec 3.11 and the player's own start
+# check (_sendspin_url_ok in biscuit-sendspin.initd) together, and where they
+# differ the stricter: a port of 1 to 65535 with no leading zero, 255
+# characters at most, ASCII letters, digits, dots, dashes and underscores in
+# the host, those and slashes in the path. fullmatch: "$" would let a line
+# end through.
+SENDSPIN_URL = re.compile(r"ws://[A-Za-z0-9._-]+:([0-9]{1,5})/[A-Za-z0-9._/-]*")
+SENDSPIN_URL_MAX = 255
+
+
+def sendspin_url_problem(url):
+    """None for an address the player takes; otherwise why not, in the
+    words the page shows."""
+    if not isinstance(url, str) or not url:
+        return "Type the address."
+    if len(url) > SENDSPIN_URL_MAX:
+        return "The address is too long: the player takes at most %d characters." % SENDSPIN_URL_MAX
+    m = SENDSPIN_URL.fullmatch(url)
+    if not m:
+        return ("Type it as ws://HOST:PORT/PATH, for example ws://homeassistant.local:8927/sendspin: "
+                "lower-case ws://, a host and a path of letters, digits, dots, dashes and "
+                "underscores, and no spaces.")
+    port = m.group(1)
+    if not 1 <= int(port) <= 65535:
+        return "The port must be 1 to 65535."
+    if port.startswith("0"):
+        return "The port cannot start with 0: the player would not take it."
+    return None
+
+
+_find = {"state": "idle", "servers": [], "unusable": 0, "at": None}
+_find_lock = threading.Lock()
+
+
+def parse_server_list(raw):
+    """biscuit-sendspin-server --list's output: one server per line, NAME, a
+    tab, URL. Split on the line feed alone - the finder removes it from names,
+    and a U+2028 left in a name must not start a line of its own. A URL the
+    player would not take is counted, not offered."""
+    servers, unusable = [], 0
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        name, tab, url = line.partition("\t")
+        if not tab:
+            continue
+        if sendspin_url_problem(url) is not None:
+            unusable += 1
+            continue
+        if len(servers) < SENDSPIN_LIST_MAX:
+            servers.append({"name": name[:100], "url": url})
+    return servers, unusable
+
+
+def _find_servers():
+    """The search's thread. "done" with what answered (exit 1: nothing did),
+    "timeout", "failed", or "missing" when the finder is not installed."""
+    servers, unusable = [], 0
+    try:
+        rc, out = _run_fixed(SENDSPIN_LIST_CMD, SENDSPIN_LIST_TIMEOUT, cap=64 << 10)
+    except OSError:
+        state = "missing"
+    else:
+        if rc is None:
+            state = "timeout"
+        elif rc in (0, 1):
+            state = "done"
+            if rc == 0:
+                servers, unusable = parse_server_list(out)
+        else:
+            state = "failed"
+    with _find_lock:
+        _find.update(state=state, servers=servers, unusable=unusable, at=int(time.time()))
+
+
+def start_find():
+    """Start a search unless one runs; the search as it stands."""
+    with _find_lock:
+        if _find["state"] != "running":
+            _find.update(state="running", servers=[], unusable=0, at=int(time.time()))
+            threading.Thread(target=_find_servers, daemon=True).start()
+        return dict(_find)
+
+
+def music_format():
+    """(word, how): the choice as the player's start reads it, and whether
+    the file is there ("none"), holds one of the words ("ok") or something
+    else ("unknown", which the player also reads as mono)."""
+    line = _read_line(SENDSPIN_FORMAT_FILE)
+    if line is None:
+        return "mono", "none"
+    if line in SENDSPIN_FORMATS:
+        return line, "ok"
+    return "mono", "unknown"
+
+
+def music_format_hand_set():
+    """A SENDSPIN_AUDIO_FORMAT line in the player's conf.d file, which the
+    player then uses instead of the page's choice."""
+    try:
+        with open(SENDSPIN_CONF, encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+    except OSError:
+        return False
+    return re.search(r"^[ \t]*(?:export[ \t]+)?SENDSPIN_AUDIO_FORMAT=", text, re.M) is not None
+
+
+def music_state():
+    """The Music Assistant group's settings, from small files only: the
+    stream, the address the player connected to at its last start, the
+    typed one, and the last search."""
+    fmt, how = music_format()
+    in_use = _read_line(SENDSPIN_IN_USE_FILE) or ""
+    typed = _read_line(SENDSPIN_MANUAL_FILE)
+    with _find_lock:
+        find = dict(_find)
+    return {"format": fmt, "format_file": how, "format_hand_set": music_format_hand_set(),
+            "in_use": in_use if sendspin_url_problem(in_use) is None else "",
+            "typed": typed if typed is not None and sendspin_url_problem(typed) is None else "",
+            # A file there that the player ignores, and so searches.
+            "typed_bad": typed is not None and sendspin_url_problem(typed) is not None,
+            "find": find}
+
+
+def restart_player():
+    """biscuit_services' fixed restart of the player, which then reads what
+    was just saved; False when it is not running (or the restart could not
+    be asked for), and it reads it at its next start instead."""
+    try:
+        return bool(services.restart_player())
+    except (ValueError, OSError) as err:
+        _LOGGER.warning("the music player could not be restarted: %s", err)
+        return False
+
+
+def music_saved(what):
+    """The answer to a saved change of the player's settings."""
+    restarting = restart_player()
+    tail = (" The player restarts to use it: music stops for a few seconds." if restarting
+            else " The player uses it when it next starts.")
+    return dict(music_state(), ok=True, restarting=restarting, message=what + tail)
 
 
 def ha_state():
@@ -1911,10 +2509,12 @@ def ha_state():
         "ip": netcfg.wifi_status().get("ip", ""),
         "voice": {"installed": names.get("voice", {}).get("installed", False),
                   "running": bool(voice.get("running")),
-                  "peers": conns["voice_peers"], "port": conns["voice_port"]},
+                  "peers": conns["voice_peers"], "port": conns["voice_port"],
+                  "encryption": encryption_state()},
         "sendspin": {"installed": names.get("sendspin", {}).get("installed", False),
                      "running": bool(music.get("running")),
-                     "servers": conns["music_servers"]},
+                     "servers": conns["music_servers"],
+                     "music": music_state()},
         "btproxy": btproxy_state(),
         # An app chosen at setup and not installed yet is not the same as one
         # nobody asked for, and the page says which.
@@ -1951,6 +2551,7 @@ def about_state():
     conns = system.connections()
     info["version"] = upd["version"]
     info["update_available"] = upd["target"]
+    info["update_name"] = upd["target_name"]
     info["checked_at"] = upd["checked_at"]
     info["reboot_required"] = upd["reboot_required"]
     info["apps_installed"] = [a["id"] for a in cat["apps"] if a["installed"]]
@@ -2361,13 +2962,44 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # Whether the request being answered was signed in: set by _authed() only,
+    # and cleared as each request is read (parse_request), because one HTTP/1.1
+    # connection carries many requests and this handler serves them all.
+    _signed_in = False
+
+    def parse_request(self):
+        self._signed_in = False
+        return super().parse_request()
+
     def _json(self, code, obj):
         # Every answer names the public release this Echo runs, so the page
         # can call its build "v1.0" wherever it shows it, whichever endpoint
         # it came from. One small file read.
         if code == 200 and isinstance(obj, dict) and "_release" not in obj:
             obj = dict(obj, _release=system.release())
+        # And, to a signed-in request only, whether an update waits, for the
+        # line under every page's header (finding S6: never to /seal, a
+        # refusal, or anything else a request that has not signed in can get).
+        if code == 200 and isinstance(obj, dict) and self._signed_in and "_update" not in obj:
+            notice = self._update_notice()
+            if notice is not None:
+                obj = dict(obj, _update=notice)
         self._send(code, json.dumps(obj))
+
+    def _update_notice(self):
+        """system.update_notice(), or None when it fails or gives something
+        that is not a dict JSON can carry: the answer it would ride on matters
+        more than the line, so it goes out without it."""
+        try:
+            notice = system.update_notice()
+            if not isinstance(notice, dict):
+                raise TypeError("not a dict but %s" % type(notice).__name__)
+            json.dumps(notice)
+            return notice
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("update notice left out: %s: %s", type(err).__name__,
+                            " ".join(str(err).split()))
+            return None
 
     def _client(self):
         return self.client_address[0] if self.client_address else "?"
@@ -2401,6 +3033,7 @@ class Handler(BaseHTTPRequestHandler):
                             "password is live and this is not the USB link",
                             user, self._client())
             return False
+        self._signed_in = True
         return True
 
     def _redirect(self, where):
@@ -2419,6 +3052,45 @@ class Handler(BaseHTTPRequestHandler):
             self._redirect("/login")
         else:
             self._send(401, json.dumps({"error": "not authenticated"}))
+
+    def _drop_body(self):
+        """Read and drop a request body of at most 64 KiB before a refusal.
+
+        A refusal written while the client is still sending reaches it as a
+        reset (WinError 10053 on Windows), not as the answer. Threads are
+        per request but sockets have no timeout, so the read gets 3 s in all;
+        a bad, negative or larger length, or a slow sender, reads no more
+        and closes the connection after the answer."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = -1
+        if n == 0:
+            return
+        if n < 0 or n > 65536:
+            self.close_connection = True
+            return
+        sock = self.connection
+        old = sock.gettimeout()
+        end = time.monotonic() + 3
+        try:
+            left = n
+            while left:
+                room = end - time.monotonic()
+                if room <= 0:
+                    raise OSError("body too slow")
+                sock.settimeout(room)
+                chunk = self.rfile.read1(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+        except OSError:
+            self.close_connection = True
+        finally:
+            try:
+                sock.settimeout(old)
+            except OSError:
+                pass
 
     def _body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -2487,6 +3159,10 @@ class Handler(BaseHTTPRequestHandler):
             # known and offers a Scan button.
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._json(200, wifi_state(scan=q.get("scan", ["0"])[0] == "1"))
+        elif path == "/api/antenna":
+            # Polled while a trial lasts. The helper's status requests
+            # nothing of the switch.
+            self._json(200, antenna_state())
         elif path == "/api/wifi/change":
             # Polled while a change of network runs: its step, then its
             # outcome. Asks nothing of the radio.
@@ -2518,6 +3194,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, updates_state())
         elif path == "/api/homeassistant":
             self._json(200, ha_state())
+        elif path == "/api/music":
+            self._json(200, music_state())
         elif path == "/api/inventory":
             self._json(200, inventory_state())
         elif path == "/api/datetime":
@@ -2562,6 +3240,10 @@ class Handler(BaseHTTPRequestHandler):
             addr = self._client()
             if throttled(addr):
                 _LOGGER.warning("login throttled for %s", addr)
+                # The body is read before the refusal, as for a signed-out
+                # request: left unread on a kept-open connection it would be
+                # taken for the next request.
+                self._drop_body()
                 return self._json(429, {"error":
                                         "too many attempts; wait a few minutes"})
             try:
@@ -2609,6 +3291,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error": "incorrect username or password"})
 
         if not self._authed():
+            self._drop_body()
             self._deny()
             return
 
@@ -2931,6 +3614,58 @@ class Handler(BaseHTTPRequestHandler):
                               dict(wifi_state(), ok=ok,
                                    **({"message": msg} if ok else {"error": msg})))
 
+        if path == "/api/encryption":
+            # The answer to "create" is the only one that carries the key;
+            # _send marks every answer no-store, and the request log has the
+            # request line only.
+            return self._json(*encryption_action(body))
+
+        if path == "/api/hwreport":
+            # The body is not read: the command is the constant. One run at
+            # a time; the text itself is never logged.
+            if not _hwreport_lock.acquire(blocking=False):
+                return self._json(409, {"error": "The hardware report is already running."})
+            try:
+                rc, out = _run_fixed(HWREPORT_CMD, HWREPORT_TIMEOUT, HWREPORT_MAX)
+            except OSError:
+                return self._json(404, {"error": "This Echo has no hardware report tool."})
+            finally:
+                _hwreport_lock.release()
+            if rc is None:
+                return self._json(504, {"error": "The hardware report did not finish within %d s."
+                                                 % HWREPORT_TIMEOUT})
+            if rc != 0:
+                return self._json(500, {"error": "The hardware report failed (status %d)." % rc})
+            return self._send(200, out, "text/plain; charset=utf-8")
+
+        if path == "/api/antenna":
+            action = body.get("action") if isinstance(body, dict) else None
+            choice = body.get("choice") if action in ("try", "set") else None
+            verb = None
+            if isinstance(action, str) and (choice is None or isinstance(choice, str)):
+                verb = ANTENNA_VERBS.get((action, choice))
+            if verb is None:
+                return self._json(400, {"error": "unknown antenna action"})
+            if action == "set":
+                why = antenna_wifi_busy()
+                if why:
+                    return self._json(409, {"error": why})
+            if not _antenna_lock.acquire(blocking=False):
+                return self._json(409, {"error": "Another antenna change is still running."})
+            try:
+                rc, out = _run_fixed((ANTENNA_HELPER,) + verb, ANTENNA_TIMEOUT, 4096)
+            except OSError:
+                return self._json(404, {"error": "This Echo has no antenna switch helper."})
+            finally:
+                _antenna_lock.release()
+            line = antenna_line(out)
+            if rc == 0:
+                return self._json(200, dict(antenna_state(), ok=True, message=line))
+            if rc is None:
+                return self._json(504, {"error": "The antenna helper did not answer in time."})
+            # 1: not done, 3: refused; the helper's line says which and why.
+            return self._json(409, {"error": "Antenna: " + (line or "the helper failed (status %d)" % rc)})
+
         if path == "/api/bluetooth":
             action = str(body.get("action", ""))
             mac = str(body.get("mac", ""))
@@ -3052,6 +3787,45 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200 if ok else 400,
                               dict(apps_state(), ok=ok,
                                    **({"message": msg} if ok else {"error": msg})))
+
+        if path == "/api/music":
+            # The player's settings: fixed words, or nothing is written.
+            action = body.get("action") if isinstance(body, dict) else None
+            if action == "format":
+                word = body.get("format")
+                if not isinstance(word, str) or word not in SENDSPIN_FORMATS:
+                    return self._json(400, {"error": "Choose mono, stereo or the player's own choice."})
+                try:
+                    _write_atomic(SENDSPIN_FORMAT_FILE, word + "\n")
+                except OSError as err:
+                    return self._json(500, {"error": "The choice could not be saved (%s)."
+                                                     % (err.strerror or type(err).__name__)})
+                return self._json(200, music_saved("Stream saved."))
+            if action == "address":
+                url = body.get("url")
+                why = sendspin_url_problem(url)
+                if why:
+                    return self._json(400, {"error": why})
+                try:
+                    _write_atomic(SENDSPIN_MANUAL_FILE, url + "\n")
+                except OSError as err:
+                    return self._json(500, {"error": "The address could not be saved (%s)."
+                                                     % (err.strerror or type(err).__name__)})
+                return self._json(200, music_saved("Address saved."))
+            if action == "clear":
+                try:
+                    _durable_unlink(SENDSPIN_MANUAL_FILE)
+                except FileNotFoundError:
+                    return self._json(200, dict(music_state(), ok=True, restarting=False,
+                                                message="No address was typed."))
+                except OSError as err:
+                    return self._json(500, {"error": "The address could not be removed (%s)."
+                                                     % (err.strerror or type(err).__name__)})
+                return self._json(200, music_saved("Typed address removed: the player searches "
+                                                   "the network again."))
+            if action == "find":
+                return self._json(200, dict(music_state(), ok=True, find=start_find()))
+            return self._json(400, {"error": "unknown action"})
 
         if path == "/api/datetime":
             try:
@@ -3479,7 +4253,15 @@ button:disabled { opacity:.6; cursor:default; }
         padding-top:.7rem; margin-top:.1rem; text-align:center; }
 
 </style>
-<form id="f">
+<!-- method, action, name and type are what password managers (Bitwarden on
+     Android especially) recognise a sign-in form by; the script below still
+     sends it, sealed, and the browser never posts it as a plain form. Two
+     things make sure of that. The inline onsubmit refuses the plain post
+     until the script below replaces it, so a script that stops before then
+     posts nothing. With scripts off that attribute does not run either, so
+     the form is not shown at all and a line says why. -->
+<noscript><style>#f{display:none}</style><p>This page needs JavaScript.</p></noscript>
+<form id="f" method="post" action="/login" onsubmit="return false">
   <div class="mark">
     <svg width="40" height="40" viewBox="0 0 16 16" fill="none" stroke="currentColor"
          stroke-width="1.3" aria-hidden="true">
@@ -3488,10 +4270,12 @@ button:disabled { opacity:.6; cursor:default; }
   </div>
   <h1>Echo settings</h1>
   <p class="sub">Sign in with the username and password you set up on this device.</p>
-  <label>Username <input id="u" autocomplete="username" autocapitalize="none"
-                         autocorrect="off" spellcheck="false" autofocus required></label>
-  <label>Password <input id="p" type="password" autocomplete="current-password" required></label>
-  <button id="go">Sign in</button>
+  <label>Username <input id="u" name="username" type="text" autocomplete="username"
+                         autocapitalize="none" autocorrect="off" spellcheck="false"
+                         autofocus required></label>
+  <label>Password <input id="p" name="password" type="password"
+                         autocomplete="current-password" required></label>
+  <button id="go" type="submit">Sign in</button>
   <div id="msg" role="alert"></div>
   <div class="warn" id="note">Your password is encrypted in this browser before it
     is sent. The rest of this page is plain HTTP on your local network.</div>
@@ -3793,6 +4577,19 @@ details.fold > p.help { font-size:.85rem; color:var(--dim); margin:.55rem .15rem
 .row .sub a, .group > p.help a, .dlg p a { color:var(--accent); }
 .notice { border-left:3px solid var(--warn); }
 .notice.accent { border-left-color:var(--accent); }
+/* A release's notes (notesHtml): text from the web, as headings, lists and
+   paragraphs in a card. */
+.notes { padding:.3rem 1rem .7rem; line-height:1.5; overflow-wrap:anywhere; }
+.notes h3 { margin:.8rem 0 .3rem; font-size:1rem; }
+.notes ul { margin:.35rem 0; padding-left:1.25rem; }
+.notes li { margin:.3rem 0; }
+.notes p { margin:.5rem 0; }
+.notes code { font-family:ui-monospace, monospace; font-size:.9em; }
+/* The line under the header that says an update waits (showUpdateBar). */
+#updbar { display:block; padding:.6rem 1rem; text-align:center; text-decoration:none; font-size:.9rem;
+          color:var(--accent); background:color-mix(in srgb, var(--accent) 14%, transparent); }
+#updbar.warn { color:var(--fg); background:color-mix(in srgb, var(--warn) 30%, transparent); }
+#updbar[hidden] { display:none; }
 
 /* --- choices, Android's list preference -------------------------------- */
 .row .cur { color:var(--accent); font-size:.88rem; margin-top:.05rem; }
@@ -3846,6 +4643,12 @@ details.fold > p.help { font-size:.85rem; color:var(--dim); margin:.55rem .15rem
 .search input:focus { outline:none; }
 .dlg .dtext { margin:0 0 .9rem; font-size:.88rem; color:var(--dim); }
 .dlg .dtext ul { margin:.4rem 0 .6rem; padding-left:1.2rem; color:var(--fg); }
+.copybox textarea { display:block; width:100%; box-sizing:border-box; min-height:5.5rem; resize:vertical;
+  font:.76rem/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; color:var(--fg); background:var(--bg);
+  border:1px solid var(--line); border-radius:8px; padding:.5rem .6rem; overflow:auto; }
+.copybox textarea:focus { outline:2px solid var(--accent); outline-offset:-1px; }
+.copybox .cbacts { display:flex; gap:.5rem; margin:.5rem 0 0; }
+.copybox .cbnote { margin:.4rem 0 .8rem; font-size:.83rem; color:var(--dim); min-height:1.1em; }
 .optfilter { margin:0 0 .6rem; }
 a.btn { text-decoration:none; color:var(--fg); }
 .btn.flat { background:none; border-color:transparent; padding:.42rem .55rem; }
@@ -3875,6 +4678,7 @@ button:focus-visible, a:focus-visible, summary:focus-visible,
   <h1 id="title" tabindex="-1">Settings</h1>
   <div class="right" id="hdracts"></div>
 </header>
+<a id="updbar" href="#/updates" hidden></a>
 <main id="view"><div class="skeleton">Loading…</div></main>
 <div id="toast" role="status" aria-live="polite"></div>
 <div id="scrim" hidden></div>
@@ -3992,6 +4796,16 @@ async function api(path, body, how) {
   try { data = await r.json(); } catch (e) { /* a 500 with no body */ }
   if (!r.ok) throw new Error(data.error || ("Request failed (" + r.status + ")"));
   if (data && data._release) RELEASE = data._release;
+  // The offered update and its release, from the two answers that name it.
+  if (!body && data && path === "/api/updates") TARGET = { build: data.target || "", name: data.target_name || "" };
+  if (!body && data && path === "/api/about") TARGET = { build: data.update_available || "", name: data.update_name || "" };
+  // And from the notice every signed-in answer carries, for the line under
+  // the header.
+  if (data && data._update) {
+    NOTICE = data._update;
+    TARGET = { build: NOTICE.target || "", name: NOTICE.name || "" };
+    showUpdateBar();
+  }
   return data;
 }
 
@@ -4531,6 +5345,59 @@ function confirmDialog(title, text, okLabel, destructive) {
     .then((r) => r !== null);
 }
 
+/* A read-only box of text with "Select all" and "Copy". The page is plain
+   HTTP, where navigator.clipboard does not exist: Copy selects the box and
+   asks the browser to copy the selection, inside the click itself, and where
+   the browser will not, says to copy it by hand. */
+function copyBox(value, rows) {
+  const wrap = el('<div class="copybox"></div>');
+  const ta = el('<textarea readonly wrap="off" rows="' + (rows || 10) + '" spellcheck="false" ' +
+                'autocapitalize="none" autocorrect="off" aria-label="Text to copy"></textarea>');
+  ta.value = value;
+  const note = el('<p class="cbnote" role="status"></p>');
+  const selectAll = () => {
+    ta.focus();
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+  };
+  const acts = el('<div class="cbacts"></div>');
+  acts.appendChild(btn("Select all", { cls: "small", onclick: () => { selectAll(); note.textContent = ""; } }));
+  acts.appendChild(btn("Copy", { cls: "small suggested", onclick: () => {
+    selectAll();
+    let copied = false;
+    try { copied = document.execCommand("copy"); } catch (e) { copied = false; }
+    note.textContent = copied ? "Copied." : "Select the text and copy it yourself.";
+  } }));
+  wrap.appendChild(ta);
+  wrap.appendChild(acts);
+  wrap.appendChild(note);
+  return wrap;
+}
+
+/* Text to read and copy, in a dialog of its own with Done. Resolves when it
+   is closed. */
+function textModal(opts) {
+  return new Promise((resolve) => {
+    const d = el('<div class="dlg"></div>');
+    d.appendChild(el("<h3>" + esc(opts.title) + "</h3>"));
+    if (opts.text) d.appendChild(el('<div class="dtext">' + opts.text + "</div>"));
+    d.appendChild(copyBox(opts.value, opts.rows));
+    const acts = el('<div class="acts"></div>');
+    let shut = null, closed = false;
+    const done = () => {
+      if (closed) return;
+      closed = true;
+      shut();
+      resolve();
+    };
+    const ok = btn("Done", { cls: "suggested", onclick: done });
+    acts.appendChild(ok);
+    d.appendChild(acts);
+    shut = openModal(d, done);
+    ok.focus();
+  });
+}
+
 /* A collapsible section. Advanced settings and long lists stay out of the way
    until someone asks for them, and the heading looks like every other group's
    so a folded section does not read as a different kind of thing. */
@@ -4559,9 +5426,16 @@ function linkRow(opts) {
 function ago(epoch, now) {
   const s = Math.max(0, Math.round((now || Date.now() / 1000) - epoch));
   if (s < 60) return "just now";
-  if (s < 3600) return Math.round(s / 60) + (s < 120 ? " minute ago" : " minutes ago");
-  if (s < 86400) return Math.round(s / 3600) + (s < 7200 ? " hour ago" : " hours ago");
-  return Math.round(s / 86400) + (s < 172800 ? " day ago" : " days ago");
+  // The word follows the number that is shown, which is rounded: 90 s is
+  // "2 minutes", 5400 s is "2 hours" (it read "2 hour ago" when the word was
+  // chosen from the seconds). The unit changes where the rounded number reaches
+  // the next one, so there is no "60 minutes ago" or "24 hours ago".
+  const said = (n, unit) => n + " " + unit + (n === 1 ? "" : "s") + " ago";
+  const minutes = Math.round(s / 60);
+  if (minutes < 60) return said(minutes, "minute");
+  const hours = Math.round(s / 3600);
+  if (hours < 24) return said(hours, "hour");
+  return said(Math.round(s / 86400), "day");
 }
 
 /* The public release this Echo runs, {name: "v1.0", build: "6-r295"}, as
@@ -4569,13 +5443,54 @@ function ago(epoch, now) {
    before v1.0. */
 let RELEASE = { name: "", build: "" };
 
-/* How a build is named everywhere a person sees it: the build this Echo runs
-   by its release ("6-r295" -> "v1.0"), any other by its number ("6-r296" ->
-   "r296") - an update's release name is not known until it is installed. */
+/* The update the last check found, {build: "6-r353", name: "v1.1"}: its
+   build, and the release the feed said it is ("" when it named none). api()
+   keeps the latest from /api/updates. */
+let TARGET = { build: "", name: "" };
+
+/* How a build is named everywhere a person sees it: the build this Echo runs,
+   and the update the feed offers, by their releases ("6-r295" -> "v1.0", a
+   fork's "v1.5-jr" -> "v1.5"); any other by its number ("6-r296" -> "r296").
+   Two builds of one release are told apart by their numbers: "v1.1 (r352)"
+   and "v1.1 (r353)", as Home Assistant names them too. */
 const rel = (v) => {
-  if (v && RELEASE.name && v === RELEASE.build) return RELEASE.name;
-  const m = /-r(\d+)$/.exec(v || ""); return m ? "r" + m[1] : (v || "");
+  const num = (b) => { const m = /-r(\d+)$/.exec(b || ""); return m ? "r" + m[1] : (b || ""); };
+  const short = (n) => String(n || "").replace(/-[a-z]+$/, "");
+  const mine = RELEASE.build ? short(RELEASE.name) : "";
+  const offered = TARGET.build ? short(TARGET.name) : "";
+  const same = !!mine && mine === offered && RELEASE.build !== TARGET.build;
+  const name = v && v === RELEASE.build ? mine : v && v === TARGET.build ? offered : "";
+  return !name ? num(v) : same ? name + " (" + num(v) + ")" : name;
 };
+
+/* The line under the header that says an update waits, on every page but the
+   two that say it in rows of their own, the home page and Updates. NOTICE is
+   what every signed-in answer carries (_update, see update_notice on the
+   server; api() keeps the latest); UPDBAR_HERE is set by render(). */
+let NOTICE = null;
+let UPDBAR_HERE = false;
+
+/* The most pressing of what the home page lists, in its words, and whether it
+   is a warning. Restarting is the danger, so what says not to comes first. */
+function updateBarText(n) {
+  if (!n) return ["", false];
+  if (n.unsafe) return ["Do not restart yet", true];
+  if (n.damaged) return ["A boot partition may be damaged: do not restart", true];
+  if (n.boot_new) return ["Install the new boot image", false];
+  if (n.restart) return ["Restart to finish updating", false];
+  if (n.target) return ["Update available: " + rel(n.target), false];
+  if (n.kernel) return ["Kernel update available", false];
+  return ["", false];
+}
+
+function showUpdateBar() {
+  const bar = $("updbar");
+  if (!bar) return;
+  const [text, warn] = updateBarText(NOTICE);
+  bar.textContent = text;
+  bar.classList.toggle("warn", warn);
+  bar.hidden = !text || !UPDBAR_HERE;
+}
 
 /* "A", "A and B", "A, B and C". */
 function andList(items) {
@@ -4712,8 +5627,12 @@ let PAGE_TIMERS = [];    // a page's own polls, all cleared whenever the route c
  * and only when the signature actually differs - so an idle page is quiet and a
  * page being used is left alone.
  */
-function pollPage(fetcher, signature, everyMs) {
-  let last = null;
+function pollPage(fetcher, signature, everyMs, rendered) {
+  // What the page was drawn from, when the caller passes it. Without it the
+  // first poll only takes a reading to compare the next one with - and whatever
+  // changed in between is never drawn: a job that ended in those seconds left
+  // the page on its last step, "Comparing the installed versions", for good.
+  let last = rendered === undefined ? null : signature(rendered);
   // The route this poll belongs to. render() clears PAGE_TIMER before awaiting
   // the next page, but a slow page that loses the navigation race still gets to
   // run its pollPage afterwards - so the interval also checks for itself, and
@@ -4775,6 +5694,9 @@ async function render() {
   PAGE_TIMERS.forEach(clearInterval);
   PAGE_TIMERS = [];
 
+  // The home page and Updates say what waits in rows of their own.
+  UPDBAR_HERE = page !== PAGES[""] && page !== PAGES["updates"];
+  showUpdateBar();
   $("back").hidden = route === "";
   // Back goes to the page's PARENT, always - Android's Up, not the browser's
   // back. It used to fall back to history for pages without a parent, and two
@@ -4945,6 +5867,161 @@ function reloadSoon(ms) {
 </script>
 <script>
 "use strict";
+
+
+/* ===================================================================== *
+ * Antenna (a group of the Wi-Fi page)
+ * ===================================================================== */
+/* The switch in front of the Wi-Fi radio, through /api/antenna (the helper
+   biscuit-antenna, by its fixed verbs). Antenna A is selected at once, and so
+   is Automatic, which begins with it. Antenna B and "not selected" are tried
+   first: the helper goes back by itself after 90 seconds unless Keep is
+   pressed, so a choice that cuts the page off undoes itself. */
+const ANTENNA_CHOICES = [
+  { value: "auto", label: "Automatic (recommended)" },
+  { value: "a", label: "Antenna A" },
+  { value: "b", label: "Antenna B" },
+  { value: "off", label: "Not selected (as in version 1.0)" },
+];
+const ANTENNA_SHORT = { a: "Antenna A", b: "Antenna B", auto: "Automatic", off: "no antenna selected" };
+const ANTENNA_TRIAL_S = 90;
+
+/* The switch's state for the Wi-Fi page, or null: an Echo without the helper,
+   or an answer that failed, shows no group. */
+function antennaState() {
+  return api("/api/antenna").catch(() => null);
+}
+
+/* One action; true when the helper did it. The error is the helper's line. */
+async function antennaSend(body, done) {
+  try {
+    await api("/api/antenna", body);
+    if (done) toast(done);
+    return true;
+  } catch (e) {
+    toast(e.message, true);
+    return false;
+  }
+}
+
+async function antennaChoose(val, s, ant) {
+  if (val === ant.setting) return;
+  s.disabled = true;
+  if (val === "a") {
+    await antennaSend({ action: "set", choice: "a" }, "Antenna A selected.");
+    reload();
+    return;
+  }
+  if (val === "auto") {
+    await antennaSend({ action: "set", choice: "auto" }, "Automatic, beginning with Antenna A.");
+    reload();
+    return;
+  }
+  const back = ANTENNA_SHORT[ant.setting] || ANTENNA_SHORT.a;
+  const go = await confirmDialog(val === "off" ? "Try with no antenna selected?" : "Try " + ANTENNA_SHORT[val] + "?",
+    "The Wi-Fi signal changes at once, and this page may stop answering. The Echo goes back to " +
+    esc(back) + " by itself after " + ANTENNA_TRIAL_S + " seconds unless you press Keep." +
+    "<br><br>If the page stops answering, wait two minutes and open it again.", "Try");
+  if (go) {
+    await antennaSend({ action: "try", choice: val },
+      (val === "off" ? "Trying with no antenna selected." : "Trying " + ANTENNA_SHORT[val] + ".") +
+      " Press Keep within " + ANTENNA_TRIAL_S + " seconds to keep it.");
+  }
+  reload();
+}
+
+/* How long ago, in words, for the automatic choice's last comparison. */
+function antennaAgo(sec) {
+  const n = Number(sec) || 0;
+  if (n < 90) return "a minute ago";
+  if (n < 5400) return Math.round(n / 60) + " minutes ago";
+  if (n < 129600) return Math.round(n / 3600) + " hours ago";
+  return Math.round(n / 86400) + " days ago";
+}
+
+/* What the automatic choice did last; % is when. */
+const ANTENNA_AUTO_DID = {
+  changed: "Changed to it %, because its signal was stronger.",
+  undone: "Changed % and went back, because the gain did not last.",
+  no_gain: "Compared both %: no clear gain.",
+  lost: "Went back %, because the other antenna lost the Wi-Fi.",
+};
+
+/* What the row says under the choice: why the switch is not as saved, when
+   it is not. */
+function antennaNow(ant) {
+  if (ant.tools === "missing") {
+    return "The switch's tools are not on this Echo, so the antenna is left as it was found.";
+  }
+  if (ant.applied === ant.setting) return "Which of the Echo's two Wi-Fi antennas the radio uses.";
+  const now = ant.applied && ant.applied !== "none" && ANTENNA_SHORT[ant.applied]
+    ? "In use now: " + esc(ANTENNA_SHORT[ant.applied]) + "." : "Not selected now.";
+  if (ant.setting === "auto" && (ant.applied === "a" || ant.applied === "b")) {
+    if (ant.auto === "stopped") {
+      return now + " It no longer compares the two, because Antenna B lost the Wi-Fi three times. " +
+             "To start again, choose Antenna A and then Automatic.";
+    }
+    if (ant.auto === "ended" || ant.auto === "none") {
+      return now + " It is not comparing the two. Restart the Echo, or choose Antenna A and then Automatic.";
+    }
+    if (ant.auto === "checking") return "Comparing the two antennas now.";
+    const did = ANTENNA_AUTO_DID[ant.auto_result];
+    return now + (did && ant.auto_ago !== undefined ? " " + did.replace("%", antennaAgo(ant.auto_ago)) : "");
+  }
+  const last = String(ant.last || "").replace(/^antenna: /, "");
+  return now + (last ? " The switch said: " + esc(last) + "." : "");
+}
+
+/* The Wi-Fi page's "Antenna" group: the choice, or while a trial lives, Keep
+   and Undo with the time left. The page is polled during a trial, so the
+   helper's own revert at the deadline shows. */
+function antennaGroup(ant) {
+  if (!ant || !ant.available) return null;
+  const help = "Automatic uses Antenna A and changes to B when that signal is clearly stronger. It compares " +
+               "them only when the signal is weak and the Echo is not in use. Antenna B and Not selected are " +
+               "tried for " + ANTENNA_TRIAL_S + " seconds first. If the page cannot be reached on the new " +
+               "antenna, the Echo goes back by itself.";
+  if (ant.error) {
+    return group("Antenna", boxed([row({ icon: "info", title: "Antenna", sub: esc(ant.error) })]), help);
+  }
+  const trial = ant.trial && ant.trial !== "none" ? ant.trial : null;
+  if (!trial) {
+    return group("Antenna", boxed([row({
+      icon: "wifi", title: "Antenna", sub: antennaNow(ant),
+      end: selectEl(ANTENNA_CHOICES, ant.setting || "auto", (val, s) => antennaChoose(val, s, ant),
+                    ant.tools === "missing"),
+    })]), help);
+  }
+  let left = Math.max(0, Number(ant.trial_left) || 0);
+  const prev = ANTENNA_SHORT[ant.trial_previous] || "the saved choice";
+  const r = row({
+    icon: "wifi", title: trial === "off" ? "Trying with no antenna selected" : "Trying " + ANTENNA_SHORT[trial],
+    badge: "On trial", badgeKind: "warn",
+    sub: "Goes back to " + esc(prev) + ' in <span class="ant-left">' + left + "</span> s unless you keep it.",
+    end: [
+      btn("Keep", { cls: "small suggested", onclick: async (b) => {
+        b.disabled = true;
+        await antennaSend({ action: "keep" }, (trial === "off" ? "No antenna selected" : ANTENNA_SHORT[trial]) +
+                          ": kept.");
+        reload();
+      } }),
+      btn("Undo", { cls: "small", onclick: async (b) => {
+        b.disabled = true;
+        await antennaSend({ action: "revert" }, "Back to " + prev + ".");
+        reload();
+      } }),
+    ],
+  });
+  const span = r.querySelector(".ant-left");
+  const id = setInterval(() => {
+    left = Math.max(0, left - 1);
+    if (span) span.textContent = String(left);
+    if (!left) clearInterval(id);
+  }, 1000);
+  PAGE_TIMERS.push(id);
+  pollPage(() => api("/api/antenna"), (a) => JSON.stringify([a.trial, a.setting]), 3000);
+  return group("Antenna", boxed([r]), help);
+}
 
 
 /* ===================================================================== *
@@ -5330,7 +6407,7 @@ function wifiChangeGroup(ch, s) {
 PAGES["wifi"] = async function () {
   const scan = window.__wifiScan;
   window.__wifiScan = false;
-  const st = await api("/api/wifi" + (scan ? "?scan=1" : ""));
+  const [st, ant] = await Promise.all([api("/api/wifi" + (scan ? "?scan=1" : "")), antennaState()]);
   const s = st.status;
   const ch = st.change || {};
   const changeBox = wifiChangeGroup(ch, s);
@@ -5339,7 +6416,7 @@ PAGES["wifi"] = async function () {
     return { title: "Wi-Fi",
              body: [changeBox, statusPage("wifi", "Wi-Fi is not running",
                "wpa_supplicant is not up on this device, so there is nothing to " +
-               "configure. The USB connection still works.")] };
+               "configure. The USB connection still works."), antennaGroup(ant)] };
   }
 
   const scanBtn = scanButton("wifi", true);
@@ -5380,6 +6457,8 @@ PAGES["wifi"] = async function () {
             } }) }),
     ])));
   }
+
+  blocks.push(antennaGroup(ant));
 
   // --- what is on the air ---
   const current = (s.associated || s.connected) ? s.ssid : null;
@@ -5701,6 +6780,199 @@ PAGES["name"] = async function () {
  * each is actually connected - read from the connections themselves, so
  * "connected" means a live connection rather than a setting.
  * ===================================================================== */
+// The music player's stream (N-2). Saved, then the player restarts to use
+// it; a SENDSPIN_AUDIO_FORMAT set by hand in its conf.d file wins.
+const MUSIC_FORMATS = [
+  { value: "mono", label: "Mono (recommended)" },
+  { value: "stereo", label: "Stereo" },
+  { value: "player", label: "The player's own choice" },
+];
+// What a change of the player's settings re-renders the page for (not a
+// search in progress, which the page follows itself).
+function musicSignature(mu) {
+  return mu ? [mu.format, mu.format_hand_set, mu.in_use, mu.typed, mu.typed_bad] : null;
+}
+
+// The player's server (N-3). Without a typed address it finds Music
+// Assistant over mDNS at each start; a typed one replaces that search.
+// "Find servers" lists what answers in a few seconds, and nothing is saved
+// until one is chosen. The server checks every address it is sent.
+function musicServerRow(m, mu) {
+  const mono = (u) => '<span class="mono">' + esc(u) + "</span>";
+  const bits = [];
+  if (m.running && mu.in_use) bits.push("In use: " + mono(mu.in_use) + ".");
+  if (mu.typed) bits.push("Typed by hand: " + mono(mu.typed) + ".");
+  else if (mu.typed_bad) bits.push("The typed address is not one the player takes, so it searches the network instead.");
+  else bits.push("None typed: the player finds Music Assistant on the network at each start.");
+  return row({ title: "Server address", sub: bits.join(" "), onclick: () => musicServerMenu(mu) });
+}
+
+async function musicServerMenu(mu) {
+  const what = await actionSheet("Music Assistant server",
+    "Without a typed address the player finds Music Assistant on the network by itself at each start.", [
+      { label: "Find servers", sub: "What answers on the network within a few seconds", value: "find" },
+      { label: "Type an address", sub: "ws://HOST:PORT/PATH", value: "type" },
+      (mu.typed || mu.typed_bad) ? { label: "Clear", sub: "Remove the typed address: the player searches again",
+                                     value: "clear", destructive: true } : null,
+    ]);
+  if (what === "find") await musicFind();
+  else if (what === "type") await musicType(mu.typed || mu.in_use || "");
+  else if (what === "clear") await musicClear();
+}
+
+async function musicSaveAddress(url) {
+  try {
+    const r = await api("/api/music", { action: "address", url: url });
+    toast(r.message);
+  } catch (e) { toast(e.message, true); }
+  reload();
+}
+
+async function musicFind() {
+  toast("Looking for Music Assistant servers. This takes a few seconds.");
+  let f = null;
+  try {
+    f = (await api("/api/music", { action: "find" })).find;
+    const until = Date.now() + 15000;
+    while (f && f.state === "running" && Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 1000));
+      f = (await api("/api/music")).find;
+    }
+  } catch (e) { toast(e.message, true); return; }
+  if (!f || f.state === "running" || f.state === "timeout") {
+    toast("The search took too long. Try again.", true); return;
+  }
+  if (f.state === "missing") { toast("This player has no server finder. Type the address instead.", true); return; }
+  if (f.state !== "done") { toast("The search did not work. Try again.", true); return; }
+  const servers = f.servers || [];
+  const more = f.unusable ? " " + f.unusable + " more answered with an address the player cannot take." : "";
+  if (!servers.length) { toast("No Music Assistant server answered." + more, true); return; }
+  const url = await actionSheet("Choose a server",
+    "The player then connects to it at each start, without searching." + esc(more),
+    servers.map((x) => ({ label: x.name || x.url, sub: x.url, value: x.url })));
+  if (url) await musicSaveAddress(url);
+}
+
+async function musicType(current) {
+  let ans = null;
+  const r = await dialog({
+    title: "Type the server's address",
+    text: "As <b>ws://HOST:PORT/PATH</b>, for example ws://homeassistant.local:8927/sendspin. The player " +
+          "then connects to it at each start, without searching.",
+    okLabel: "Save",
+    fields: [{ name: "url", label: "Address", value: current,
+               placeholder: "ws://homeassistant.local:8927/sendspin" }],
+    onsubmit: async (v) => {
+      ans = await api("/api/music", { action: "address", url: v.url.trim() });
+    },
+  });
+  if (r && ans) toast(ans.message);
+  if (r) reload();
+}
+
+async function musicClear() {
+  if (!await confirmDialog("Clear the typed address?",
+        "The player searches the network for Music Assistant again. It restarts to do so, and music " +
+        "stops for a few seconds.", "Clear", true)) return;
+  try {
+    const r = await api("/api/music", { action: "clear" });
+    toast(r.message);
+  } catch (e) { toast(e.message, true); }
+  reload();
+}
+function musicFormatRow(mu) {
+  return row({ title: "Stream",
+    sub: mu.format_hand_set
+      ? 'Set by hand in <span class="mono">/etc/conf.d/biscuit-sendspin</span>, which wins over the ' +
+        "choice here."
+      : "Mono suits the Echo's one speaker. The headphone jack and a Bluetooth speaker then get one channel.",
+    end: selectEl(MUSIC_FORMATS, mu.format || "mono", async (val, s) => {
+      s.disabled = true;
+      try {
+        const r = await api("/api/music", { action: "format", format: val });
+        toast(r.message);
+      } catch (e) { toast(e.message, true); }
+      reload();
+    }) });
+}
+
+/* The voice assistant's encrypted connection (N-1). Off by default. The key
+   is shown once, in the answer to Create key; nothing shows it again. */
+const ENCRYPTION_PLAIN = "This page is plain HTTP, so anyone who can watch your home network's " +
+  "traffic could read the key while it is shown.";
+// What Home Assistant does with an entry, as the voice lane's check found
+// (r350.voice.E.check.md section 4): it asks for a key only when a connection
+// is refused or fails on the key.
+const ENCRYPTION_HA = "With Require off, Home Assistant does not ask an existing entry for the key, " +
+  "and anything on the network can still connect without it. With Require on, connections " +
+  "without the key are refused and Home Assistant asks for the key. After Remove key and " +
+  "Create key, Home Assistant asks for the new key only when Require is on; with it off, it " +
+  "offers to stop using a key. ";
+
+async function encryptionSend(body) {
+  try {
+    return await api("/api/encryption", body);
+  } catch (e) {
+    toast(e.message, true);
+    return null;
+  }
+}
+
+async function encryptionCreate() {
+  const go = await confirmDialog("Create an encryption key?",
+    "The key is shown once: enter it in Home Assistant's ESPHome entry for this Echo. " +
+    "The voice assistant restarts.<br><br>" + ENCRYPTION_PLAIN, "Create key");
+  if (!go) return;
+  const r = await encryptionSend({ action: "create" });
+  if (r && r.key) {
+    await textModal({ title: "Encryption key", value: r.key, rows: 2,
+      text: "Shown this once. Enter it in Home Assistant's ESPHome entry for this Echo. " + esc(r.message) });
+  }
+  reload();
+}
+
+async function encryptionRequire(on, input) {
+  if (on) {
+    const go = await confirmDialog("Require encryption?",
+      "Home Assistant entries set up without the key stop working until they are given it. " +
+      "The voice assistant restarts.", "Require", true);
+    if (!go) { input.checked = false; return; }
+  }
+  const r = await encryptionSend(on ? { action: "require", on: true, confirm: true }
+                                    : { action: "require", on: false });
+  if (r) toast(r.message);
+  reload();
+}
+
+async function encryptionRemove() {
+  const go = await confirmDialog("Remove the key?",
+    "Encryption goes off, and the voice assistant restarts. Home Assistant then offers to remove " +
+    "the key from an entry that has it; an entry without the key keeps working.", "Remove key", true);
+  if (!go) return;
+  const r = await encryptionSend({ action: "remove", confirm: true });
+  if (r) toast(r.message);
+  reload();
+}
+
+function encryptionGroup(enc) {
+  const rows = [];
+  if (!enc.key) {
+    rows.push(row({ icon: "lock", title: "Encryption key", value: "None",
+      sub: "Off: Home Assistant connects without encryption.",
+      end: btn("Create key", { cls: "small", onclick: () => encryptionCreate() }) }));
+  } else {
+    rows.push(row({ icon: "lock", title: "Encryption key", badge: "Set", badgeKind: "ok",
+      sub: "Not shown again. A lost key is replaced with Remove key and Create key.",
+      end: btn("Remove key", { cls: "small destructive", onclick: () => encryptionRemove() }) }));
+    rows.push(row({ title: "Require encryption",
+      sub: enc.require ? "Home Assistant connects only with the key."
+                       : "Off: an entry without the key still connects.",
+      end: switchEl(!!enc.require, (on, input) => encryptionRequire(on, input), false,
+                    "Require encryption") }));
+  }
+  return group("Encrypted connection", boxed(rows), ENCRYPTION_HA + ENCRYPTION_PLAIN);
+}
+
 PAGES["homeassistant"] = async function () {
   const h = await api("/api/homeassistant");
   const v = h.voice || {}, m = h.sendspin || {};
@@ -5751,6 +7023,7 @@ PAGES["homeassistant"] = async function () {
       sub: "Every press and hold reaches Home Assistant as an event, whatever the " +
            "button is set to do.", go: "#/buttons" }));
     blocks.push(group("Voice assistant", boxed(rows)));
+    blocks.push(encryptionGroup(v.encryption || {}));
   }
 
   if (!m.installed) {
@@ -5761,6 +7034,7 @@ PAGES["homeassistant"] = async function () {
     ])));
   } else {
     const on = (m.servers || []).length > 0;
+    const mu = m.music || {};
     blocks.push(group("Music Assistant", boxed([
       row({ icon: "note",
         title: on ? "Connected" : (m.running ? "Waiting for Music Assistant" : "Not running"),
@@ -5769,6 +7043,8 @@ PAGES["homeassistant"] = async function () {
                 : (m.running ? "It is found on the network once Music Assistant's Sendspin " +
                                "provider is on."
                              : "Turn it on on the Apps page.") }),
+      musicServerRow(m, mu),
+      musicFormatRow(mu),
     ])));
   }
 
@@ -5826,8 +7102,10 @@ PAGES["homeassistant"] = async function () {
   }
 
   pollPage(() => api("/api/homeassistant"),
-    (d) => JSON.stringify([d.voice && [d.voice.peers, d.voice.running, d.voice.installed],
+    (d) => JSON.stringify([d.voice && [d.voice.peers, d.voice.running, d.voice.installed,
+                                       d.voice.encryption && [d.voice.encryption.key, d.voice.encryption.require]],
                            d.sendspin && [d.sendspin.servers, d.sendspin.running, d.sendspin.installed],
+                           musicSignature(d.sendspin && d.sendspin.music),
                            d.pending && [d.pending.state, d.pending.waiting, d.pending.packages],
                            d.btproxy && [d.btproxy.enabled, d.btproxy.subscribed,
                                          d.btproxy.cadence, d.btproxy.active,
@@ -7073,7 +8351,7 @@ PAGES["apps"] = async function () {
     pollPage(() => api("/api/apps"), (d) => JSON.stringify([
       d.busy, d.running && [d.running.action, d.running.message], d.job && d.job.id,
       d.pending && [d.pending.state, d.pending.waiting, d.pending.packages, Math.round((d.pending.retry_in || 0) / 300)]]),
-      busy ? 3000 : 15000);
+      busy ? 3000 : 15000, apps);
   }
 
   const counts = {
@@ -7468,6 +8746,7 @@ const SEARCH = [
   ["Join a hidden network", "wifi", "Network & internet › Wi-Fi", "ssid"],
   ["Saved networks", "wifi", "Network & internet › Wi-Fi", "forget"],
   ["IP address", "wifi", "Network & internet › Wi-Fi", "mac address frequency band"],
+  ["Wi-Fi antenna", "wifi", "Network & internet › Wi-Fi", "antenna a b automatic switch radio signal", "Antenna"],
   ["Connected devices", "devices", "", "bluetooth usb"],
   ["Bluetooth", "bluetooth", "Connected devices", "pair phone speaker headphones"],
   ["Pair new device", "bluetooth", "Connected devices › Bluetooth", "pairing mode discoverable", "Pairing mode"],
@@ -7475,6 +8754,8 @@ const SEARCH = [
   ["USB", "usb", "Connected devices", "computer cable rndis network microphone speaker audio gadget charging"],
   ["Home Assistant", "homeassistant", "", "esphome assist voice satellite connection"],
   ["Music Assistant", "homeassistant", "Home Assistant", "sendspin speaker"],
+  ["Music stream", "homeassistant", "Home Assistant › Music Assistant", "mono stereo channels format flac sendspin", "Stream"],
+  ["Music Assistant server", "homeassistant", "Home Assistant › Music Assistant", "address url find servers typed manual ws sendspin", "Server address"],
   ["Bluetooth proxy", "homeassistant", "Home Assistant", "ble sensors bthome xiaomi govee"],
   ["Apps", "apps", "", "packages installed uninstall remove system update"],
   ["Storage", "storage", "", "disk space full cache logs"],
@@ -7521,9 +8802,11 @@ const SEARCH = [
   ["Password sign-in", "security", "Security › SSH", ""],
   ["System", "system", "", ""],
   ["Updates", "updates", "System", "software update upgrade version release"],
-  ["System packages", "updates", "System › Updates", "postmarketos apk upgrade"],
+  ["System updates", "updates", "System › Updates", "postmarketos apk upgrade system packages",
+   "system update"],
   ["Check for updates automatically", "updates", "System › Updates", "daily automatic check", "Check automatically"],
-  ["Kernel and boot image", "updates", "System › Updates", "kernel boot partition initramfs linux"],
+  ["Build, kernel and boot image", "updates", "System › Updates",
+   "kernel boot partition initramfs linux build version put back"],
   ["Date & time", "datetime", "System", "time zone timezone clock ntp chrony"],
   ["Processes", "processes", "System", "running services memory cpu ram"],
   ["Reset options", "reset", "System", "factory reset erase wipe"],
@@ -7536,6 +8819,8 @@ const SEARCH = [
   ["Bluetooth name", "name", "About device", "alias"],
   ["Settings address", "name", "About device", "url port 8080 web page link local"],
   ["Source code", "about", "About device", "github report problem issue"],
+  ["Hardware report", "about", "About device", "issue bug report hardware copy"],
+  ["Encrypted connection", "homeassistant", "Home Assistant › Voice assistant", "encryption key esphome noise require secure", "Encryption key"],
 ];
 
 let SEARCH_EXTRA = null;     // from the inventory, fetched once per page load
@@ -7628,7 +8913,7 @@ PAGES[""] = async function () {
       sub: "The installed kernel is not the one this Echo starts from yet.", go: "#/updates" }));
   } else if (about.reboot_required) {
     notices.push(row({ icon: "download", title: "Restart to finish updating",
-      sub: "The update is installed. A restart puts it into use.", go: "#/updates" }));
+      sub: "The update is installed. A restart puts it into use. Setting up Wi-Fi again before restarting can also restart the Echo, into the new version.", go: "#/updates" }));
   }
   if (about.update_available) {
     notices.push(row({ icon: "download", title: "Update available: " + rel(about.update_available),
@@ -8169,8 +9454,7 @@ PAGES["about"] = async function () {
   blocks.push(group("Device", boxed([
     row({ title: "Model", value: s.model }),
     row({ title: "Operating system", value: s.os }),
-    row({ title: "Device software", value: rel(s.version), sub: '<span class="mono">' + esc(s.device_pkg) + "</span>" }),
-    row({ title: "Kernel", value: s.kernel, sub: '<span class="mono">' + esc(s.kernel_pkg) + "</span>" }),
+    row({ title: "Version", value: rel(s.version), go: "#/updates" }),
     row({ title: "Wi-Fi address", value: (s.wifi || {}).mac || "—" }),
     row({ title: "Up for", value: duration(s.uptime) }),
   ])));
@@ -8186,9 +9470,40 @@ PAGES["about"] = async function () {
       sub: "This device's software, as installed (" + esc(rel(s.version)) + ")", href: links.tree }) : null,
     links.issues ? linkRow({ icon: "info", title: "Report a problem",
       sub: "Opens the issue tracker. Mention " + esc(rel(s.version)) + ".", href: links.issues }) : null,
+    row({ icon: "chart", title: "Hardware report", sub: HWREPORT_NOTE, onclick: () => hwReport() }),
   ]), "This device's software is MIT-licensed. Each app lists its own on its page."));
   return { title: "About device", body: blocks };
 };
+
+/* The hardware report (biscuit-hwreport), to read and paste into an issue.
+   The answer is text, so it is fetched here rather than through api(). */
+const HWREPORT_NOTE = "What this Echo is made of and how it starts and updates, to paste into an issue. " +
+  "It leaves out the serial number, addresses, the Wi-Fi name and the device name. Read it before " +
+  "you post it, and do not post the voice or set-up logs.";
+let HWREPORT_RUNNING = false;
+async function hwReport() {
+  if (HWREPORT_RUNNING) return;
+  HWREPORT_RUNNING = true;
+  toast("Making the hardware report…");
+  let text;
+  try {
+    const r = await fetch("/api/hwreport", { method: "POST", headers: { "Content-Type": "application/json" },
+                                             body: "{}" });
+    if (r.status === 401) { location.href = "/login"; return; }
+    if (!r.ok) {
+      let data = {};
+      try { data = await r.json(); } catch (e) { /* no body */ }
+      throw new Error(data.error || "The hardware report could not be made (" + r.status + ").");
+    }
+    text = await r.text();
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  } finally {
+    HWREPORT_RUNNING = false;
+  }
+  await textModal({ title: "Hardware report", text: HWREPORT_NOTE, value: text, rows: 14 });
+}
 
 /* ===================================================================== *
  * Updates
@@ -8197,6 +9512,105 @@ PAGES["about"] = async function () {
  * packages - postmarketOS's own - update only when asked, with Python held at
  * the minor version the apps' environments were built for.
  * ===================================================================== */
+// A running package job's progress (see job_progress on the server): a bar
+// and "Step 3 of 12: Upgrading name" while apk works through the packages.
+function progressHtml(p) {
+  if (!p) return "";
+  // A bar is always shown: with a value while apk counts, and moving without
+  // one while it checks the package lists or runs its triggers.
+  const bar = (pct) => '<progress max="100"' + (pct == null ? "" : ' value="' + pct + '"') +
+    ' style="width:100%;height:.5rem;accent-color:var(--accent)"></progress><br>';
+  // apk's own percentage when it reports one; otherwise the package count.
+  if (p.percent != null)
+    return bar(p.percent) + esc(p.text) + (p.total ? " (step " + p.done + " of " + p.total + ")" : "") +
+           ": " + p.percent + "%";
+  if (p.phase !== "packages" || !p.total) return bar(null) + esc(p.text);
+  return bar(Math.round(100 * p.done / p.total)) +
+         (p.unit === "source" ? "Source " : "Step ") + p.done + " of " + p.total + ": " + esc(p.text);
+}
+
+// A release's notes, as the package job fetched them (the feed's
+// notes/<release>.md, written from the changelog): headings, lists,
+// paragraphs, bold and code. The feed's signature does not cover them, so the
+// text is escaped before anything else, and the only markup is what is made
+// here; a link keeps its words and loses its address, and an HTML comment
+// (the changelog's drafting notes) is left out.
+function notesHtml(text) {
+  const inline = (s) => esc(s).replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  const out = [];
+  let para = [], items = null;
+  const flush = () => {
+    if (para.length) out.push("<p>" + inline(para.join(" ")) + "</p>");
+    if (items) out.push("<ul>" + items.map((i) => "<li>" + inline(i) + "</li>").join("") + "</ul>");
+    para = []; items = null;
+  };
+  String(text || "").replace(/<!--[\s\S]*?-->/g, "").split(/\r?\n/).forEach((line) => {
+    const t = line.trim();
+    let m;
+    // A blank line ends a paragraph; a list goes on until other text.
+    if (!t) { if (!items) flush(); return; }
+    if ((m = /^#{1,6}\s+(.*)$/.exec(t))) { flush(); out.push("<h3>" + inline(m[1].replace(/\s+#+$/, "")) + "</h3>"); return; }
+    if ((m = /^[-*+]\s+(.*)$/.exec(t))) { if (para.length) flush(); (items = items || []).push(m[1]); return; }
+    // An indented line goes on with the item above it.
+    if (items && /^\s/.test(line)) { items[items.length - 1] += " " + t; return; }
+    if (items) flush();
+    para.push(t);
+  });
+  flush();
+  return out.join("");
+}
+
+// The offered release's notes on the Updates page, in a fold that starts open.
+function whatsNew(u) {
+  const html = notesHtml(u.target_notes);
+  return html ? fold("What's new in " + rel(u.target),
+                     group("", el('<div class="boxed notes">' + html + "</div>")), "", true) : null;
+}
+
+// The Wi-Fi warning of Put back's dialog, shown before anything is written.
+// The boot tool says whether the previous kernel's own modules are on this
+// Echo (rollback.modules_missing, from v1.1): true warns, false needs no
+// warning. When it cannot tell (null, or a status from before v1.1), whether
+// that kernel differs from the installed one decides, as before; unknown
+// counts as possibly different.
+function putBackWarn(back) {
+  const usb = "only USB networking (a network USB mode chosen before the Put back) or a reinstall from TWRP " +
+              "reaches the Echo.";
+  if (!back || back.modules_missing === false) return "";
+  if (back.modules_missing === true)
+    return " <b>The previous kernel's modules are not on this Echo</b>: Wi-Fi will not start after the " +
+           "restart, and then " + usb;
+  const tail = ", whose modules stay: Wi-Fi may not start, and then " + usb;
+  return back.kernel_differs === false ? ""
+    : back.kernel_differs ? " <b>Its kernel is older than the installed one</b>" + tail
+    : " <b>If its kernel is older than the installed one</b>" + tail;
+}
+
+// The lasting row after a Put back: shown while the Put back stands, the
+// start-up files were put back (last_apply.rolled_back.set_restored) and the
+// boot tool does not say the kernel in the slots finds its own modules
+// (rollback.modules_missing true, null or absent; false hides it). It does not
+// read kernel_differs, which is false after a whole Put back.
+function lastingRow(boot, rolledBack) {
+  if (!rolledBack || !boot) return false;
+  const rb = boot.last_apply && boot.last_apply.rolled_back;
+  if (!rb || rb.set_restored !== true) return false;
+  return !(boot.rollback && boot.rollback.modules_missing === false);
+}
+
+// Its last sentence names an action that exists: Install, only while the boot
+// tool says ok and did not refuse it (no install_again). In a status that is
+// not ok (not checked yet after the restart, or a problem) Install may be
+// refused or absent, so the sentence is the one that holds either way: the
+// newer kernel comes with the next update that has one.
+function lastingText(boot) {
+  const refused = !(boot.ok === true && !boot.install_again);
+  return "The previous start-up files are back. The installed kernel's modules stay, so Wi-Fi may not start. " +
+         (refused ? "The newer kernel comes back with the next update that brings one."
+                  : "Install the boot image again when you want the new kernel.");
+}
+
 PAGES["updates"] = async function () {
   const u = await api("/api/updates");
   const job = u.job;
@@ -8208,12 +9622,15 @@ PAGES["updates"] = async function () {
   const boot = u.boot;
   const blocks = [];
   pollPage(() => api("/api/updates"),
-    (d) => JSON.stringify([d.job && d.job.state, d.job && d.job.message, !!d.app_job, d.checked_at, d.target,
-                           d.kernel_available, d.reboot_required, (d.system || []).length, d.auto_check,
+    (d) => JSON.stringify([d.job && d.job.state, d.job && d.job.message, d.job && d.job.progress,
+                           d.app_job && d.app_job.progress, !!d.app_job, d.checked_at, d.target,
+                           d.target_name, (d.target_notes || "").length, d.kernel_available, d.reboot_required, (d.system || []).length, d.auto_check,
                            d.boot_unsafe, d.boot_held, d.boot_damaged,
                            d.boot && [d.boot.differs, d.boot.checked_at, d.boot.rolled_back,
-                                      d.boot.rollback && d.boot.rollback.available]]),
-    busy ? 2500 : 10000);
+                                      d.boot.rollback && d.boot.rollback.available,
+                                      d.boot.install_again,
+                                      d.boot.rollback && d.boot.rollback.modules_missing]]),
+    busy ? 2500 : 10000, u);
 
   const start = async (body, title, text) => {
     if (title && !await confirmDialog(title, text, "Update")) return;
@@ -8245,11 +9662,12 @@ PAGES["updates"] = async function () {
   const top = [];
   if (jobBusy) {
     top.push(row({ icon: "refresh", title: job.message || "Working…", badge: "Working", badgeKind: "accent",
-                   sub: "This can take a few minutes. You can leave this page." }));
+                   sub: progressHtml(job.progress) || "This can take a few minutes. You can leave this page." }));
   } else if (appJob) {
     top.push(row({ icon: "refresh", badge: "Working", badgeKind: "accent", go: "#/apps",
       title: (appJob.action === "add" ? "Installing " : "Removing ") + andList(appJob.labels),
-      sub: "Updates can be checked or installed once this has finished." }));
+      sub: (progressHtml(appJob.progress) ? progressHtml(appJob.progress) + "<br>" : "") +
+           "Updates can be checked or installed once this has finished." }));
   }
   if (!jobBusy && failed) {
     top.push(row({ icon: "info", title: "The last attempt failed", badge: "Failed", badgeKind: "warn", sub: esc(job.message || "") }));
@@ -8277,7 +9695,8 @@ PAGES["updates"] = async function () {
       ? row({ icon: "download", title: "Install the boot image, then restart",
               sub: "The update brought a new kernel or start-up files. They are used once the boot image is installed, below.",
               end: btn("Restart", { cls: "small", onclick: restart }) })
-      : row({ icon: "download", title: "Restart to finish", sub: "Changes are installed. Restarting puts them into use.",
+      : row({ icon: "download", title: "Restart to finish",
+              sub: "Changes are installed. Restarting puts them into use. Setting up Wi-Fi again before restarting can also restart the Echo, into the new version.",
               end: btn("Restart", { cls: "small suggested", onclick: restart }) }));
   }
   if (top.length) blocks.push(group("", boxed(top)));
@@ -8296,29 +9715,58 @@ PAGES["updates"] = async function () {
   // feed did, so the device software is known; the system list may be short.
   const partial = u.check_ok && u.check_why === "partial"
     ? " Some package servers could not be reached, so this list may be incomplete." : "";
-  const ours = [row({ icon: "info", title: "Installed", value: rel(u.version),
-                      sub: "The device software and its apps, which update together." })];
+  // One list, in the words the home page and Home Assistant use: which
+  // version this is, whether there is a newer one, and what to press. The
+  // build, the kernel and the boot image have numbers of their own, which
+  // matter when something needs a decision: they wait in the fold below,
+  // which opens by itself when one does.
+  const sys = u.system || [];
+  const checkNow = () => btn("Check now", { cls: "small", disabled: busy,
+    onclick: () => start({ action: "check" }) });
+  // The build is the number a bug report, a log and the feed use; the release
+  // name alone ("v1.1") does not say which of two builds of it this is.
+  const build = (u.links && u.links.tag) || "";
+  const software = [row({ icon: "info", title: "Version", value: rel(u.version),
+                          sub: (build ? "Build " + esc(build) + ". " : "") +
+                               "The device software and its apps, which update together." })];
   const updateRow = (title) => row({ icon: "download", title, badge: "New", badgeKind: "accent",
+    sub: "Installs in the background; everything keeps working. Restart when it finishes.",
     end: btn("Update", { cls: "small suggested", disabled: busy, onclick: () => start({ action: "update" },
       title.replace(/^.*available: /, "Update to ") + "?",
       "It installs in the background; everything keeps working. Restart when it finishes.") }) });
   if (u.target) {
-    ours.push(updateRow("Update available: " + rel(u.target)));
-    if (u.target_links && u.target_links.release) ours.push(linkRow({ icon: "note", title: "What's new in " + rel(u.target), href: u.target_links.release }));
+    software.push(updateRow("Update available: " + rel(u.target)));
+    // With the release's notes the fold below says what is new; without
+    // them, its release page.
+    if (!u.target_notes && u.target_links && u.target_links.release) software.push(linkRow({ icon: "note", title: "What's new in " + rel(u.target), href: u.target_links.release }));
   } else if (u.kernel_available) {
-    ours.push(updateRow("Kernel update available: " + u.kernel_available));
+    software.push(updateRow("Kernel update available: " + u.kernel_available));
   } else if (u.checked_at && u.check_ok) {
-    ours.push(row({ icon: "check", title: "Up to date", sub: "Checked " + ago(u.checked_at, u.now) + "." }));
+    software.push(row({ icon: "check", title: "Up to date", sub: "Checked " + ago(u.checked_at, u.now) + "." + partial,
+                        end: checkNow() }));
   } else if (u.checked_at) {
-    ours.push(row({ icon: "info", title: "Could not check", sub: couldNot }));
+    software.push(row({ icon: "info", title: "Could not check", sub: couldNot, end: checkNow() }));
   } else {
-    ours.push(row({ icon: "info", title: "Not checked yet",
+    software.push(row({ icon: "info", title: "Not checked yet",
       sub: u.auto_check ? "It checks once a day, starting a few minutes after the Echo starts."
-                        : "This device checks only when you ask." }));
+                        : "This device checks only when you ask.", end: checkNow() }));
   }
-  ours.push(row({ title: "Check for updates", end: btn("Check now", { cls: "small", disabled: busy,
-    onclick: () => start({ action: "check" }) }) }));
-  ours.push(row({ title: "Check automatically",
+  // While an update is offered, checking again stays one press away: the
+  // "Do not restart yet" row above asks for it.
+  if (u.target || u.kernel_available) {
+    software.push(row({ title: "Check for updates", sub: partial.trim(), end: checkNow() }));
+  }
+  if (sys.length) {
+    software.push(row({ icon: "download", title: sys.length + " system update" + (sys.length === 1 ? "" : "s") + " available",
+      sub: "postmarketOS's own packages, from its edge channel. Some updates need a few new packages, which " +
+           "are installed with them; the result says how many of each." + partial,
+      end: btn("Update all", { cls: "small suggested", disabled: busy, onclick: () => guarded({ action: "sysupdate" },
+        "Update " + sys.length + " system packages?",
+        "Installs the newer postmarketOS packages. The apps keep the Python and libraries they were built " +
+        "for, and the boot image is installed with the update. Takes a few minutes; this page says when " +
+        "restarting is safe.", "Update") }) }));
+  }
+  software.push(row({ title: "Check automatically",
     sub: "Once a day. Updates are only ever installed when you ask.",
     end: switchEl(!!u.auto_check, async (on, input) => {
       input.disabled = true;
@@ -8326,14 +9774,28 @@ PAGES["updates"] = async function () {
       catch (e) { toast(e.message, true); }
       reload();
     }) }));
-  if (!u.target && u.links && u.links.release) ours.push(linkRow({ icon: "note", title: "Release notes for " + rel(u.version), href: u.links.release }));
-  blocks.push(group("Device software", boxed(ours)));
+  if (!u.target && u.links && u.links.release) software.push(linkRow({ icon: "note", title: "Release notes for " + rel(u.version), href: u.links.release }));
+  blocks.push(group("", boxed(software),
+    "With the voice assistant connected, Home Assistant lists this Echo under its own Updates too, and " +
+    "can check for a new version from there. Installing is done here, on this page, so a restart never " +
+    "comes as a surprise."));
+  if (u.target && u.target_notes) blocks.push(whatsNew(u));
+  if (sys.length) {
+    blocks.push(fold("System updates · " + sys.length, [group("", boxed(sys.map(([n, from, to]) => row({
+      title: n, sub: esc(from) + " → " + esc(to), go: "#/app/" + encodeURIComponent(n) }))))],
+      "Python is held at its current minor version, because the apps carry environments built for it; " +
+      "a system update that would move it is refused and says so."));
+  }
 
-  // The kernel and initramfs start from the boot partitions, which no
-  // package writes. A kernel update is installed to /boot, and used once the
-  // boot image built from it is installed here.
-  const bootRows = [row({ icon: "info", title: "Kernel", value: u.running_kernel || "—",
-    sub: u.kernel ? '<span class="mono">linux-amazon-biscuit-' + esc(u.kernel) + "</span>" : "" })];
+  // The build this is, the kernel, and the boot image: the kernel and
+  // initramfs start from the boot partitions, which no package writes. A
+  // kernel update is installed to /boot, and used once the boot image built
+  // from it is installed here.
+  const bootRows = [
+    row({ icon: "info", title: "Build", value: (u.links && u.links.tag) || "—",
+      sub: u.version ? '<span class="mono">device-amazon-biscuit-' + esc(u.version) + "</span>" : "" }),
+    row({ icon: "info", title: "Kernel", value: u.running_kernel || "—",
+      sub: u.kernel ? '<span class="mono">linux-amazon-biscuit-' + esc(u.kernel) + "</span>" : "" })];
   if (u.boot_held) {
     bootRows.push(row({ icon: "info", title: "The update's start-up files are not in use", badge: "Kept",
       badgeKind: "warn", sub: esc(u.boot_held) }));
@@ -8341,6 +9803,13 @@ PAGES["updates"] = async function () {
   if (!boot || boot.ok === null) {
     bootRows.push(row({ icon: "info", title: "Boot image not checked yet",
       sub: "It is compared with the installed kernel whenever updates are checked." }));
+  } else if (rolledBack && boot.install_again) {
+    // The Put back put the previous start-up files back but could not keep
+    // the newer ones, so the boot tool refuses Install (install_again, from
+    // v1.1): the newer kernel's files come back with an update.
+    bootRows.push(row({ icon: "info", title: "The previous boot image is in use",
+      sub: "Put back " + ago((boot.last_apply && boot.last_apply.rolled_back || {}).when || u.now, u.now) +
+           ". The newer start-up files were not kept. The newer kernel comes back with the next update that brings one." }));
   } else if (rolledBack) {
     bootRows.push(row({ icon: "info", title: "The previous boot image is in use",
       sub: "Put back " + ago((boot.last_apply && boot.last_apply.rolled_back || {}).when || u.now, u.now) +
@@ -8370,50 +9839,30 @@ PAGES["updates"] = async function () {
       sub: "This Echo starts from the installed kernel. Checked " + ago(boot.checked_at, u.now) + "." }));
   }
   const back = boot && boot.rollback;
+  if (lastingRow(boot, rolledBack)) {
+    // After a Put back that put the start-up files back, the installed
+    // kernel's modules stay: say so until something changes it.
+    bootRows.push(row({ icon: "info", title: "The previous start-up files are back",
+      sub: lastingText(boot) }));
+  }
   if (back && back.available && boot.last_apply && (damaged || !rolledBack)) {
-    // Only the boot partitions go back. The kernel package's modules stay
-    // the installed one's, so an older kernel may not load them - the Wi-Fi
-    // driver among them. Unknown counts as possibly different.
-    const tail = ", whose modules stay: Wi-Fi may not start, and then only USB networking or a " +
-                 "reinstall from TWRP reaches the Echo.";
-    const warn = back.kernel_differs === false ? ""
-      : back.kernel_differs ? " <b>Its kernel is older than the installed one</b>" + tail
-      : " <b>If its kernel is older than the installed one</b>" + tail;
+    // The boot partitions and the start-up files go back; the kernel
+    // package's modules stay the installed one's, so an older kernel may not
+    // find its own - the Wi-Fi driver among them (putBackWarn).
+    const warn = putBackWarn(back);
     const when = boot.last_apply.when || (boot.last_apply.damaged || {}).when;
     bootRows.push(row({ title: "Put back the previous boot image",
       sub: (when ? "The last install was " + ago(when, u.now) + "." : "The last install did not finish.") +
            " For a new one that misbehaves.",
       end: btn("Put back", { cls: "small", disabled: busy, onclick: () => guarded({ action: "bootrollback" },
         "Put back the previous boot image?",
-        "The image from before the last install is written to both boot slots. Restart afterwards." + warn, "Put back") }) }));
+        "This writes the previous image to both boot slots. The previous start-up files are put back too, " +
+        "if this Echo kept them. Restart afterwards." + warn, "Put back") }) }));
   }
-  blocks.push(group("Kernel and boot image", boxed(bootRows)));
-
-  const sys = u.system || [];
-  const sysRows = [];
-  if (sys.length) {
-    sysRows.push(row({ icon: "download", title: sys.length + " system update" + (sys.length === 1 ? "" : "s") + " available",
-      sub: "postmarketOS's own packages, from its edge channel." + partial,
-      end: btn("Update all", { cls: "small suggested", disabled: busy, onclick: () => guarded({ action: "sysupdate" },
-        "Update " + sys.length + " system packages?",
-        "Installs the newer postmarketOS packages. The apps keep the Python and libraries they were built " +
-        "for, and the boot image is installed with the update. Takes a few minutes; this page says when " +
-        "restarting is safe.", "Update") }) }));
-  } else if (u.checked_at && !u.check_ok) {
-    // Nothing could be checked: not "up to date".
-    sysRows.push(row({ icon: "info", title: "Could not check", sub: couldNot }));
-  } else {
-    sysRows.push(row({ icon: "check",
-      title: !u.checked_at ? "Not checked yet" : partial ? "No system updates found" : "System packages are up to date",
-      sub: u.checked_at ? "Checked " + ago(u.checked_at, u.now) + "." + partial : "Check for updates above." }));
-  }
-  blocks.push(group("System packages", boxed(sysRows),
-    "Python is held at its current minor version, because the apps carry environments built for it; " +
-    "a system update that would move it is refused and says so."));
-  if (sys.length) {
-    blocks.push(fold("Available · " + sys.length, [group("", boxed(sys.map(([n, from, to]) => row({
-      title: n, sub: esc(from) + " → " + esc(to), go: "#/app/" + encodeURIComponent(n) }))))]));
-  }
+  // Opened by itself when something in it needs a decision.
+  const needsDecision = damaged || !!unsafe || rolledBack || bootNew || !!u.boot_held ||
+                        !!(boot && boot.ok === false && !boot.unsupported);
+  blocks.push(fold("Build, kernel and boot image", [group("", boxed(bootRows))], "", needsDecision));
   return { title: "Updates", body: blocks };
 };
 </script>
@@ -8515,6 +9964,45 @@ def apps_retry_loop():
             _LOGGER.warning("retrying the apps chosen at setup: %s", err)
 
 
+# Home Assistant's update entity (biscuit_system, "The update entity in Home
+# Assistant"): the state biscuit-va-leds reads is written from here, and a
+# check Home Assistant asked for is started from here, through start_pkg_job
+# like every other job, so the agent never starts one itself. Every 5 s,
+# which is the agent's own reading interval; a few small file reads, and a
+# write only when the state changed.
+HA_UPDATE_EVERY = 5
+_ha_update_error = [""]
+
+
+def ha_update_tick():
+    """One pass: write the state, then start a check Home Assistant asked
+    for, unless a job runs or one ran in the last five minutes."""
+    system.write_ha_update_state()
+    if not system.take_ha_check_request():
+        return False
+    if not system.ha_check_allowed():
+        _LOGGER.info("update check asked for by Home Assistant: not now (a job runs, "
+                     "or the last check is less than five minutes old)")
+        return False
+    if start_pkg_job(lambda: system.start_job("check", origin="ha") or True) is None:
+        return False
+    _LOGGER.info("update check asked for by Home Assistant")
+    return True
+
+
+def ha_update_loop():
+    while True:
+        try:
+            ha_update_tick()
+            _ha_update_error[0] = ""
+        except Exception as err:                  # noqa: BLE001
+            # Once per kind of failure, not every 5 s.
+            if str(err) != _ha_update_error[0]:
+                _ha_update_error[0] = str(err)
+                _LOGGER.warning("Home Assistant's update state: %s", err)
+        time.sleep(HA_UPDATE_EVERY)
+
+
 def main():
     global PORT
     # Publish the resolved table at start-up, not only on save. The shell
@@ -8541,6 +10029,7 @@ def main():
     sys.stderr.write("[settings] listening on :%d, editing %s\n" % (PORT, LED_MAP_FILE))
     threading.Thread(target=auto_check_loop, daemon=True).start()
     threading.Thread(target=apps_retry_loop, daemon=True).start()
+    threading.Thread(target=ha_update_loop, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

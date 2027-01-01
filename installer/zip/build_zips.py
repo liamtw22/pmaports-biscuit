@@ -34,7 +34,9 @@ _release in the APKBUILD), and a new name is only recorded with --record.
 
 Each zip holds its update-binary, bin/busybox and bin/biscuit-tool (static
 armv7, for TWRP), common/functions.sh, and zip.prop: its own name and version,
-which it prints first. Each also carries the licence files from the top of the
+which it prints first. install and stock-restore also get common/disk-safe.sh,
+what lets them be stopped and run again (a file of its own, so the other zips
+keep their bytes). Each also carries the licence files from the top of the
 installer (installer/ in pmaports-biscuit): LICENSE, NOTICE (the third-party code in the two binaries, and
 where busybox's source is) and COPYING.GPL-2.0. backup also gets assets.list: the package manifest's
 accepted files as profile|name|bytes|sha256, so the backup takes a file by
@@ -83,10 +85,13 @@ TOP = os.path.dirname(HERE)
 # its source is and lists the libraries linked into both binaries.
 LICENCE_FILES = ("LICENSE", "NOTICE", "COPYING.GPL-2.0")
 # The tool zips' versions. Bump one when build_zips refuses to build it: its
-# update-binary, common/functions.sh, bin/, the licence files, (backup)
+# update-binary, common/functions.sh, (stock-restore) common/disk-safe.sh,
+# bin/, the licence files, (backup)
 # assets.list or (boot-repair) its payload, its reader or the reader's notice
 # changed.
-TOOL_VERSIONS = {"backup": 2, "restore": 2, "stock-restore": 2, "boot-repair": 1}
+TOOL_VERSIONS = {"backup": 3, "restore": 3, "stock-restore": 3, "boot-repair": 2}
+# The zips that carry common/disk-safe.sh beside functions.sh.
+DISK_SAFE = ("install", "stock-restore")
 # The root filesystem reader, a member of the boot repair zip only: the
 # recovery's kernel cannot mount the root filesystem, so mode previous reads it
 # with e2fsprogs's debugfs, started by musl's loader with these libraries
@@ -265,7 +270,7 @@ def read_from_root(debugfs, image, root_first, path, missing_ok=False):
 
 def core_build(installed_db):
     """device-amazon-biscuit 6-r293 -> ("r293", "6-r293"), as the settings
-    page's Device software and biscuit_system.release_tag read it."""
+    Updates page's Build row and biscuit_system.release_tag read it."""
     for block in installed_db.decode(errors="replace").split("\n\n"):
         fields = dict(l.split(":", 1) for l in block.splitlines() if len(l) > 2 and l[1] == ":")
         if fields.get("P") == CORE:
@@ -428,7 +433,8 @@ def main():
             ("bin/busybox", read(os.path.join(HERE, "bin", "busybox")), 0o755, False),
             ("bin/biscuit-tool", read(os.path.join(HERE, "bin", "biscuit-tool")), 0o755, False),
             ("common/functions.sh", read(os.path.join(HERE, "common", "functions.sh")), 0o644, False),
-        ] + [(f, read(os.path.join(TOP, f)), 0o644, False) for f in LICENCE_FILES] + ([("assets.list", alist.encode(), 0o644, False)] if name == "backup" else []) + (
+        ] + ([("common/disk-safe.sh", read(os.path.join(HERE, "common", "disk-safe.sh")), 0o644, False)]
+             if name in DISK_SAFE else []) + [(f, read(os.path.join(TOP, f)), 0o644, False) for f in LICENCE_FILES] + ([("assets.list", alist.encode(), 0o644, False)] if name == "backup" else []) + (
             # Stored: the file is gzip already.
             [("payload/initramfs-extra-v1.0", repair_extra, 0o644, True),
              ("payload/SHA256SUMS", ("initramfs-extra-v1.0 %s %d\n" % (

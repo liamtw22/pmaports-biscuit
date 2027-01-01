@@ -1,16 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # MODIFIED FILE. This is a changed copy of
-# linux_voice_assistant/peripheral_api.py from OHF-Voice/linux-voice-assistant
-# at commit b0c53c41c11e,
+# linux_voice_assistant/peripheral_api/v1/api.py (peripheral_api.py before
+# v2.0.0) from OHF-Voice/linux-voice-assistant
+# at release v2.2.1 (commit a9363adc83906b06fe9829e9a89f37b4922293fb),
 #   https://github.com/OHF-Voice/linux-voice-assistant
 # licensed under the Apache License 2.0 (LICENSES/Apache-2.0.txt).
 # Changed by liamtw22 and contributors, 2026, for the Amazon Echo Dot
 # (2nd gen) postmarketOS port. The upstream copyright is unchanged.
 # Changes: peripheral entity registration and state sync with Home Assistant
 #   (numbers, switches, sensors, selects), mute sync, ring configuration,
-#   reconnect handling, and the root-only Unix-socket transport.
-"""WebSocket peripheral API.
+#   reconnect handling, and the root-only Unix-socket transport; upstream's
+#   button-lock registration goes through the entity-change bookkeeping.
+#   v2.0.0 split this file into the package peripheral_api/ (server.py,
+#   v1/, v2/); the port keeps one file, the version 1 server, so the
+#   class stays PeripheralAPIServer with its own start(), stop() and
+#   emit_event_sync(), and refresh_status_sync() and
+#   request_hardware_mute_sync() are no-ops (version 2 only). The
+#   peripheral volume path keeps the device master volume (no mpv
+#   attenuation); media player commands go through the media player
+#   entity, as upstream's version 1 does, and reach every API connection.
+#   A hold of the button is two commands, button_long_press_start and
+#   button_long_press_end, in place of button_long_press. A peripheral may
+#   register an update entity (register_update, update_state); Home
+#   Assistant's Install and Check go back to it as update_command (CS14).
+#   v2.2.1: the events wake_word_accepted and wake_word_rejected are sent to
+#   version 1 clients (upstream's version 1 sends no rejection, only idle);
+#   upstream's status handshake (lva_status, peripheral_status, v1/status.py)
+#   is not served: the port's registrations_done, the held ESPHome API and
+#   the entity generation do that job, and lva_status is not sent. Commands
+#   reach the satellite's voice pipeline (satellite.pipeline); the hardware
+#   mute sync calls the pipeline's mute(), so the wake word audio is dropped.
+#   v1.1: idle and disconnected are followed by timer_ticking while a timer
+#   counts down, so the ring shows the timer again after a run (the timer
+#   light).
+"""WebSocket peripheral API, version 1.
+
+This is the API as it was before versioning. It is frozen: it only gets bug fixes. New features go into a newer version.
+The event ``timer_auto_stopped`` was added as a bug fix: a timer that stopped ringing on its own was never reported.
+
+BISCUIT: this port serves version 1 only, from this one file, with its own
+extensions (marked BISCUIT below) and a root-only Unix-socket transport;
+upstream's version 2 and its WebSocket router are not served. Upstream's
+status handshake of version 1 (event ``lva_status``, command
+``peripheral_status``, issue #522) is not served either: here the peripheral
+sends ``registrations_done``, LVA holds the ESPHome API until then, and a later
+change of an entity makes Home Assistant read the list again once (see
+"Changing an entity" below). ``lva_status`` is not sent and
+``peripheral_status`` is ignored like any unknown command.
 
 Bridges LVA state to a separate peripheral container (LEDs, buttons, HAT boards).
 
@@ -21,7 +58,18 @@ Protocol (JSON over WebSocket):
 
 Feedback events emitted by LVA
 -------------------------------
-  wake_word_detected
+  wake_word_detected  data: {"wake_word_id": str, "slot": int, "score": float | null}
+              ``slot`` is 0 or 1 (wake word slot), ``score`` the detection
+              probability (0.0–1.0) that exceeded the sensitivity threshold.
+  wake_word_accepted
+              BISCUIT (version 2 only upstream). The run goes on: right after
+              wake_word_detected when nothing is to be checked, when Home
+              Assistant accepted the wake word after its second check, and at
+              the start of a run without a wake word (button, follow-up).
+              The light ring ducks the device's other audio on it.
+  wake_word_rejected
+              BISCUIT (version 2 only upstream). Home Assistant's second check
+              rejected the wake word; no run follows. Always followed by idle.
   listening
   stt_text        data: {"text": str}
               Emitted when HA returns the recognised speech transcript.
@@ -52,10 +100,16 @@ Feedback events emitted by LVA
   timer_ticking   data: {"id": str, "name": str, "total_seconds": int, "seconds_left": int}
   timer_updated   data: {"id": str, "name": str, "total_seconds": int, "seconds_left": int}
   timer_ringing   data: {"id": str, "name": str, "total_seconds": int, "seconds_left": int}
-  media_player_playing  Emitted when HA sends music/media to the music_player
+  timer_auto_stopped    data: {"seconds": int}
+              A ringing timer stopped on its own after ``--timer-max-ring-seconds`` (never sent when that is 0)
+              (``seconds`` is how long it rang). Sent for every timer, followed
+              by ``idle`` once no timer rings any more.
+              The timer events are sent per timer from the timer list of LVA,
+              also while Home Assistant is not connected.
+  media_player_playing  Emitted when HA sends music/media to the music_player, or a Sendspin player starts playing (not during a conversation)
                         (non-announcement playback). Not emitted for TTS or
                         voice pipeline announcements — those use tts_speaking.
-  volume_changed        data: {"volume": 0.0â€“1.0}
+  volume_changed        data: {"volume": 0.0–1.0}
   volume_muted          data: {"muted": true/false}
   zeroconf              data: {"status": "getting_started" | "connected"}
   light_command         data: {"object_id": str, "state": bool, "brightness": float,
@@ -66,27 +120,49 @@ Feedback events emitted by LVA
               effect names are those the peripheral declared at
               registration; e.g. "Voice Assistant" runs the pipeline
               animations.
+  update_command  data: {"object_id": str, "command": "install" | "check"}
+              BISCUIT. Home Assistant's Install or Check on an update entity
+              the peripheral registered (register_update), from the
+              satellite only. The peripheral decides what it does; the
+              assistant installs nothing.
+  button_lock_changed   data: {"locked": bool}
+              Fires when the user toggles the "Disable button controls"
+              switch on the Home Assistant device page for a peripheral
+              that registered it via register_button_lock. The current
+              value is also included as "button_controls_locked" in the
+              snapshot payload for newly-connecting/reconnecting clients.
+              A peripheral should stop executing button-triggered LVA
+              commands (start_listening, stop_pipeline, mute_mic/
+              unmute_mic, volume_up/down, button_*_press, etc.) while
+              locked is true.
 
 Commands accepted from the peripheral container
 ------------------------------------------------
   start_listening
-  stop_pipeline     Abort the active voice pipeline at any phase — listening,
-                    thinking, speaking or wake word active. Calls satellite.stop() which
-                    cleans up STT streaming, sends VoiceAssistantAnnounceFinished
-                    to HA, unducking music, and emits idle to peripherals.
+  stop_pipeline     Stops all ringing timers and ends the active voice pipeline
+                    in any phase. Calls satellite.pipeline.stop_listening(): a spoken reply
+                    or announcement is cut off (VoiceAssistantAnnounceFinished is
+                    sent to HA); during the wake or start-listening sound, while
+                    listening or thinking the run is aborted in HA
+                    (VoiceAssistantRequest with start=False) and the pipeline
+                    ended sound plays. Then the music is unducked and idle is
+                    emitted to peripherals. Without Home
+                    Assistant it only stops the ringing timers.
   mute_mic
   unmute_mic
   volume_up
   volume_down
-  set_volume        data: {"volume": 0.0â€“1.0}
-  stop_timer_ringing
+  set_volume        data: {"volume": 0.0–1.0}
+  stop_timer_ringing    Stop all ringing timers, also without Home Assistant.
   pause_media_player
   resume_media_player
   stop_media_player
   button_single_press
   button_double_press
   button_triple_press
-  button_long_press
+  button_long_press_start   BISCUIT. A hold began: plays the long-press sound.
+  button_long_press_end     BISCUIT. The hold ended: no sound. (These two
+              replace button_long_press, which is not accepted any more.)
   register_light    data: {"name": str, "object_id": str, "effects": [str],
                            "supports_rgb": bool, "supports_brightness": bool}
               The peripheral declares an LED Light it wants exposed in
@@ -121,6 +197,18 @@ Commands accepted from the peripheral container
               peripheral reports the hardware mute state on connect.
   binary_sensor_state  data: {"object_id": str, "value": bool | null}
               BISCUIT. null is unknown.
+  register_update   data: {"object_id": str, "name": str, "device_class": str,
+                           "icon": str, "entity_category": str}
+              BISCUIT. An Update entity (Home Assistant's Settings > Updates).
+              A repeat that changes nothing is a no-op; a changed one follows
+              the repeat rules above. Install and Check come back as
+              update_command events.
+  update_state      data: {"object_id": str, "current_version": str,
+                           "latest_version": str, "title": str,
+                           "release_summary": str, "release_url": str,
+                           "in_progress": bool}
+              BISCUIT. The update's state, kept and pushed to every connected
+              API client. A text field that is not text is sent as "".
   light_state       data: light_command's shape
               BISCUIT. The peripheral's own record of a registered Light, so a
               restart on either side shows what the ring is really doing.
@@ -141,10 +229,21 @@ Changing an entity
               wants a Button Press event entity exposed in HA. LVA
               creates a ButtonEventSensorEntity (visible as
               event.<satellite>_button_press_event) that fires
-              single_press, double_press, triple_press, and long_press
-              events to Home Assistant when the corresponding
-              button_* commands are sent. Send once after connecting;
+              single_press, double_press, triple_press, long_press_start
+              and long_press_end events to Home Assistant when the
+              corresponding button_* commands are sent. Send once after connecting;
               duplicate registrations are ignored.
+  register_button_lock
+              The peripheral declares that it has on-board buttons whose
+              behavior can be toggled from Home Assistant. LVA creates a
+              "Disable button controls" switch entity (visible as
+              switch.<satellite>_disable_button_controls, disabled/off
+              by default) and routes HA changes back to the peripheral
+              as button_lock_changed events. The peripheral is
+              responsible for honoring the lock state — LVA does not
+              gate anything on its end. Send once after connecting;
+              duplicate registrations are ignored and preserve the
+              current lock state.
 """
 
 from __future__ import annotations
@@ -167,7 +266,6 @@ from aioesphomeapi.api_pb2 import (  # type: ignore[attr-defined]  # pylint: dis
     SelectStateResponse,
     SwitchStateResponse,
 )
-from aioesphomeapi.model import MediaPlayerState  # type: ignore[import]
 
 if TYPE_CHECKING:
     from .models import ServerState
@@ -184,7 +282,10 @@ class LVAEvent(str, Enum):
     """Events broadcast from LVA to peripheral clients."""
 
     WAKE_WORD_DETECTED = "wake_word_detected"
+    WAKE_WORD_ACCEPTED = "wake_word_accepted"  # BISCUIT: sent to version 1 clients
+    WAKE_WORD_REJECTED = "wake_word_rejected"  # BISCUIT: sent to version 1 clients
     LISTENING = "listening"
+    SPEECH_DETECTED = "speech_detected"
     STT_TEXT = "stt_text"
     THINKING = "thinking"
     TTS_TEXT = "tts_text"
@@ -197,11 +298,14 @@ class LVAEvent(str, Enum):
     TIMER_TICKING = "timer_ticking"
     TIMER_UPDATED = "timer_updated"
     TIMER_RINGING = "timer_ringing"
+    TIMER_AUTO_STOPPED = "timer_auto_stopped"
     MEDIA_PLAYER_PLAYING = "media_player_playing"
     VOLUME_CHANGED = "volume_changed"
     VOLUME_MUTED = "volume_muted"
     ZEROCONF = "zeroconf"
+    LVA_STATUS = "lva_status"  # upstream's status handshake; BISCUIT: not sent
     LIGHT_COMMAND = "light_command"
+    BUTTON_LOCK_CHANGED = "button_lock_changed"
 
 
 class LVACommand(str, Enum):
@@ -221,17 +325,21 @@ class LVACommand(str, Enum):
     BUTTON_SINGLE_PRESS = "button_single_press"
     BUTTON_DOUBLE_PRESS = "button_double_press"
     BUTTON_TRIPLE_PRESS = "button_triple_press"
-    BUTTON_LONG_PRESS = "button_long_press"
+    BUTTON_LONG_PRESS_START = "button_long_press_start"    # BISCUIT
+    BUTTON_LONG_PRESS_END = "button_long_press_end"        # BISCUIT
     REGISTER_LIGHT = "register_light"
     REGISTER_BUTTON = "register_button"
+    REGISTER_BUTTON_LOCK = "register_button_lock"
     REGISTER_NUMBER = "register_number"      # BISCUIT
     REGISTER_SENSOR = "register_sensor"      # BISCUIT
     REGISTER_SWITCH = "register_switch"      # BISCUIT
     REGISTER_BINARY_SENSOR = "register_binary_sensor"  # BISCUIT
+    REGISTER_UPDATE = "register_update"      # BISCUIT
     REGISTRATIONS_DONE = "registrations_done"          # BISCUIT
     RING_CONFIG_STATE = "ring_config_state"
     SENSOR_STATE = "sensor_state"            # BISCUIT
     BINARY_SENSOR_STATE = "binary_sensor_state"        # BISCUIT
+    UPDATE_STATE = "update_state"            # BISCUIT
     ENTITY_STATE = "entity_state"            # BISCUIT
     LIGHT_STATE = "light_state"              # BISCUIT
 
@@ -285,7 +393,7 @@ def _description(spec: Any) -> Dict[str, Any]:
 
 class PeripheralAPIServer:
     """
-    WebSocket server that bridges LVA state to a peripheral container.
+    WebSocket server that bridges LVA state to a peripheral container (version 1).
 
     Usage
     -----
@@ -303,10 +411,7 @@ class PeripheralAPIServer:
     # How often a reconnect held back by playback or a pipeline looks again.
     LATE_ENTITY_RECONNECT_BUSY_POLL_S: float = 5.0
 
-    def __init__(
-        self,
-        volume_step: float = DEFAULT_VOLUME_STEP,
-    ) -> None:
+    def __init__(self, volume_step: float = DEFAULT_VOLUME_STEP) -> None:
         self._volume_step = volume_step
 
         self._clients: Set[Any] = set()
@@ -422,6 +527,7 @@ class PeripheralAPIServer:
                     "ha_connected": state.connected,
                     "peripheral_transport": _peripheral_transport.configuration(self._clients),
                     "qualification_v1": _qualification_v1.snapshot(state),
+                    "button_controls_locked": state.button_controls_locked,
                     "last_stt_text": self._last_stt_text,
                     "last_tts_text": self._last_tts_text,
                 },
@@ -478,15 +584,19 @@ class PeripheralAPIServer:
             self._ring_config_state(msg.get("data") or {}, satellite)
 
         elif command == LVACommand.START_LISTENING:
-            if satellite is None or state.muted:
+            if state.muted:
                 return
-            satellite.start_listening()  # plays sound, then starts pipeline
+            if satellite is None:
+                # Without Home Assistant there is no pipeline to start, but a ringing timer is still stopped
+                state.timer_alarm.stop_ringing()
+                return
+            satellite.pipeline.start_listening()  # plays sound, then starts pipeline
 
         elif command == LVACommand.STOP_PIPELINE:
-            # Stops the voice pipeline at any active phase:
-            # listening, thinking, speaking or wake word active.
+            # Same as the stop word: stops all ringing timers and ends the active pipeline
+            state.timer_alarm.stop_ringing()
             if satellite is not None:
-                satellite.stop()
+                satellite.pipeline.stop_listening()
 
         elif command == LVACommand.MUTE_MIC:
             if state.muted:
@@ -583,33 +693,10 @@ class PeripheralAPIServer:
             state.persist_volume(new_vol)
 
         elif command == LVACommand.STOP_TIMER_RINGING:
-            if satellite is None:
-                return
-            if getattr(satellite, "_timer_finished", False):
-                satellite._timer_finished = False  # pylint: disable=protected-access
-                state.active_wake_words.discard(state.stop_word.id)
-                state.tts_player.stop()
-                satellite.unduck()
-                await self.emit_event(LVAEvent.IDLE)
+            state.timer_alarm.stop_ringing()
 
-        elif command == LVACommand.STOP_MEDIA_PLAYER:
-            state.music_player.stop()
-            if state.media_player_entity is not None:
-
-                state.media_player_entity.state = MediaPlayerState.IDLE
-                self._broadcast([self._create_media_player_response(MediaPlayerState.IDLE)])
-
-        elif command == LVACommand.PAUSE_MEDIA_PLAYER:
-            state.music_player.pause()
-            if state.media_player_entity is not None:
-                state.media_player_entity.state = MediaPlayerState.PAUSED
-                self._broadcast([self._create_media_player_response(MediaPlayerState.PAUSED)])
-
-        elif command == LVACommand.RESUME_MEDIA_PLAYER:
-            state.music_player.resume()
-            if state.media_player_entity is not None:
-                state.media_player_entity.state = MediaPlayerState.PLAYING
-                self._broadcast([self._create_media_player_response(MediaPlayerState.PLAYING)])
+        elif command in (LVACommand.STOP_MEDIA_PLAYER, LVACommand.PAUSE_MEDIA_PLAYER, LVACommand.RESUME_MEDIA_PLAYER):
+            self._control_media_player(state, satellite, LVACommand(command))
 
         elif command == LVACommand.BUTTON_SINGLE_PRESS:
             if state.button_event_sensor_entity is not None:
@@ -628,10 +715,16 @@ class PeripheralAPIServer:
                 state.button_event_sensor_entity.update_state("triple_press")
                 self._broadcast([state.button_event_sensor_entity._get_state_message()])  # pylint: disable=protected-access
 
-        elif command == LVACommand.BUTTON_LONG_PRESS:
+        # BISCUIT: a hold is reported as its start (with the long-press sound) and its end.
+        elif command == LVACommand.BUTTON_LONG_PRESS_START:
             state.tts_player.play(state.button_long_press_sound)
             if state.button_event_sensor_entity is not None:
-                state.button_event_sensor_entity.update_state("long_press")
+                state.button_event_sensor_entity.update_state("long_press_start")
+                self._broadcast([state.button_event_sensor_entity._get_state_message()])  # pylint: disable=protected-access
+
+        elif command == LVACommand.BUTTON_LONG_PRESS_END:
+            if state.button_event_sensor_entity is not None:
+                state.button_event_sensor_entity.update_state("long_press_end")
                 self._broadcast([state.button_event_sensor_entity._get_state_message()])  # pylint: disable=protected-access
 
         elif command == LVACommand.REGISTER_SENSOR:
@@ -666,6 +759,16 @@ class PeripheralAPIServer:
                     entity.update_state(value)
                     self._broadcast([entity._get_state_message()])  # pylint: disable=protected-access
 
+        elif command == LVACommand.UPDATE_STATE:
+            data = msg.get("data") or {}
+            object_id = str(data.get("object_id", ""))
+            if object_id:
+                self._kept(state, "peripheral_update_values")[object_id] = data
+                entity = getattr(state, "peripheral_update_entities", {}).get(object_id)
+                if entity is not None:
+                    entity.update_state(data)
+                    self._broadcast([entity._get_state_message()])  # pylint: disable=protected-access
+
         elif command == LVACommand.ENTITY_STATE:
             await self._entity_state(msg.get("data") or {})
 
@@ -686,6 +789,8 @@ class PeripheralAPIServer:
             self._register_switch(msg.get("data") or {}, satellite)
         elif command == LVACommand.REGISTER_BINARY_SENSOR:
             self._register_binary_sensor(msg.get("data") or {}, satellite)
+        elif command == LVACommand.REGISTER_UPDATE:
+            self._register_update(msg.get("data") or {}, satellite)
 
         elif command == LVACommand.REGISTER_LIGHT:
             self._register_light(msg.get("data") or {}, satellite)
@@ -693,14 +798,18 @@ class PeripheralAPIServer:
         elif command == LVACommand.REGISTER_BUTTON:
             self._register_button(satellite)
 
+        elif command == LVACommand.REGISTER_BUTTON_LOCK:
+            self._register_button_lock(satellite)
+
         elif command == LVACommand.REGISTRATIONS_DONE:
             if not self._registrations_done.is_set():
                 _LOGGER.info(
                     "Peripheral registrations complete: %d lights, %d numbers/selects, "
-                    "%d switches, %d sensors, %d binary sensors",
+                    "%d switches, %d sensors, %d binary sensors, %d updates",
                     len(state.pending_lights), len(state.pending_numbers),
                     len(state.pending_switches), len(state.pending_sensors),
-                    len(getattr(state, "pending_binary_sensors", [])))
+                    len(getattr(state, "pending_binary_sensors", [])),
+                    len(getattr(state, "pending_updates", {})))
             self._registrations_done.set()
 
     @staticmethod
@@ -794,11 +903,13 @@ class PeripheralAPIServer:
         state.muted = muted
         satellite = state.satellite
         if muted and satellite is not None:
-            satellite._is_streaming_audio = False  # pylint: disable=protected-access
+            # The pipeline's mute: no audio streamed, no verdict awaited, the
+            # wake word audio dropped (contract 4), the reply stopped. No sound.
+            satellite.pipeline.mute()
         entity = state.mute_switch_entity
         if entity is not None:
             entity._switch_state = muted  # pylint: disable=protected-access
-            self._broadcast([SwitchStateResponse(key=entity.key, state=muted)])
+            self._broadcast([entity.state_message()])
         _LOGGER.info("Microphone mute synced from the peripheral: %s", muted)
         await self.emit_event(LVAEvent.MUTED, {"muted": muted})
 
@@ -954,6 +1065,37 @@ class PeripheralAPIServer:
             satellite.register_pending_binary_sensors()
 
         self._entities_changed("binary sensor", object_id)
+
+    def _register_update(self, data: Dict[str, Any], satellite: Any) -> None:
+        """Register an Update declared by a peripheral. BISCUIT addition (CS14).
+
+        A plain dict on the state rather than a *Registration dataclass, since
+        models.py comes from the venv tarball. A repeat that changes nothing is
+        a no-op, so a reconnecting peripheral costs no HA reconnect.
+        """
+        object_id = str(data.get("object_id", "")).strip()
+        state = self._state
+        if not object_id or state is None:
+            return
+        spec = {
+            "name": str(data.get("name", "Update")),
+            "icon": str(data.get("icon", "")),
+            "device_class": str(data.get("device_class", "")),
+            "meta": entity_meta(data),
+        }
+        specs = self._kept(state, "pending_updates")
+        if specs.get(object_id) == spec:
+            return
+        new = object_id not in specs
+        specs[object_id] = spec
+        entity = getattr(state, "peripheral_update_entities", {}).get(object_id)
+        if entity is not None:
+            entity.name, entity.icon, entity.device_class = spec["name"], spec["icon"], spec["device_class"]
+            entity.meta = dict(spec["meta"])
+        _LOGGER.info("Update %s: %s", "registered" if new else "re-registered with changes", object_id)
+        if satellite is not None:
+            satellite.register_pending_updates()
+        self._entities_changed("update", object_id)
 
     def _register_number(self, data: Dict[str, Any], satellite: Any) -> None:
         """Register a Number declared by a peripheral. BISCUIT addition.
@@ -1125,6 +1267,36 @@ class PeripheralAPIServer:
 
         self._entities_changed("button", "button_press_event")
 
+    def _register_button_lock(self, satellite: Any) -> None:
+        """Register the button-lock switch declared by a peripheral.
+
+        Idempotent: repeat registrations from a reconnecting peripheral
+        are a no-op — the existing entity and its current lock state
+        are preserved.
+
+        When the satellite is already running, the entity is materialised
+        immediately so a subsequent switch toggle routes correctly. HA
+        only sees the new entity after it reconnects, which LVA forces
+        (see "Changing an entity" above).
+        """
+        state = self._state
+        if state is None:
+            return
+
+        if state.pending_button_lock:
+            # Already registered; keep the existing entity and its state.
+            return
+
+        state.pending_button_lock = True
+        _LOGGER.info("Button lock switch registered by peripheral")
+
+        if satellite is not None:
+            satellite.register_pending_button_lock()
+
+        # BISCUIT: through _entities_changed, like every other registration, so
+        # that the entity generation moves and HA re-reads the new switch once.
+        self._entities_changed("button_lock", "disable_button_controls")
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -1210,7 +1382,7 @@ class PeripheralAPIServer:
     @staticmethod
     def _busy_for_reconnect(state: Any, satellite: Any) -> Optional[str]:
         """Why a forced reconnect should wait now, or None if it need not."""
-        if getattr(satellite, "_pipeline_active", False):
+        if getattr(getattr(satellite, "pipeline", None), "active", False):
             return "a voice pipeline is running"
         for player, what in ((state.tts_player, "an announcement is playing"),
                              (state.music_player, "media is playing")):
@@ -1230,11 +1402,35 @@ class PeripheralAPIServer:
         entity = state.mute_switch_entity
         entity._switch_state = muted  # pylint: disable=protected-access
 
-        self._broadcast([SwitchStateResponse(key=entity.key, state=muted)])
+        self._broadcast([entity.state_message()])
 
     # ------------------------------------------------------------------
     # Event emission
     # ------------------------------------------------------------------
+
+    def _counting_timer(self) -> Optional[Dict[str, Any]]:
+        """BISCUIT (v1.1): the timer_ticking data of the timer that ends first, while one counts down and none rings.
+
+        None while a timer rings (timer_ringing shows it, and the satellite shows it again after a
+        disconnect), when only paused timers are left, and with no timers at all.
+        """
+        state = self._state
+        alarm = getattr(state, "timer_alarm", None)
+        timers = getattr(state, "timers", None)
+        if alarm is None or timers is None:
+            return None
+        # Here, not at the top: timers.py imports this module (in TimerAlarm).
+        from .timers import TimerStatus, _event_data  # pylint: disable=import-outside-toplevel
+
+        # The alarm's lock, as the satellite's _show_ringing_timer takes it: the list is changed under it by the
+        # countdown and the stop word's thread.
+        with alarm._lock:  # pylint: disable=protected-access
+            if alarm.ringing or timers.ringing_timers():
+                return None
+            shown = timers.display_timer()
+            if shown is None or shown.status != TimerStatus.ACTIVE:
+                return None
+            return _event_data(shown, alarm.now())
 
     async def emit_event(
         self,
@@ -1245,7 +1441,12 @@ class PeripheralAPIServer:
 
         Built-in events use LVAEvent, while peripheral-only commands (numbers
         and switches) intentionally use their protocol name directly.
+        ``speech_detected`` exists only in version 2 and is not sent. BISCUIT:
+        ``lva_status`` (upstream's status handshake) is not sent either, and
+        ``wake_word_accepted`` and ``wake_word_rejected`` are.
         """
+        if event in (LVAEvent.SPEECH_DETECTED, LVAEvent.LVA_STATUS):
+            return
         event_name = event.value if isinstance(event, LVAEvent) else str(event)
         # Cache the last conversation text so newly-connecting clients get it in the snapshot
         if event == LVAEvent.STT_TEXT and data:
@@ -1284,6 +1485,14 @@ class PeripheralAPIServer:
             # Keep state as TIMER_TICKING but refresh the countdown data
             self._current_state_data = data or None
 
+        # BISCUIT (v1.1, the timer light): the ring clears on idle and disconnected, also when a timer still
+        # counts down; the run's end would hide it until it rings. timer_ticking follows at once, and is the
+        # state a new client is shown.
+        timer_data = self._counting_timer() if event in (LVAEvent.IDLE, LVAEvent.DISCONNECTED) else None
+        if timer_data is not None:
+            self._current_state = LVAEvent.TIMER_TICKING
+            self._current_state_data = timer_data
+
         if not self._clients:
             return
 
@@ -1291,12 +1500,15 @@ class PeripheralAPIServer:
         if data:
             payload["data"] = data
 
-        raw_msg = json.dumps(payload)
+        raw_msgs = [json.dumps(payload)]
+        if timer_data is not None:
+            raw_msgs.append(json.dumps({"event": LVAEvent.TIMER_TICKING.value, "data": timer_data}))
         dead: Set[Any] = set()
 
         for ws in list(self._clients):
             try:
-                await ws.send(raw_msg)
+                for raw_msg in raw_msgs:
+                    await ws.send(raw_msg)
             except Exception:  # pylint: disable=broad-except
                 dead.add(ws)
 
@@ -1307,6 +1519,30 @@ class PeripheralAPIServer:
             len(self._clients),
         )
 
+    def _control_media_player(self, state: "ServerState", satellite: Any, command: LVACommand) -> None:
+        """
+        Stop, pause or resume the music on behalf of a peripheral. It goes through the media player entity, like the same command from Home Assistant.
+        :param state: The server state.
+        :param satellite: The satellite that Home Assistant is connected to, None if there is none.
+        :param command: ``stop_media_player``, ``pause_media_player`` or ``resume_media_player``.
+        """
+        entity = state.media_player_entity
+        if entity is None:
+            {
+                LVACommand.STOP_MEDIA_PLAYER: state.music_player.stop,
+                LVACommand.PAUSE_MEDIA_PLAYER: state.music_player.pause,
+                LVACommand.RESUME_MEDIA_PLAYER: state.music_player.resume,
+            }[command]()
+            return
+
+        response = {
+            LVACommand.STOP_MEDIA_PLAYER: entity.stop,
+            LVACommand.PAUSE_MEDIA_PLAYER: entity.pause,
+            LVACommand.RESUME_MEDIA_PLAYER: entity.resume,
+        }[command]()
+        # BISCUIT: to every connected API client, like the port's other pushes.
+        self._broadcast([response])
+
     def emit_event_sync(
         self,
         event: LVAEvent,
@@ -1315,22 +1551,21 @@ class PeripheralAPIServer:
         """
         Thread-safe fire-and-forget event emission.
 
-        Safe to call from mpv callbacks, the audio processing thread, or any
-        non-async context while the asyncio event loop is running.
+        Safe to call from mpv callbacks, the audio processing thread, the timer
+        alarm, or any non-async context while the asyncio event loop is running.
         """
         loop = self._loop
         if loop is None or loop.is_closed():
             return
         asyncio.run_coroutine_threadsafe(self.emit_event(event, data), loop)
 
-    def _create_media_player_response(self, state: MediaPlayerState) -> MediaPlayerStateResponse:
-        """Create a MediaPlayerStateResponse with current entity state."""
-        assert self._state is not None
-        media_entity = self._state.media_player_entity
-        assert media_entity is not None
-        return MediaPlayerStateResponse(
-            key=media_entity.key,
-            state=state,
-            volume=media_entity.volume,
-            muted=media_entity.muted,
-        )
+    def refresh_status_sync(self) -> None:
+        """No-op. Version 2's status refresh; the port serves version 1 only.
+
+        Called by the media player entity (entity.py _notify_peripherals) and
+        the timer alarm (timers.py) of v2.2.1.
+        """
+
+    def request_hardware_mute_sync(self, muted: bool) -> None:  # pylint: disable=unused-argument
+        """No-op. Version 2 asks a peripheral to set its hardware mute; version 1
+        peripherals report the mute themselves (entity_state "mute")."""

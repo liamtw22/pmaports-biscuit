@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:28 +0000
+Subject: [PATCH] mt8163 biscuit enable mmsys
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0029-mt8163-biscuit-enable-mmsys.patch (kernel r243)
+[k245: the board has no display, and the 7.3.4 package builds neither
+ the display PWM driver (PWM_MTK_DISP) nor BACKLIGHT_PWM, so the display
+ PWM (pwm0, whose clocks come from mmsys) and the pwm-backlight node
+ that mt8163-amazon-common.dtsi enables are disabled here, where mmsys
+ is turned back on. mmsys itself stays on for the camera clocks.]
+---
+ .../boot/dts/mediatek/mt8163-amazon-biscuit.dts     | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index b81013786..7e84ff794 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -207,3 +207,16 @@
+ 		status = "okay";
+ 	};
+ };
++
++/* No display: the display PWM and its backlight stay off (mmsys is on for the camera clocks). */
++&disp_backlight {
++	status = "disabled";
++};
++
++&pwm0 {
++	status = "disabled";
++};
++
++&mmsys {
++	status = "okay";
++};

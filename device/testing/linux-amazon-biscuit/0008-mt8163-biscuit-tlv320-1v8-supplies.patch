@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:16 +0000
+Subject: [PATCH] mt8163 biscuit tlv320 1v8 supplies
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0017-mt8163-biscuit-tlv320-1v8-supplies.patch (kernel r243)
+---
+ .../dts/mediatek/mt8163-amazon-biscuit.dts    | 30 +++++++++++++++++--
+ 1 file changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+index a5027e964..582a9312c 100644
+--- a/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
++++ b/arch/arm64/boot/dts/mediatek/mt8163-amazon-biscuit.dts
+@@ -128,11 +128,37 @@
+ &i2c2 {
+         status = "okay";
+ 
+-        tlv320_codec: tlv320aic32x4@18 {
++        tlv320_codec: tlv320aic32x4@18 {        	iov-supply = <&biscuit_codec_1v8>;
++        	ldoin-supply = <&biscuit_codec_1v8>;
++
+                 compatible = "ti,tlv320aic32x4";
+                 reg = <0x18>;
+                 reset-gpios = <&pio 51 0>;
+-                clocks = <&clk26m>;
++                clocks = <&biscuit_codec_mclk>;
+                 clock-names = "mclk";
+         };
+ };
++
++/*
++ * Diagnostic representation of Biscuit's vendor-declared, always-on VIO18
++ * rail. This is a fixed logical supply: it does not program PMIC voltage.
++ */
++&{/} {
++        biscuit_codec_1v8: biscuit-codec-1v8 {
++                compatible = "regulator-fixed";
++                regulator-name = "biscuit-codec-1v8";
++                regulator-min-microvolt = <1800000>;
++                regulator-max-microvolt = <1800000>;
++                regulator-boot-on;
++                regulator-always-on;
++        };
++
++        biscuit_codec_mclk: biscuit-codec-mclk {
++                compatible = "fixed-factor-clock";
++                clocks = <&topckgen 12>;
++                #clock-cells = <0>;
++                clock-mult = <1>;
++                clock-div = <5>;
++                clock-output-names = "biscuit-codec-mclk";
++        };
++};

@@ -1,0 +1,34 @@
+# Time servers the Echo asks besides the one in Alpine's own file
+# (/etc/chrony/chrony.conf: "pool pool.ntp.org iburst"). Installed in
+# /etc/chrony/sources.d, which that file names with "sourcedir".
+#
+# Why two more names. Every name here has IPv4 and IPv6 addresses;
+# pool.ntp.org has IPv4 addresses only. chronyd asks the name server for both
+# kinds of address in one look-up. Some name servers answer "no such name" to
+# the IPv6 half of the question when a name has only IPv4 addresses (the one
+# in a Windows mobile hotspot does), and the C library (musl) then fails the
+# whole look-up. On such a network chronyd never finds a server of
+# pool.ntp.org, and an Echo with no Home Assistant connected to it (the other
+# source, 50-biscuit-httpdate.conf) has no time at all: it stays in 2010, and
+# every certificate looks not yet valid.
+#
+# Measured on an Echo behind such a hotspot on 2026-11-23: pool.ntp.org and
+# 0.pool.ntp.org could not be looked up, 2.pool.ntp.org, time.cloudflare.com
+# and the package mirrors could, and the clock was right four seconds after
+# "pool 2.pool.ntp.org iburst" was given to the running chronyd.
+#
+# Of the pool's numbered names only "2." has IPv6 addresses. maxsources 2
+# keeps the Echo's use of the pool small: with Alpine's line it asks at most
+# six pool servers. time.cloudflare.com is run by someone else, so that one
+# operator's name failing does not leave the Echo without time.
+#
+# Before a release to many people: the pool project asks those who ship a
+# default to register a zone name of their own (ntppool.org, "Information for
+# vendors"). The first line would then name that zone's "2." name.
+#
+# What a file here may hold (chrony.conf(5), sourcedir): pool, server and peer
+# lines only; every line must end with a newline; a comment is a whole line,
+# never the end of one. "chronyc reload sources" reads it again without a
+# restart of chronyd.
+pool 2.pool.ntp.org iburst maxsources 2
+server time.cloudflare.com iburst

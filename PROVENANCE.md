@@ -10,68 +10,49 @@ full licence texts for this repository's own files are in `LICENSES/`.
 bundle** - a stale hand-written manifest is what let a wheel bundling
 GPL libx264/libx265 into this tree once already.
 
-Generated 2026-09-29.
+Generated 2026-12-30.
 
 ## biscuit-voice-venv.tar.gz
 
-Voice assistant virtualenv - linux-voice-assistant and its dependencies. Its copy of linux-voice-assistant (Apache-2.0) is already modified: at build time the package copies the changed files from `lva-src/` over it, applies the `biscuit-lva-*.patch.txt` patches and adds a change notice to `models.py`, so every changed or new file says so. See "Code from other projects" below for the list.
+Voice assistant virtualenv - linux-voice-assistant and its dependencies. Its copy of linux-voice-assistant (Apache-2.0) is pristine upstream v2.2.1 (a9363adc83906b06fe9829e9a89f37b4922293fb); at build time the package deletes upstream's `peripheral_api/` package and copies the changed files from `lva-src/` over the rest, and each of those says so in its own change notice. See "Code from other projects" below for the list. The bundle is built from nothing by `build-voice-venv.sh`: every library from PyPI at the version `voice-venv-requirements.txt` pins, except pymicro-features, pymicro-wakeword, pyopen-wakeword and webrtc-noise-gain, which are built there from their PyPI source distributions for aarch64 musl, and the TensorFlow Lite runtime, which is the archive below. It ships no setuptools, wheel, packaging or pybind11.
 
-- 21046099 bytes, sha256 `d5d9809cd1cd1bff49fd45cd0b361c88b7035040f16e6539982c8163e3570d95`
-- 28 Python distributions (plus 16 vendored inside another package, listed with it), 58 native objects
+- 19280098 bytes, sha256 `84902572a271720bbcfa8e9faec6f74b5669b5deddb96491f226782d7787a4eb`
+- 26 Python distributions, 85 native objects
 - Exposure: PUBLISHED in the public apk feed as part of `device-amazon-biscuit-voice`
 
 | Distribution | Version | Licence | Licence text shipped |
 |---|---|---|---|
-| `aioesphomeapi` | 45.3.1 | MIT | yes |
+| `aioesphomeapi` | 46.33.0 | MIT | yes |
 | `aiohappyeyeballs` | 2.7.1 | PSF-2.0 | yes |
 | `async_interrupt` | 1.2.2 | Apache-2.0 | yes |
-| `autocommand (vendored in setuptools)` | 2.2.2 | LGPLv3 | yes |
-| `backports.tarfile (vendored in setuptools)` | 1.2.0 | MIT License | yes |
 | `cffi` | 2.1.1 | MIT-0 | yes |
 | `chacha20poly1305-reuseable` | 0.13.2 | Apache-2.0 OR BSD-3-Clause | yes |
-| `cryptography` | 50.0.1 | Apache-2.0 OR BSD-3-Clause | yes |
-| `getmac` | 0.9.5 | MIT | yes |
-| `importlib_metadata (vendored in setuptools)` | 8.0.0 | Apache Software License | yes |
-| `importlib_resources (vendored in setuptools)` | 6.4.0 | Apache Software License | yes |
-| `inflect (vendored in setuptools)` | 7.3.1 | MIT License | yes |
-| `jaraco.context (vendored in setuptools)` | 5.3.0 | MIT License | yes |
-| `jaraco.functools (vendored in setuptools)` | 4.0.1 | MIT License | yes |
-| `jaraco.text (vendored in setuptools)` | 3.12.1 | MIT License | yes |
-| `linux-voice-assistant` | 0.0.0 | Apache-2.0 | yes |
-| `more-itertools (vendored in setuptools)` | 10.3.0 | MIT License | yes |
+| `cryptography` | 51.0.1 | Apache-2.0 OR BSD-3-Clause | yes |
+| `getmac` | 0.9.6 | MIT | yes |
+| `linux-voice-assistant` | 2.2.1 | Apache-2.0 | yes |
 | `netifaces2` | 0.0.22 | MIT License | yes |
 | `noiseprotocol` | 0.3.1 | MIT | yes |
-| `packaging` | 26.3 | Apache-2.0 OR BSD-2-Clause | yes |
-| `packaging (vendored in setuptools)` | 24.1 | Apache Software License / BSD License | yes |
-| `pip` | 26.2.1 | MIT | yes |
-| `platformdirs (vendored in setuptools)` | 4.2.2 | MIT | yes |
-| `protobuf` | 7.36.0 | 3-Clause BSD License | yes |
-| `pybind11` | 3.1.0 | BSD-3-Clause | yes |
-| `pycparser` | 3.0 | BSD-3-Clause | yes |
+| `pip` | 26.3.1 | MIT | yes |
+| `protobuf` | 7.37.1 | BSD-3-Clause | yes |
+| `pulsectl` | 24.12.0 | MIT | yes |
+| `pulsectl-asyncio` | 1.3.2 | MIT | yes |
+| `pycparser` | 3.12 | BSD-3-Clause | yes |
 | `pymicro-features` | 2.0.2 | Apache | yes |
-| `pymicro-wakeword` | 2.4.1 | Apache-2.0 | yes |
+| `pymicro-wakeword` | 2.5.0 | Apache-2.0 | yes |
 | `pyopen-wakeword` | 1.1.0 | Apache-2.0 | yes |
 | `python-mpv` | 1.0.8 | GPLv2+ or LGPLv2.1+ | yes |
-| `setuptools` | 73.0.1 | MIT License | yes |
 | `SoundCard` | 0.4.6 | BSD 3-clause | yes |
-| `tomli (vendored in setuptools)` | 2.0.1 | MIT License | yes |
-| `typeguard (vendored in setuptools)` | 4.3.0 | MIT | yes |
-| `types-protobuf` | 7.35.1.20260826 | Apache-2.0 | yes |
-| `typing_extensions (vendored in setuptools)` | 4.12.2 | Python Software Foundation License | yes |
-| `tzdata` | 2026.3 | Apache-2.0 | yes |
-| `tzlocal` | 5.4.4 | MIT | yes |
+| `types-protobuf` | 7.37.0.20261218 | Apache-2.0 | yes |
+| `tzdata` | 2026.6 | Apache-2.0 | yes |
+| `tzlocal` | 5.4.5 | MIT | yes |
 | `webrtc_noise_gain` | 1.3.0 | Apache Software License | yes |
-| `websockets` | 12.0 | BSD-3-Clause | yes |
-| `wheel` | 0.48.0 | MIT | yes |
-| `wheel (vendored in setuptools)` | 0.43.0 | MIT License | yes |
-| `zeroconf` | 0.150.0 | LGPL-2.1-or-later | yes |
-| `zipp (vendored in setuptools)` | 3.19.2 | MIT License | yes |
+| `websockets` | 17.4 | BSD-3-Clause | yes |
+| `zeroconf` | 0.154.1 | LGPL-2.1-or-later | yes |
 
 ### Copyleft dependencies in this bundle
 
-- **`autocommand (vendored in setuptools)` 2.2.2 - LGPLv3.** Licence text shipped: yes. Python source files shipped: 6.
 - **`python-mpv` 1.0.8 - GPLv2+ or LGPLv2.1+.** Licence text shipped: yes. Python source files shipped: 1.
-- **`zeroconf` 0.150.0 - LGPL-2.1-or-later.** Licence text shipped: yes. Python source files shipped: 33.
+- **`zeroconf` 0.154.1 - LGPL-2.1-or-later.** Licence text shipped: yes. Python source files shipped: 33.
 
 ### Non-code content
 
@@ -88,88 +69,92 @@ Voice assistant virtualenv - linux-voice-assistant and its dependencies. Its cop
 
 ## biscuit-sendspin-venv.tar.gz
 
-Sendspin virtualenv - the media client and its dependencies. The three `sendspin-*.diff` files (Apache-2.0) patch it at build time.
+Sendspin virtualenv - the media client and its dependencies. The five `sendspin-*.diff` files (Apache-2.0) patch it at build time.
 
-- 29840918 bytes, sha256 `96232500c7ec977699626e50b710a06f98be25878d8d8081e9058bfd0214f83f`
-- 24 Python distributions, 81 native objects
+- 17129784 bytes, sha256 `a3cb3a5e68b8e5607895005c3bfb698e8883884f865f5e3f177366b090b07d74`
+- 27 Python distributions, 35 native objects
 - Exposure: PUBLISHED in the public apk feed as part of `device-amazon-biscuit-sendspin`
 
 | Distribution | Version | Licence | Licence text shipped |
 |---|---|---|---|
-| `aiosendspin` | 6.0.5 | Apache-2.0 | yes |
+| `aiosendspin` | 10.2.2 | Apache-2.0 | yes |
 | `aiosendspin-mpris` | 2.1.1 | Apache-2.0 | yes |
-| `av` | 18.1.0 | BSD-3-Clause | yes |
+| `av` | 19.1.0 | BSD-3-Clause | yes |
 | `cffi` | 2.1.1 | MIT-0 | yes |
+| `cpace` | 0.1.0 | Apache-2.0 | yes |
+| `cryptography` | 51.0.1 | Apache-2.0 OR BSD-3-Clause | yes |
 | `dbus-next` | 0.2.3 | MIT | yes |
-| `markdown-it-py` | 4.2.0 | MIT License | yes |
-| `mashumaro` | 3.22 | Apache-2.0 | yes |
+| `markdown-it-py` | 4.4.0 | MIT License | yes |
+| `mashumaro` | 3.23 | Apache-2.0 | yes |
 | `mdurl` | 0.1.2 | MIT License | yes |
 | `mpris-api` | 1.3.0 | MIT | yes |
-| `orjson` | 3.12.0 | MPL-2.0 AND (Apache-2.0 OR MIT) | yes |
-| `pillow` | 12.3.0 | MIT-CMU | yes |
-| `pip` | 26.2.1 | MIT | yes |
+| `noiseprotocol` | 0.3.1 | MIT | yes |
+| `orjson` | 3.13.0 | MPL-2.0 AND (Apache-2.0 OR MIT) | yes |
+| `pillow` | 13.0.0 | MIT-CMU | yes |
+| `pip` | 26.3.1 | MIT | yes |
 | `pulsectl` | 24.12.0 | MIT | yes |
 | `pulsectl-asyncio` | 1.3.2 | MIT | yes |
-| `pycparser` | 3.0 | BSD-3-Clause | yes |
+| `pycparser` | 3.12 | BSD-3-Clause | yes |
 | `Pygments` | 2.21.0 | BSD-2-Clause | yes |
-| `qrcode` | 8.2 | BSD | yes |
+| `qrcode` | 8.3.1 | BSD-3-Clause | yes |
 | `readchar` | 4.2.2 | MIT Licence | yes |
 | `rich` | 15.0.0 | MIT | yes |
 | `sendspin` | 0.0.0 | Apache-2.0 | yes |
 | `sounddevice` | 0.5.6 | MIT | yes |
-| `textual-image` | 0.13.2 | GNU Lesser General Public License v3 or later (LGPLv3+) / GNU Library or Lesser General Public License (LGPL) | yes |
+| `textual-image` | 0.14.4 | LGPL-3.0-or-later | yes |
 | `tunit` | 1.7.2 | MIT | yes |
 | `Unidecode` | 1.4.0 | GPL | yes |
 
 ### Copyleft dependencies in this bundle
 
-- **`orjson` 3.12.0 - MPL-2.0 AND (Apache-2.0 OR MIT).** Licence text shipped: yes. Python source files shipped: 1.
-- **`textual-image` 0.13.2 - GNU Lesser General Public License v3 or later (LGPLv3+) / GNU Library or Lesser General Public License (LGPL).** Licence text shipped: yes. Python source files shipped: 22.
+- **`orjson` 3.13.0 - MPL-2.0 AND (Apache-2.0 OR MIT).** Licence text shipped: yes. Python source files shipped: 1.
+- **`textual-image` 0.14.4 - LGPL-3.0-or-later.** Licence text shipped: yes. Python source files shipped: 22.
 - **`Unidecode` 1.4.0 - GPL.** Licence text shipped: yes. Python source files shipped: 193.
 
 ### Libraries bundled by wheels
 
-- `pillow.libs/libXau-541039f7.so.6.0.0` (131753 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libXdmcp-f7925934.so.6.0.0` (263257 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libavif-de6ae66a.so.16.4.2` (3609377 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libbrotlicommon-eeb6122a.so.1.2.0` (262809 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libbrotlidec-e44823e6.so.1.2.0` (263105 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libbsd-6304e545.so.0.12.2` (264417 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libfreetype-3a66a59f.so.6.20.6` (1643841 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libharfbuzz-84d7f213.so.0.61421.0` (1195521 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libjpeg-070e4618.so.62.4.0` (792321 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/liblcms2-bde4aa14.so.2.0.19` (601465 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/liblzma-1c3b7648.so.5.8.3` (397337 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libmd-e6555b27.so.0.1.0` (133561 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libopenjp2-2adb8702.so.2.5.4` (663705 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libpng16-207a4bf9.so.16.58.0` (400929 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libsharpyuv-2dcb7e33.so.0.1.2` (132337 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libtiff-29851ca2.so.6.2.0` (988225 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libwebp-3d8de41b.so.7.2.0` (723065 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libwebpdemux-bb297809.so.2.0.17` (262993 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libwebpmux-0fa611d6.so.3.1.2` (263481 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libxcb-b62355a5.so.1.1.0` (476801 bytes) - covered by its wheel's own licence file.
-- `pillow.libs/libzstd-65db3951.so.1.5.7` (1644881 bytes) - covered by its wheel's own licence file.
+- `cryptography.libs/libgcc_s-2d945d6c.so.1` (203337 bytes, GCC: (Alpine 14.2.0) 14.2.0) - GPL-3.0-or-later WITH GCC-exception-3.1 (the GCC runtime library), bundled unmodified by the wheel named in its path; this project did not build it. Corresponding source: built by Alpine Linux's gcc 14.2.0 package. The object does not record Alpine's package release, so no single aports commit can be named: the source is GCC 14.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-14.2.0/) with the patches in Alpine's aports `main/gcc` for pkgver 14.2.0 (https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/gcc and its history). Licence texts in the bundle: **NO**.
+- `pillow.libs/libXau-541039f7.so.6.0.0` (133225 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libXdmcp-f7925934.so.6.0.0` (264857 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libavif-6a3efac0.so.16.4.2` (3479777 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libbrotlicommon-eeb6122a.so.1.2.0` (264281 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libbrotlidec-e44823e6.so.1.2.0` (264513 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libbsd-6304e545.so.0.12.2` (266785 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libfreetype-3448f8ad.so.6.20.6` (1187961 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libharfbuzz-b20550cf.so.0.61450.0` (1656201 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libjpeg-e5567ec5.so.62.4.0` (793873 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/liblcms2-7d73dfcd.so.2.0.19` (471857 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/liblzma-42329b99.so.5.8.4` (267737 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libmd-e6555b27.so.0.1.0` (135225 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libopenjp2-7f5ba934.so.2.5.4` (534089 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libpng16-026f5387.so.16.58.0` (337049 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libsharpyuv-2dcb7e33.so.0.1.2` (133073 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libtiff-b54519b3.so.6.3.0` (727929 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libwebp-3d8de41b.so.7.2.0` (658993 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libwebpdemux-bb297809.so.2.0.17` (198921 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libwebpmux-0fa611d6.so.3.1.2` (199345 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libxcb-7e2280f1.so.1.1.0` (412737 bytes) - covered by its wheel's own licence file.
+- `pillow.libs/libzstd-89579a91.so.1.5.7` (794385 bytes) - covered by its wheel's own licence file.
 
 ### Native objects and the libraries they require
 
-- `libavcodec.so.62` - referenced by 13 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libavdevice.so.62` - referenced by 2 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libavfilter.so.11` - referenced by 6 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libavformat.so.62` - referenced by 11 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libavutil.so.60` - referenced by 32 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libswresample.so.6` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
-- `libswscale.so.9` - referenced by 2 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libavcodec.so.63` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libavdevice.so.63` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libavfilter.so.12` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libavformat.so.63` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libavutil.so.61` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libswresample.so.7` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
+- `libswscale.so.10` - referenced by 1 object(s), **not bundled**; resolved at runtime from the distribution's own package.
 
 ## Native artifacts without dist-info
 
 ### tflite-aarch64-musl.tar.gz
 
-TensorFlow Lite 2.17.0's C API, built by this project for aarch64/musl because both wake engines otherwise carry an x86-64/glibc libtensorflowlite_c.so that cannot load here. PUBLISHED in the public apk feed as part of `device-amazon-biscuit-voice` (installed to /usr/lib/biscuit-tflite).
+TensorFlow Lite 2.22.0's C API, built by this project for aarch64/musl because both wake engines otherwise carry an x86-64/glibc libtensorflowlite_c.so that cannot load here. PUBLISHED in the public apk feed as part of `device-amazon-biscuit-voice` (installed to /usr/lib/biscuit-tflite).
 
-- 2500523 bytes, sha256 `8d76c131e1bb3135b55139e2916b24fdc3ebb2d0840a79a2198e97b6abe1910e`
-- Unmodified upstream components: TensorFlow Lite, Abseil, ruy, gemmlowp, flatbuffers and ml_dtypes (Apache-2.0); Eigen (MPL-2.0, header-only, compiled in; source at gitlab.com/libeigen/eigen); farmhash and FXdiv (MIT); cpuinfo and pthreadpool (BSD-2-Clause); Ooura's FFT (its own permissive licence). XNNPACK is not built in (TFLITE_ENABLE_XNNPACK=OFF; the library has no xnn_ code). Nothing in it is Amazon's.
-- Licence texts in the tarball: 16 files
+- 3111158 bytes, sha256 `229a914781fc15d11661de3314cf3149c3afe6d252fe7d295192e5054a93708b`
+- Unmodified upstream components: TensorFlow Lite, Abseil, ruy, gemmlowp, flatbuffers and ml_dtypes (Apache-2.0); Eigen (MPL-2.0, header-only, compiled in; source at gitlab.com/libeigen/eigen); farmhash (MIT); cpuinfo (BSD-2-Clause); Ooura's FFT (its own permissive licence). XNNPACK is not built in (TFLITE_ENABLE_XNNPACK=OFF; the library has no xnn_ code). Nothing in it is Amazon's.
+- Licence texts in the tarball: 14 files
 
 ### biscuit-beam-weights.bin
 
@@ -232,6 +217,7 @@ copied.
 | `biscuit-audio.py` `STOCK_AVL_DB` | the 30 volume steps (dB), reimplementing stock's speaker AVL steps | the owner's AFE.cfg |
 | `mbcl.conf`, `biscuit-dsp.c` defaults | crossovers, per-band thresholds, ratios, limiter thresholds and releases; the per-volume loudness push (push_80/90/100_db). Attack times are ours | stock MBCL.cfg; the push measured from the scale between stock's per-volume EQ files |
 | `biscuit-als.py` | sensor gain and integration time, the lux equation constants, the response-curve coefficients {0, 915, 252, -168}/1000 and the 101-step brightness ladder `STOCK_LADDER` | Amazon's GPL vendor kernel driver (tsl2583.c); the ladder and curve observed in stock's libled_hal.so |
+| `biscuit-als.py` `TSL2540_*` | the second-source TSL2540's register addresses, its settings (persist, ATIME, gain, auto-zero, d_factor and the four lux coefficients) and the two-segment lux equation | the tsl2540@39 node of the Fire OS 6.5.7.4 biscuit device tree; Amazon's GPL vendor kernel driver (ams_tsl2540.c, ams_tsl2540_als.c) |
 | `biscuit_call_profile.py` `expected_hpf` | the 20 coefficients of stock's "HPF 80Hz @ 16K" voice high-pass filter. They are not used to filter anything: the call path compares them with the owner's imported AFE.cfg and refuses a profile whose filter differs, so it never runs a stock tuning it was not written for | the owner's AFE.cfg |
 | `biscuit-beamform.c` `STOCK_*` constants | smoothing factors, thresholds, hangovers and band limits of the optional stock-profile selector and canceller paths (-S, -T, -U, -V, -R) | the owner's AFE.cfg, or measured from stock libasp.so's behaviour |
 | `biscuit-ring-fx.py` ambient looks | timings, 4-bit colour levels and densities of the 15 effects in the style of stock's zzz_ set; no frame data | measured from the stock animation files on the owner's device |
@@ -242,21 +228,22 @@ copied.
 
 | Files | Licence | Origin |
 |---|---|---|
-| `device/testing/linux-amazon-biscuit/*.patch` | GPL-2.0-only | this project's patches against bengris32/linux-mtk (branch mt8163/7.0, commit 20951722df6a); 109 of them are applied by the APKBUILD |
-| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL MT8163 3.18 kernel source release, modified: of its 159 C sources and headers, 133 are unchanged, 24 were changed for Linux 7.0, 2 are new, and the Kconfig and Makefile were written for this port. Branch biscuit-r247 of liamtw22/linux-mtk commits Amazon's original files first, this port's changes on top, and then the change in mt6625l-report-local-disconnect.diff |
+| `device/testing/linux-amazon-biscuit/*.patch` | GPL-2.0-only | this project's patches against Linux 7.3.10 with the MT8163 commits of bengris32/linux-mtk (tag biscuit-base-7.3.10 of liamtw22/linux-mtk); 100 of them are applied by the APKBUILD |
+| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20261114.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL MT8163 3.18 kernel source release, modified: of its 159 C sources and headers, 130 are unchanged, 27 were changed for Linux 7.3, 2 are new, and the Kconfig and Makefile were written for this port. Branch biscuit-7.3.10 of liamtw22/linux-mtk commits Amazon's original files first and this port's changes on top |
 | `device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff` | GPL-2.0 | this project's change to two files of the MT6625L driver above (`mtk_compat.h` and `os/linux/gl_cfg80211.c`, already counted among the new and the changed files), so that the driver reports a disconnect that user space asked for; the kernel APKBUILD's prepare() applies it to the copied driver (since r247) |
-| `lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt` | Apache-2.0 | OHF-Voice/linux-voice-assistant at b0c53c41c11e, as the -voice package installs it. Modified, each with a MODIFIED FILE notice: `__main__.py`, `entity.py`, `satellite.py`, `peripheral_api.py`, `mpv_player.py` and `player/libmpv.py` (whole files from `lva-src/`), and `models.py` (changed in the venv's copy and by two `.patch.txt` patches; its notice is added at build time). New, each with a NEW FILE notice: `peripheral_transport.py`, `qualification_v1.py`. Every other file is byte-identical to upstream |
-| `sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli (22b9ff308afe) and aiosendspin 6.0.5 |
-| `btproxy/api_pb2.py`, `btproxy/api_options_pb2.py` | MIT | aioesphomeapi 45.3.1, unmodified; Copyright (c) 2018 Otto Winter, full notice in btproxy/__init__.py |
+| `device/testing/linux-amazon-biscuit/mt6625l-hotspot-wifi6-phone.diff`, `mt6625l-group-key-renewal.diff` | GPL-2.0 | two more changes to that driver (from v1.1): a Wi-Fi 6 phone that joins the set-up hotspot no longer stops it, and broadcasts are no longer lost after the router renews its group key. Kernel patches 0050 and 0049 of HuskerMinion/techo5-dot (GPL-2.0), the second one adapted to this driver. The first changes `mgmt/assoc.c`, one of the 130 files counted as unchanged above |
+| `lva-src/*.py` | Apache-2.0 | OHF-Voice/linux-voice-assistant at release v2.2.1 (commit a9363adc83906b06fe9829e9a89f37b4922293fb), as the -voice package installs it. Modified, each with a MODIFIED FILE notice: `__main__.py`, `api_server.py`, `entity.py`, `models.py`, `mpv_player.py`, `peripheral_api.py` (from upstream's `peripheral_api/v1/api.py`; upstream's `peripheral_api/` package is not installed), `satellite.py`, `pipeline_standard.py` (installed as `pipeline/standard.py`), `pipeline_wake_word_verification.py` (installed as `pipeline/wake_word_verification.py`), `wake_word_audio.py`, `wake_word_download.py` (installed as `wake_word/download.py`) and `player/libmpv.py` (whole files from `lva-src/`). New, each with a NEW FILE notice: `peripheral_transport.py`, `qualification_v1.py`. Every other file is byte-identical to upstream |
+| `sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli 9.1.0 (b4ea1942aac0) and aiosendspin 10.2.2 |
+| `btproxy/api_pb2.py`, `btproxy/api_options_pb2.py` | MIT | aioesphomeapi 46.35.1, unmodified; Copyright (c) 2018 Otto Winter, full notice in btproxy/__init__.py |
 | `nacl-fast.min.js` | Unlicense (public domain) | TweetNaCl-js 1.0.3, unmodified |
 | `pulse-daemon-biscuit.conf`, `pulse-default-biscuit.pa` | MIT | postmarketOS pmaports' archived device-amazon-biscuit, unmodified (postmarketOS contributors); `deviceinfo`, `ucm2/HiFi.conf`, `ucm2/mt8163_biscuit.conf` and the APKBUILD started from the same package |
-| `base-pmaports/*.patch` | GPL-3.0 (pmaports' licence) | patches against postmarketOS pmaports 1ab5c4ed7. 0002 changes boot-deploy (GPL-2.0-or-later) and is the source of the image's boot-deploy 0.25.0-r10 (since v1.0.1; 0.24.0-r1 in v1.0); 0003 changes postmarketos-zram (GPL-3.0-or-later); 0001 only deletes upstream files, which keep their licences and authors |
+| `base-pmaports/*.patch` | GPL-3.0 (pmaports' licence) | patches against postmarketOS pmaports 95f84ce1a. 0002 changes boot-deploy (GPL-2.0-or-later) and is the source of the image's boot-deploy 0.25.0-r11 (from v1.1; 0.25.0-r10 in v1.0.1; 0.24.0-r1 in v1.0); 0001 only deletes upstream files, which keep their licences and authors; the 0003 of releases up to v1.0.1 changed postmarketos-zram (GPL-3.0-or-later) |
 
 The kernel itself is downloaded at build time from
-`https://github.com/bengris32/linux-mtk` at the pinned commit; the
-patches, the driver tarball, the driver change
-`mt6625l-report-local-disconnect.diff` and that commit together are the
-source of the published `linux-amazon-biscuit` package.
+`https://github.com/liamtw22/linux-mtk`, the archive of the tag
+`biscuit-base-7.3.10`; the patches, the driver tarball, the driver changes
+(`mt6625l-*.diff`), the configuration file and that archive together are
+the source of the published `linux-amazon-biscuit` package.
 
 Some contributed changes were written with AI assistance, as their
 commit trailers say.
@@ -271,26 +258,26 @@ their source.
 
 **biscuit-voice-venv.tar.gz** (PUBLISHED in the public apk feed as part of `device-amazon-biscuit-voice`):
 
-- `autocommand (vendored in setuptools)` 2.2.2, LGPLv3 - licence text and source both present
 - `python-mpv` 1.0.8, GPLv2+ or LGPLv2.1+ - licence text and source both present
-- `zeroconf` 0.150.0, LGPL-2.1-or-later - licence text and source both present
+- `zeroconf` 0.154.1, LGPL-2.1-or-later - licence text and source both present
 
 **biscuit-sendspin-venv.tar.gz** (PUBLISHED in the public apk feed as part of `device-amazon-biscuit-sendspin`):
 
-- `orjson` 3.12.0, MPL-2.0 AND (Apache-2.0 OR MIT) - licence text and source both present
-- `textual-image` 0.13.2, GNU Lesser General Public License v3 or later (LGPLv3+) / GNU Library or Lesser General Public License (LGPL) - licence text and source both present
+- `orjson` 3.13.0, MPL-2.0 AND (Apache-2.0 OR MIT) - licence text and source both present
+- `textual-image` 0.14.4, LGPL-3.0-or-later - licence text and source both present
 - `Unidecode` 1.4.0, GPL - licence text and source both present
 
 **GCC runtime library** (binary):
 
 - `cryptography.libs/libgcc_s-2d945d6c.so.1` in biscuit-voice-venv.tar.gz (GCC: (Alpine 14.2.0) 14.2.0) - built by Alpine Linux's gcc 14.2.0 package. The object does not record Alpine's package release, so no single aports commit can be named: the source is GCC 14.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-14.2.0/) with the patches in Alpine's aports `main/gcc` for pkgver 14.2.0 (https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/gcc and its history)
 - `netifaces.libs/libgcc_s-60abea67.so.1` in biscuit-voice-venv.tar.gz (GCC: (GNU) 9.2.0) - built by a GCC 9.2.0 cross toolchain made with musl-cross-make (the source paths it records, `src_gcc/`, are musl-cross-make's layout): the source is GCC 9.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-9.2.0/) with musl-cross-make's patches for that version (https://github.com/richfelker/musl-cross-make, `patches/gcc-9.2.0/`)
+- `cryptography.libs/libgcc_s-2d945d6c.so.1` in biscuit-sendspin-venv.tar.gz (GCC: (Alpine 14.2.0) 14.2.0) - built by Alpine Linux's gcc 14.2.0 package. The object does not record Alpine's package release, so no single aports commit can be named: the source is GCC 14.2.0 (https://ftp.gnu.org/gnu/gcc/gcc-14.2.0/) with the patches in Alpine's aports `main/gcc` for pkgver 14.2.0 (https://gitlab.alpinelinux.org/alpine/aports/-/tree/master/main/gcc and its history)
 
 GPL-3.0-or-later WITH GCC-exception-3.1 (the GCC runtime library), bundled unmodified by the wheel named in its path; this project did not build it.
 
 **Eigen** (MPL-2.0, header-only) is compiled into `libtensorflow-lite.so`
 in `tflite-aarch64-musl.tar.gz`, unmodified; its source is the Eigen
-commit TensorFlow 2.17.0 pins, at https://gitlab.com/libeigen/eigen.
+commit TensorFlow 2.22.0 pins (ea13a98decd497a8c5588fb5de71b57bcf10d864), at https://gitlab.com/libeigen/eigen.
 
 This repository's own code is MIT (see LICENSE). Bundling a GPL or LGPL
 dependency does not relicense it, but the bundle as distributed carries

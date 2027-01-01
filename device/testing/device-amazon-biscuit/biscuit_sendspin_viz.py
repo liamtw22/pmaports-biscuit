@@ -297,6 +297,7 @@ class _State:
         self.mean_slow = None
         self.downbeats = 0
         self.started = time.monotonic()
+        self.server_logged = None
 
 
 _S = _State()
@@ -699,6 +700,13 @@ def on_stream_start(message=None):
     # None in silence and the line never printed.
     visual = getattr(getattr(message, "payload", None), "visualizer", None)
     if visual is not None:
+        info = getattr(_S.client, "server_info", None)
+        if info is not None and _S.server_logged != getattr(info, "server_id", None):
+            # What on_server_hello logged before aiosendspin 10 dropped
+            # that callback: once per server, which one is feeding the ring.
+            _S.server_logged = getattr(info, "server_id", None)
+            _LOGGER.info("server %r is sending the visualiser",
+                         getattr(info, "name", None))
         _LOGGER.info("stream visualiser: types=%s tracks_downbeats=%s",
                      getattr(visual, "types", None),
                      getattr(visual, "tracks_downbeats", None))
@@ -742,9 +750,11 @@ def _note_fields(frame):
     if time.monotonic() - _S.first_frame < 8.0:
         return
     _S.seen_logged = True
+    # pitch_confidence is not listed: Sendspin 1.0 reserves the pitch wire
+    # type, the client class no longer parses it, and the port no longer
+    # requests it (it never arrived from Music Assistant either).
     missing = [n for n in ("loudness", "spectrum", "peak_strength",
-                           "is_downbeat", "f_peak_freq",
-                           "pitch_confidence") if n not in _S.seen]
+                           "is_downbeat", "f_peak_freq") if n not in _S.seen]
     _LOGGER.info("visualiser fields: have %s; absent %s",
                     ", ".join(sorted(_S.seen)) or "none",
                     ", ".join(missing) or "none")
@@ -803,7 +813,13 @@ def attach(client):
         _S.client = client
         client.add_visualizer_listener(on_frames)
         client.add_color_listener(on_color)
-        client.add_server_hello_listener(on_server_hello)
+        # aiosendspin 10 has no server-hello listener (the roles a server
+        # grants arrive in server/activate, which has none either), so it
+        # is optional: the loss is one log line, and a missing method must
+        # not stop the registrations after it.
+        hello = getattr(client, "add_server_hello_listener", None)
+        if hello is not None:
+            hello(on_server_hello)
         client.add_metadata_listener(on_metadata)
         client.add_stream_start_listener(on_stream_start)
         client.add_stream_end_listener(lambda *a: drop_pending("stream end"))

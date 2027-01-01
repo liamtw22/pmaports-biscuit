@@ -14,54 +14,67 @@ The full licence texts are in `LICENSES/`.
 | Part | Licence | Origin |
 |---|---|---|
 | Everything not listed below: `device/testing/device-amazon-biscuit/` scripts, services, DSP, web UI, `tools/`, the APKBUILDs, `installer/` except its binaries | MIT (`LICENSE`) | this project |
-| `base-pmaports/*.patch` | pmaports' own licence, GPL-3.0 (`LICENSES/GPL-3.0.txt`), for the aport files; see below for the software they touch | patches against postmarketOS pmaports at `1ab5c4ed7`, by this project |
+| `base-pmaports/*.patch` | pmaports' own licence, GPL-3.0 (`LICENSES/GPL-3.0.txt`), for the aport files; see below for the software they touch | patches against postmarketOS pmaports at `95f84ce1a` (`f1b733bdd` for the v1.1 candidates up to 6-r355, `1ab5c4ed7` up to v1.0.1), by this project |
 | `device/testing/device-amazon-biscuit/pulse-daemon-biscuit.conf`, `pulse-default-biscuit.pa` | MIT | copied unchanged from pmaports' `device/archived/device-amazon-biscuit` (postmarketOS contributors) |
 | `device/testing/device-amazon-biscuit/deviceinfo`, `ucm2/HiFi.conf`, `ucm2/mt8163_biscuit.conf`, and the APKBUILD's skeleton | MIT | started from the same archived pmaports package (postmarketOS contributors) and extended by this project |
 | `installer/zip/bin/busybox` | GPL-2.0-only | Alpine Linux's `busybox-static` 1.38.0-r7, unmodified; `installer/NOTICE` gives its source |
 | `installer/zip/bin/biscuit-tool` | MIT, with zlib, musl and libgcc linked in | built from `installer/zip/biscuit-tool.c`; `installer/NOTICE` lists the linked code |
 | `installer/zip/boot-repair/rfs/` (the boot repair zip's root filesystem reader: `bin/debugfs` and nine libraries) | each file its own: debugfs GPL-2.0, libext2fs and libe2p LGPL-2.0, libblkid LGPL-2.1-or-later, libuuid BSD-3-Clause, libss, libcom_err and libeconf MIT-style, musl MIT, libgcc_s GPL-3.0-or-later with the GCC Runtime Library Exception | Alpine Linux's e2fsprogs 1.47.4, util-linux 2.42.4, libeconf 0.8.4, gcc 15.2.0 and musl 1.2.6 armv7 packages, unmodified; `installer/zip/boot-repair/NOTICE.rootfs-reader` gives each package, its source and the licence texts |
-| `device/testing/linux-amazon-biscuit/*.patch` (the 109 patches the kernel APKBUILD applies) | GPL-2.0-only | this project's patches against the kernel below |
-| The kernel they apply to | GPL-2.0-only | `bengris32/linux-mtk`, branch `mt8163/7.0`, commit `20951722df6ae1f6fecbfcea0a7d585118a06f3f` (a 7.0-rc6 kernel), downloaded at build time |
-| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20260823.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL kernel source release for the MT8163 (3.18 kernel), **modified** - see below |
+| `device/testing/linux-amazon-biscuit/*.patch` (the 100 patches the kernel APKBUILD applies) | GPL-2.0-only | this project's patches against the kernel below |
+| The kernel they apply to | GPL-2.0-only | Linux 7.3.10 (kernel.org) with the MT8163 commits of `bengris32/linux-mtk` (branch `mt8163/7.0`, up to `20951722df6ae1f6fecbfcea0a7d585118a06f3f`, written for 7.0-rc6) moved onto it by this project, their authors kept: tag `biscuit-base-7.3.10` of `liamtw22/linux-mtk`, downloaded at build time. Up to v1.0.1 it was that commit of `bengris32/linux-mtk` itself |
+| `device/testing/linux-amazon-biscuit/mt6625l-wlan-20261114.tar.gz` | GPL-2.0 | MediaTek's MT6625L WLAN driver from Amazon's GPL kernel source release for the MT8163 (3.18 kernel), **modified** - see below |
 | `device/testing/linux-amazon-biscuit/mt6625l-report-local-disconnect.diff` | GPL-2.0 | this project's change to two files of that driver, applied by the kernel APKBUILD - see below |
-| `device/testing/device-amazon-biscuit/lva-src/*.py`, `biscuit-lva-*.patch.txt`, `biscuit-peripheral-*.patch.txt` | Apache-2.0 | OHF-Voice/linux-voice-assistant at `b0c53c41c11e`, **modified**; two files are new - see below |
-| `device/testing/device-amazon-biscuit/sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli (`22b9ff308afe`) and aiosendspin 6.0.5 |
-| `device/testing/device-amazon-biscuit/btproxy/api_pb2.py`, `api_options_pb2.py` | MIT, Copyright (c) 2018 Otto Winter | copied unmodified from aioesphomeapi 45.3.1; full notice in `btproxy/__init__.py` |
+| `device/testing/linux-amazon-biscuit/mt6625l-hotspot-wifi6-phone.diff`, `device/testing/linux-amazon-biscuit/mt6625l-group-key-renewal.diff` | GPL-2.0 | two more changes to that driver, adapted from kernel patches 0050 and 0049 of TECHO5 Dot (https://github.com/HuskerMinion/techo5-dot, GPL-2.0), applied by the kernel APKBUILD - see below |
+| `device/testing/device-amazon-biscuit/lva-src/*.py` | Apache-2.0 | OHF-Voice/linux-voice-assistant at release v2.2.1 (`a9363adc83906b06fe9829e9a89f37b4922293fb`), **modified**; two files are new - see below |
+| `device/testing/device-amazon-biscuit/sendspin-*.diff` | Apache-2.0 | patches against Sendspin/sendspin-cli 9.1.0 (`b4ea1942aac0`) and aiosendspin 10.2.2 |
+| `device/testing/device-amazon-biscuit/btproxy/api_pb2.py`, `api_options_pb2.py` | MIT, Copyright (c) 2018 Otto Winter | copied unmodified from aioesphomeapi 46.35.1; full notice in `btproxy/__init__.py` |
 | `device/testing/device-amazon-biscuit/nacl-fast.min.js` | public domain (Unlicense) | TweetNaCl-js 1.0.3 (dchest/tweetnacl-js), unmodified |
 | The three bundle tarballs (`biscuit-voice-venv`, `biscuit-sendspin-venv`, `tflite-aarch64-musl`) | each component its own | see `PROVENANCE.md`, which lists every one |
 
 **The modified MT6625L driver.** 159 C sources and headers plus a Kconfig and
 Makefile. Compared with the driver in Amazon's release
 (`kernel/mediatek/mt8163/3.18_hl/drivers/misc/mediatek/connectivity/conn_soc/drv_wlan/mt_wifi/wlan`),
-133 files are unchanged, 24 were changed by this project to build and run on a
-Linux 7.0 kernel, and two are new (`mtk_compat.h`, `os/linux/consys_glue.c`).
+130 files are unchanged, 27 were changed by this project to build and run on a
+Linux 7.3 kernel, and two are new (`mtk_compat.h`, `os/linux/consys_glue.c`).
 The Kconfig and Makefile were written for this port. Since kernel r247 the
 APKBUILD also applies `mt6625l-report-local-disconnect.diff` to the copied
-driver: it changes one of the 24 changed files (`os/linux/gl_cfg80211.c`) and
+driver: it changes one of the 27 changed files (`os/linux/gl_cfg80211.c`) and
 one of the new ones (`mtk_compat.h`) so that the driver reports a disconnect
-that user space asked for, and the counts above stay as they are. It is
+that user space asked for, and the counts above stay as they are. From v1.1 it
+applies two more, in this order. `mt6625l-hotspot-wifi6-phone.diff` changes
+`mgmt/assoc.c`, which until then was as in Amazon's release, so one file more
+is changed than the counts say. `mt6625l-group-key-renewal.diff` changes
+`os/linux/gl_cfg80211.c`, `os/linux/gl_init.c`, `os/linux/gl_kal.c` and
+`os/linux/include/gl_kal.h`, all changed before. Both come from TECHO5 Dot
+(https://github.com/HuskerMinion/techo5-dot, GPL-2.0), kernel patches 0050 and
+0049; the second one was adapted to this driver. The driver is
 distributed under the GPL like the original, and the patches, the tarball,
-that `.diff` and the kernel source together are the corresponding source of
+those `.diff` files and the kernel source together are the corresponding source of
 the published kernel package. In the published kernel tree, branch
-`biscuit-r247` of `liamtw22/linux-mtk`, the driver arrives in three commits:
+`biscuit-7.3.10` of `liamtw22/linux-mtk`, the driver is the last two commits:
 first MediaTek's driver exactly as Amazon's release has it, then this port's
-changes to it, then the change in `mt6625l-report-local-disconnect.diff`, so
-the changes can be read as one diff. Branch `biscuit-r243` is the same tree
-without the last commit, the kernel of v1.0. The release also
-carries the kernel's complete source as
-`linux-amazon-biscuit-r247-source.tar.gz`.
+changes to it, so those can be read as one diff; the three `.diff` files are in
+this repository only. The kernels of v1.0.1 and v1.0 are its branches
+`biscuit-r247` and `biscuit-r243`. The release also carries the kernel's
+complete source as `linux-amazon-biscuit-r254-source.tar.gz`.
 
 **The modified linux-voice-assistant files.** The voice package's
-`linux_voice_assistant` is a modified copy of OHF-Voice/linux-voice-assistant
-at `b0c53c41c11e`, under its Apache-2.0 licence, which ships with it. Every
-changed or new file carries a notice at the top saying so and what changed:
+`linux_voice_assistant` is OHF-Voice/linux-voice-assistant at release v2.2.1
+(`a9363adc83906b06fe9829e9a89f37b4922293fb`), under its Apache-2.0 licence, which ships with it. The voice
+bundle holds it unchanged; the package then lays this port's files over it.
+Every changed or new file carries a notice at the top saying so and what
+changed:
 
-- **Modified:** `__main__.py`, `api_server.py`, `entity.py`, `satellite.py`,
-  `peripheral_api.py`, `mpv_player.py` and `player/libmpv.py`, installed from
-  `lva-src/` as whole-file copies (upstream moves, and a fuzzy patch is worse
-  than an explicit fork of one file); and `models.py`, which is already
-  changed in the voice bundle's copy, is changed further by two
-  `biscuit-lva-*.patch.txt` patches, and gets its notice at build time.
+- **Modified:** `__main__.py`, `api_server.py`, `entity.py`, `models.py`,
+  `satellite.py`, `peripheral_api.py`, `mpv_player.py`, `wake_word_audio.py`,
+  `pipeline_standard.py` (installed as `pipeline/standard.py`),
+  `pipeline_wake_word_verification.py` (installed as
+  `pipeline/wake_word_verification.py`), `wake_word_download.py` (installed as
+  `wake_word/download.py`) and `player/libmpv.py`, installed from `lva-src/` as
+  whole-file copies (upstream moves, and a fuzzy patch is worse than an explicit fork of one
+  file). `peripheral_api.py` is a changed copy of upstream's
+  `peripheral_api/v1/api.py`; upstream's `peripheral_api/` package is not
+  installed.
 - **New:** `peripheral_transport.py` and `qualification_v1.py`.
 - **Unchanged:** every other file, byte-identical to upstream at that commit.
 
@@ -136,24 +149,36 @@ public package feed.
 Copyleft dependencies are redistributed unmodified, each with its own licence
 text: in the voice bundle `zeroconf` (LGPL-2.1+; its Cython-compiled modules
 ship their `.py` and `.pxd` sources beside them) and `python-mpv` (GPL-2.0+ or
-LGPL-2.1+) as Python source, `autocommand` (LGPL-3.0) as Python source inside
-setuptools' own vendored copy, the GCC runtime library bundled by two wheels
+LGPL-2.1+) as Python source, the GCC runtime library bundled by two wheels
 (GPL-3.0+ with the GCC Runtime Library Exception), and Eigen (MPL-2.0,
 header-only) inside the TensorFlow Lite build; in the Sendspin bundle
-`textual-image` (LGPL-3.0+) and `Unidecode` (GPL-2.0+) as Python source, and
-`orjson` (partly MPL-2.0). For a pure-Python distribution the shipped `.py`
-files are the corresponding source; `PROVENANCE.md` gives the source of each
-binary one.
+`textual-image` (LGPL-3.0+) and `Unidecode` (GPL-2.0+) as Python source,
+`orjson` (partly MPL-2.0), and the GCC runtime library bundled by the
+`cryptography` wheel (GPL-3.0+ with the GCC Runtime Library Exception). For a
+pure-Python distribution the shipped `.py` files are the corresponding source;
+`PROVENANCE.md` gives the source of each binary one.
 
-PyAV's extensions reference `libavcodec.so.62` and its siblings **dynamically**
-and contain no FFmpeg code, so FFmpeg is Alpine's `ffmpeg-libs` at runtime and
-is not redistributed here. That is the specific thing that went wrong before,
+The Sendspin bundle takes `multidict` from Alpine (py3-multidict, 7.2.1 on
+18 December 2026), as Alpine's aiohttp 3.14.5 accepts a multidict below 8;
+the bundles of v1.1's earlier candidates carried their own copy (6.9.1),
+because Alpine's aiohttp then asked for one below 7. The Sendspin
+bundle holds no setuptools, wheel or packaging, and nor does the voice
+bundle, which is built from nothing by `build-voice-venv.sh` (the `autocommand`
+that an earlier voice bundle carried inside setuptools is gone with it). Four
+of the voice bundle's distributions - pymicro-features, pymicro-wakeword,
+pyopen-wakeword and webrtc-noise-gain - are compiled there from their PyPI
+source distributions.
+
+PyAV's extensions (PyAV 19.1.0, BSD-3-Clause, built from source against
+Alpine's FFmpeg 9) reference `libavcodec.so.63` and its siblings **dynamically**
+and contain no FFmpeg code, so FFmpeg is Alpine's `ffmpeg-libavcodec` and the
+other FFmpeg 9 library packages at runtime and is not redistributed here. That is the specific thing that went wrong before,
 so it is checked rather than assumed.
 
 ## base-pmaports/
 
-The three patches in `base-pmaports/` change upstream postmarketOS pmaports at
-commit `1ab5c4ed7`. They are pmaports material, under pmaports' own licence:
+The two patches in `base-pmaports/` change upstream postmarketOS pmaports at
+commit `95f84ce1a` (the v1.1 candidates up to 6-r355: the same two, at `f1b733bdd`; up to v1.0.1: three patches, at commit `1ab5c4ed7`). They are pmaports material, under pmaports' own licence:
 the repository's `LICENSE` is the GPL version 3, whose text is in
 `LICENSES/GPL-3.0.txt`. The software the patches touch keeps its own licence
 and authors:
@@ -166,8 +191,10 @@ and authors:
 - `0002` changes `boot-deploy`, which is GPL-2.0-or-later. Its
   `fix-append-dtb-mtk-header.patch` is a change to boot-deploy under that
   licence, and `0002` is the corresponding source of the `boot-deploy`
-  0.25.0-r10 in the image (since v1.0.1; 0.24.0-r1 in v1.0).
-- `0003` changes `postmarketos-zram`, which is GPL-3.0-or-later.
+  0.25.0-r11 in the image (from v1.1; 0.25.0-r10, the same files, in v1.0.1;
+  0.24.0-r1 in v1.0).
+- The earlier `0003` changed `postmarketos-zram`, which is GPL-3.0-or-later; it is no longer in
+  the series (upstream's own newer package replaced it).
 
 ## Source of the image's other packages
 

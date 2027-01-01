@@ -1,0 +1,20 @@
+diff -ruN a/mt6625l/mgmt/assoc.c b/mt6625l/mgmt/assoc.c
+--- a/mt6625l/mgmt/assoc.c
++++ b/mt6625l/mgmt/assoc.c
+@@ -1561,7 +1561,15 @@
+ 		default:
+ 			for (i = 0; i < (sizeof(rxAssocReqIETable) / sizeof(VERIFY_IE_ENTRY_T)); i++) {
+ 
+-				if ((IE_ID(pucIE)) == rxAssocReqIETable[i].ucElemID) {
++				/*
++				 * The table's only entry is a placeholder without a function,
++				 * for element 255. A Wi-Fi 6 phone sends that number (Element
++				 * ID Extension) when it joins the set-up hotspot, and the
++				 * call through NULL stopped the driver. From kernel patch
++				 * 0050 of TECHO5 Dot (GPL-2.0,
++				 * https://github.com/HuskerMinion/techo5-dot).
++				 */
++				if ((IE_ID(pucIE)) == rxAssocReqIETable[i].ucElemID && rxAssocReqIETable[i].pfnVarifyIE) {
+ 					rxAssocReqIETable[i].pfnVarifyIE(prAdapter, prSwRfb, (P_IE_HDR_T) pucIE,
+ 									 &u2StatusCode);
+ 

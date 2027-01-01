@@ -1,0 +1,273 @@
+diff -ruN a/mt6625l/os/linux/gl_cfg80211.c b/mt6625l/os/linux/gl_cfg80211.c
+--- a/mt6625l/os/linux/gl_cfg80211.c
++++ b/mt6625l/os/linux/gl_cfg80211.c
+@@ -167,6 +167,143 @@
+  *         others:  failure
+  */
+ /*----------------------------------------------------------------------------*/
++/*
++ * Renewing the group key (GTK). The Wi-Fi hardware keeps one replay counter for
++ * group frames, and a new GTK does not reliably reset it, while a router may
++ * start the packet number of every new GTK at 0. All broadcast and multicast
++ * frames are then dropped as replays until the packet number passes the old
++ * value, which can take longer than the time to the next renewal. Unicast
++ * goes on, so the Echo stays connected to Home Assistant but answers no ARP
++ * and no mDNS.
++ *
++ * 1. Before a renewed GTK goes in, every other group key slot is removed.
++ * 2. In a few percent of the renewals the old counter survives that. The same
++ *    GTK is therefore removed and installed again 10 and 20 seconds later, when
++ *    the router sends with the new GTK only. The cost: a group frame received
++ *    since the renewal can be replayed once, until the next one arrives.
++ * 3. The firmware loses the multicast filter on every (re)association, and the
++ *    driver sends it only from ndo_set_rx_mode, so it is sent again after the
++ *    first GTK of an association.
++ *
++ * Any key operation, a connection, a disconnection and roaming drop a pending
++ * install. From kernel patch 0049 of TECHO5 Dot (GPL-2.0,
++ * https://github.com/HuskerMinion/techo5-dot, measurements in its issue 45),
++ * adapted to this driver, with the stop at unload added.
++ */
++#define GTK_REINSTALL_DELAY_MS 10000
++#define GTK_REINSTALL_COUNT 2
++
++/* slot of the GTK installed last, 0xff after a pairwise key (a new association) */
++static UINT_8 gucLastGroupKeyId = 0xff;
++
++static void gtkReinstallWorkQueue(struct work_struct *work);
++static DECLARE_DELAYED_WORK(grGtkReinstallWork, gtkReinstallWorkQueue);
++static PARAM_KEY_T rGtkReinstallKey;
++static P_GLUE_INFO_T prGtkReinstallGlue;
++static atomic_t rGtkKeyGeneration = ATOMIC_INIT(0);
++static int i4GtkReinstallGeneration;
++static UINT_8 ucGtkReinstallLeft;
++static BOOLEAN fgGtkReinstallRetried;
++
++/* drop a pending install; for the tx thread, which must not wait for the work */
++VOID mtk_cfg80211_gtk_reinstall_invalidate(VOID)
++{
++	atomic_inc(&rGtkKeyGeneration);
++}
++
++/* drop a pending install and wait for a running one; not from the tx thread, which the work waits for */
++static VOID gtkReinstallCancel(VOID)
++{
++	atomic_inc(&rGtkKeyGeneration);
++	cancel_delayed_work_sync(&grGtkReinstallWork);
++	kalMemZero(&rGtkReinstallKey, sizeof(PARAM_KEY_T));
++}
++
++/*
++ * The driver goes away: no install may be left to run in it. Called with
++ * g_u4HaltFlag set. Whoever saw the flag clear in gtkReinstallStart() has queued
++ * the work by the time the semaphore is free here, and nobody queues it later.
++ */
++VOID mtk_cfg80211_gtk_reinstall_stop(VOID)
++{
++	down(&g_halt_sem);
++	up(&g_halt_sem);
++	gtkReinstallCancel();
++}
++
++/* queue the installs of a renewed GTK; i4Generation is from before its first install */
++static void gtkReinstallStart(P_GLUE_INFO_T prGlueInfo, P_PARAM_KEY_T prKey, int i4Generation)
++{
++	down(&g_halt_sem);
++	if (!g_u4HaltFlag) {
++		rGtkReinstallKey = *prKey;
++		prGtkReinstallGlue = prGlueInfo;
++		i4GtkReinstallGeneration = i4Generation;
++		ucGtkReinstallLeft = GTK_REINSTALL_COUNT;
++		fgGtkReinstallRetried = FALSE;
++		schedule_delayed_work(&grGtkReinstallWork, msecs_to_jiffies(GTK_REINSTALL_DELAY_MS));
++	}
++	up(&g_halt_sem);
++}
++
++static void gtkReinstallWorkQueue(struct work_struct *work)
++{
++	P_GLUE_INFO_T prGlueInfo = prGtkReinstallGlue;
++	PARAM_REMOVE_KEY_T rRemoveKey;
++	WLAN_STATUS rStatus;
++	UINT_32 u4Len = 0;
++	UINT_8 ucKeyId = (UINT_8) (rGtkReinstallKey.u4KeyIndex & 0xff);
++	UINT_8 i, ucId;
++
++	down(&g_halt_sem);
++	if (g_u4HaltFlag) {
++		up(&g_halt_sem);
++		goto out;
++	}
++	up(&g_halt_sem);
++
++	if (!prGlueInfo || atomic_read(&rGtkKeyGeneration) != i4GtkReinstallGeneration ||
++	    prGlueInfo->eParamMediaStateIndicated != PARAM_MEDIA_STATE_CONNECTED)
++		goto out;
++
++	/* empty the group key slots, the one of this GTK last */
++	for (i = 1; i <= 4; i++) {
++		ucId = (ucKeyId + i) % 4;
++		kalMemZero(&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T));
++		rRemoveKey.u4Length = sizeof(PARAM_REMOVE_KEY_T);
++		rRemoveKey.u4KeyIndex = ucId;
++		COPY_MAC_ADDR(rRemoveKey.arBSSID, rGtkReinstallKey.arBSSID);
++		rStatus = kalIoctl(prGlueInfo, wlanoidSetRemoveKey, &rRemoveKey, rRemoveKey.u4Length,
++				   FALSE, FALSE, TRUE, FALSE, &u4Len);
++		if (rStatus != WLAN_STATUS_SUCCESS) {
++			DBGLOG(RSN, WARN, "group key %u not installed again, removing key %u failed: %x\n",
++			       ucKeyId, ucId, rStatus);
++			goto out;
++		}
++	}
++
++	rStatus = kalIoctl(prGlueInfo, wlanoidSetAddKey, &rGtkReinstallKey, rGtkReinstallKey.u4Length,
++			   FALSE, FALSE, TRUE, FALSE, &u4Len);
++	if (rStatus != WLAN_STATUS_SUCCESS) {
++		DBGLOG(RSN, WARN, "installing group key %u again failed: %x\n", ucKeyId, rStatus);
++		if (!fgGtkReinstallRetried) {
++			fgGtkReinstallRetried = TRUE;
++			schedule_delayed_work(&grGtkReinstallWork, msecs_to_jiffies(1000));
++			return;
++		}
++		goto out;
++	}
++	DBGLOG(RSN, INFO, "group key %u installed again\n", ucKeyId);
++
++	if (--ucGtkReinstallLeft > 0) {
++		schedule_delayed_work(&grGtkReinstallWork, msecs_to_jiffies(GTK_REINSTALL_DELAY_MS));
++		return;
++	}
++
++out:
++	kalMemZero(&rGtkReinstallKey, sizeof(PARAM_KEY_T));
++}
++
+ int
+ mtk_cfg80211_add_key(struct wiphy *wiphy,
+ 		     struct wireless_dev *wdev,
+@@ -178,6 +315,10 @@
+ 	WLAN_STATUS rStatus = WLAN_STATUS_SUCCESS;
+ 	INT_32 i4Rslt = -EINVAL;
+ 	UINT_32 u4BufLen = 0;
++	BOOLEAN fgGtk;
++	BOOLEAN fgFirstGroupKey = FALSE;
++	BOOLEAN fgRekeyGroupKey = FALSE;
++	int i4Generation;
+ 	UINT_8 tmp1[8];
+ 	UINT_8 tmp2[8];
+ 
+@@ -215,6 +356,18 @@
+ 		/* rKey.u4KeyIndex |= BIT(31);//Enable BIT 31 will make tx use bc key id,should use pairwise key id 0 */
+ 	}
+ 
++	/*
++	 * Only a GTK (slots 0 to 3, TKIP or CCMP) takes part in the handling of a
++	 * renewal. Any other group key, such as the IGTK in slot 4 or 5 that
++	 * follows the GTK when management frames are protected, neither removes a
++	 * slot nor drops a pending install.
++	 */
++	fgGtk = !(rKey.u4KeyIndex & BIT(31)) && key_index < 4 &&
++		(params->cipher == WLAN_CIPHER_SUITE_TKIP || params->cipher == WLAN_CIPHER_SUITE_CCMP);
++	if ((rKey.u4KeyIndex & BIT(31)) || fgGtk)
++		gtkReinstallCancel();
++	i4Generation = atomic_read(&rGtkKeyGeneration);
++
+ 	if (params->key) {
+ 		/* rKey.aucKeyMaterial[0] = kalMemAlloc(params->key_len, VIR_MEM_TYPE); */
+ 		kalMemCopy(rKey.aucKeyMaterial, params->key, params->key_len);
+@@ -229,11 +382,43 @@
+ 	rKey.u4KeyLength = params->key_len;
+ 	rKey.u4Length = ((ULONG)&(((P_P2P_PARAM_KEY_T) 0)->aucKeyMaterial)) + rKey.u4KeyLength;
+ 
++	/* a renewed GTK goes into an empty table; the first one after a pairwise key needs nothing */
++	if (rKey.u4KeyIndex & BIT(31)) {
++		gucLastGroupKeyId = 0xff;
++	} else if (fgGtk) {
++		fgRekeyGroupKey = (gucLastGroupKeyId != 0xff);
++		if (fgRekeyGroupKey) {
++			PARAM_REMOVE_KEY_T rRemoveKey;
++			UINT_32 u4RemoveLen = 0;
++			UINT_8 ucId;
++
++			for (ucId = 0; ucId < 4; ucId++) {
++				if (ucId == key_index)
++					continue;
++				kalMemZero(&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T));
++				rRemoveKey.u4Length = sizeof(PARAM_REMOVE_KEY_T);
++				rRemoveKey.u4KeyIndex = ucId;
++				COPY_MAC_ADDR(rRemoveKey.arBSSID, rKey.arBSSID);
++				kalIoctl(prGlueInfo, wlanoidSetRemoveKey, &rRemoveKey, rRemoveKey.u4Length,
++						   FALSE, FALSE, TRUE, FALSE, &u4RemoveLen);
++			}
++		}
++		fgFirstGroupKey = (gucLastGroupKeyId == 0xff);
++		gucLastGroupKeyId = key_index;
++	}
++
+ 	rStatus = kalIoctl(prGlueInfo, wlanoidSetAddKey, &rKey, rKey.u4Length, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+ 
+ 	if (rStatus == WLAN_STATUS_SUCCESS)
+ 		i4Rslt = 0;
+ 
++	if (fgRekeyGroupKey && i4Rslt == 0)
++		gtkReinstallStart(prGlueInfo, &rKey, i4Generation);
++
++	/* the multicast filter, lost with the association; this only queues the driver's work for it */
++	if (fgFirstGroupKey && wdev->netdev && wdev->netdev->netdev_ops->ndo_set_rx_mode)
++		wdev->netdev->netdev_ops->ndo_set_rx_mode(wdev->netdev);
++
+ 	return i4Rslt;
+ }
+ 
+@@ -289,6 +474,8 @@
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
++	gtkReinstallCancel();
++
+ 	kalMemZero(&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T));
+ 	if (mac_addr)
+ 		COPY_MAC_ADDR(rRemoveKey.arBSSID, mac_addr);
+diff -ruN a/mt6625l/os/linux/gl_init.c b/mt6625l/os/linux/gl_init.c
+--- a/mt6625l/os/linux/gl_init.c
++++ b/mt6625l/os/linux/gl_init.c
+@@ -4247,6 +4247,7 @@
+ 	}
+ 
+ 	flush_delayed_work(&sched_workq);
++	mtk_cfg80211_gtk_reinstall_stop();
+ 
+ 	DBGLOG(INIT, INFO, "down g_halt_sem...\n");
+ 	down(&g_halt_sem);
+diff -ruN a/mt6625l/os/linux/gl_kal.c b/mt6625l/os/linux/gl_kal.c
+--- a/mt6625l/os/linux/gl_kal.c
++++ b/mt6625l/os/linux/gl_kal.c
+@@ -1684,6 +1684,7 @@
+ 	case WLAN_STATUS_MEDIA_CONNECT:
+ 
+ 		prGlueInfo->eParamMediaStateIndicated = PARAM_MEDIA_STATE_CONNECTED;
++		mtk_cfg80211_gtk_reinstall_invalidate();
+ 
+ 		/* indicate assoc event */
+ 		wlanQueryInformation(prGlueInfo->prAdapter, wlanoidQueryBssid, &arBssid[0], sizeof(arBssid), &bufLen);
+@@ -1800,6 +1801,7 @@
+ 		}
+ 
+ 		prGlueInfo->eParamMediaStateIndicated = PARAM_MEDIA_STATE_DISCONNECTED;
++		mtk_cfg80211_gtk_reinstall_invalidate();
+ 
+ 		break;
+ 
+diff -ruN a/mt6625l/os/linux/include/gl_kal.h b/mt6625l/os/linux/include/gl_kal.h
+--- a/mt6625l/os/linux/include/gl_kal.h
++++ b/mt6625l/os/linux/include/gl_kal.h
+@@ -567,6 +567,9 @@
+ extern struct semaphore g_halt_sem;
+ extern int g_u4HaltFlag;
+ 
++VOID mtk_cfg80211_gtk_reinstall_invalidate(VOID);
++VOID mtk_cfg80211_gtk_reinstall_stop(VOID);
++
+ extern struct delayed_work sched_workq;
+ 
+ #if defined(MT6620) && CFG_MULTI_ECOVER_SUPPORT

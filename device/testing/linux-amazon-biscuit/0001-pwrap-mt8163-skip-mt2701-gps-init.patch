@@ -1,7 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:03 +0000
+Subject: [PATCH] pwrap mt8163 skip mt2701 gps init
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0001-pwrap-mt8163-skip-mt2701-gps-init.patch (kernel r243)
+---
+ drivers/soc/mediatek/mtk-pmic-wrap.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index 019cd58d6..217a4be66 100644
 --- a/drivers/soc/mediatek/mtk-pmic-wrap.c
 +++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
-@@ -2462,9 +2462,9 @@
- 	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
+@@ -2463,7 +2463,7 @@ static const struct pmic_wrapper_type pwrap_mt8163 = {
  	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
  	.caps = PWRAP_CAP_RESET | PWRAP_CAP_DCM,
  	.init_reg_clock = pwrap_mt2701_init_reg_clock,
@@ -10,4 +23,3 @@
  };
  
  static const struct pmic_wrapper_type pwrap_mt8173 = {
- 	.regs = mt8173_regs,

@@ -3,8 +3,9 @@
 Everything here reads state; the two things that change the device - installing
 or updating packages - are handed to biscuit-pkgjob.sh, detached, and only its
 status file is read back. The one list kept here is of the apps chosen at setup
-that are not installed yet (see "Apps chosen at setup"). The settings page
-imports this as `system`.
+that are not installed yet (see "Apps chosen at setup"); the one view written
+here is Home Assistant's of the updates (see "The update entity in Home
+Assistant"). The settings page imports this as `system`.
 
 WHY THE APK DATABASE IS READ DIRECTLY. `apk info` is a subprocess per question
 and each costs a few hundred milliseconds on this CPU; the installed database is
@@ -43,6 +44,10 @@ AUTO_CHECK_FILE = "/opt/persist/update-check"
 VOICE_PORT = 6053          # linux-voice-assistant's ESPHome API
 BTPROXY_PORT = 6054        # biscuit-btproxy's ESPHome API
 SENDSPIN_SERVER_PORT = 8927  # Music Assistant's Sendspin server
+# The address the music player connected to at its last start
+# (biscuit-sendspin.initd publishes it); a typed one may use another port.
+SENDSPIN_URL_IN_USE = "/run/biscuit-sendspin/server-url"
+_SENDSPIN_URL_PORT = re.compile(r"ws://[A-Za-z0-9._-]+:([1-9][0-9]{0,4})/[A-Za-z0-9._/-]*")
 
 
 def _run(argv, timeout=60):
@@ -132,6 +137,11 @@ def release_tag(version):
 # APKBUILD's _release: release=v1.0 and build=6-r295. Builds before v1.0 have
 # no file, and are named by their build number alone.
 RELEASE_FILE = "/usr/share/biscuit/release"
+# A release's name: v1.0, v1.0.1. A suffix of letters ("-jr") is a fork's
+# own mark on its tags; short_release leaves it out where a person reads it.
+# Also what bounds the name a newer build's description on the feed gives
+# (biscuit-pkgjob.sh feed_release), before it names a file or a link here.
+RELEASE_NAME = re.compile(r"v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-z]+)?")
 
 
 def release():
@@ -143,7 +153,7 @@ def release():
         key, _, value = line.partition("=")
         fields[key.strip()] = value.strip()
     name, build = fields.get("release", ""), fields.get("build", "")
-    if not (re.fullmatch(r"v[0-9]+\.[0-9]+(\.[0-9]+)?", name) and re.fullmatch(r"[0-9][0-9.]*-r[0-9]+", build)):
+    if not (RELEASE_NAME.fullmatch(name) and re.fullmatch(r"[0-9][0-9.]*-r[0-9]+", build)):
         return {"name": "", "build": ""}
     return {"name": name, "build": build}
 
@@ -156,11 +166,25 @@ def release_name(version):
     return r["name"] if version and version == r["build"] else ""
 
 
-def source_links(version):
+def short_release(name):
+    """v1.4-jr -> v1.4: the name as a person reads it. Tags and links keep
+    the whole name."""
+    return re.sub(r"-[a-z]+$", "", name or "")
+
+
+def display_version(version, name=""):
+    """How one build of the device package is named wherever a person sees
+    it: its release (v1.1), or r353 for a build that names none. name is the
+    release the feed said a build not yet installed is (target_release)."""
+    name = name or release_name(version)
+    return short_release(name) or release_tag(version) or (version or "")
+
+
+def source_links(version, name=""):
     src = manifest().get("source", {})
     repo, path = src.get("repo", ""), src.get("path", "")
     tag = release_tag(version)
-    name = release_name(version)
+    name = name or release_name(version)
     ref = tag or "main"
     return {
         "repo": repo,
@@ -313,21 +337,59 @@ def _kv(path):
     return out
 
 
+def _available(mine, last):
+    """What the last check found newer of ours, {name: version}, and the build
+    to name for it: the device package's. The kernel has versions of its own
+    and is reported separately."""
+    avail = {}
+    if last:
+        for parts in last["upd"]:
+            if len(parts) == 3 and parts[0] in mine:
+                avail[parts[0]] = parts[2]
+    device = {n: v for n, v in avail.items() if n != KERNEL}
+    return avail, device.get(CORE) or (max(device.values()) if device else "")
+
+
+def _target_name(last):
+    """The release the feed's newer device package says it is (the job's
+    target_release=, from its description), or "" when it names none or
+    names something that is not a release's name."""
+    name = (last or {}).get("target_release", "")
+    return name if RELEASE_NAME.fullmatch(name) else ""
+
+
+# The most of a release's notes that is read: the package job's own cap
+# (NOTES_MAX in biscuit-pkgjob.sh), which refuses a larger file.
+NOTES_MAX_BYTES = 65536
+
+
+def release_notes(name):
+    """What's new in a release, as the package job fetched it (markdown from
+    the feed's notes/<name>.md), or "". Text from the web, not covered by the
+    feed's signature: the pages escape it before anything else, and nothing
+    here runs or parses it. A file over the cap is not read at all."""
+    if not RELEASE_NAME.fullmatch(name or ""):
+        return ""
+    try:
+        with open(os.path.join(PKG_RUNDIR, "release-notes-%s.md" % name), "rb") as f:
+            raw = f.read(NOTES_MAX_BYTES + 1)
+    except OSError:
+        return ""
+    if len(raw) > NOTES_MAX_BYTES:
+        return ""
+    return raw.decode("utf-8", errors="replace").strip()
+
+
 def updates():
     """The last check, what is installed, and whether a restart is owed."""
     db = installed()
     mine = ours(db)
     core_v = mine.get(CORE, "")
     last = _kv(UPDATES_FILE)
-    avail = {}
-    if last:
-        for parts in last["upd"]:
-            if len(parts) == 3 and parts[0] in mine:
-                avail[parts[0]] = parts[2]
-    # The release to name is the device package's. The kernel has versions
-    # of its own and is reported separately.
-    device = {n: v for n, v in avail.items() if n != KERNEL}
-    target = device.get(CORE) or (max(device.values()) if device else "")
+    avail, target = _available(mine, last)
+    # The release the feed said the newer device package is: only the device
+    # package's own build carries one.
+    target_name = _target_name(last) if target and target == avail.get(CORE) else ""
     return {
         "installed": mine,
         "version": core_v,
@@ -340,7 +402,11 @@ def updates():
         "check_why": (last or {}).get("why", ""),
         "available": avail,
         "target": target,
-        "target_links": source_links(target) if target else None,
+        # Its release ("" when the feed named none) and that release's notes
+        # (markdown from the web: the page escapes them first).
+        "target_name": target_name,
+        "target_notes": release_notes(target_name),
+        "target_links": source_links(target, target_name) if target else None,
         "links": source_links(core_v),
         "other_updates": int(last.get("other", "0") or 0) if last else None,
         # Newer postmarketOS packages the last check found, installed only when
@@ -357,6 +423,28 @@ def updates():
         "boot_unsafe": boot_unsafe(),
         "boot_held": boot_held(),
         "auto_check": auto_check_enabled(),
+    }
+
+
+def update_notice():
+    """What the line under every settings page's header needs: whether an
+    update, a kernel, a restart or the boot image waits, and whether
+    restarting is unsafe now. File reads only, no subprocess: the settings
+    server adds it to every answer to a signed-in request (and to no other).
+    name is the offered build's release, as updates() has it."""
+    mine = ours()
+    last = _kv(UPDATES_FILE)
+    avail, target = _available(mine, last)
+    boot = boot_status() or {}
+    return {
+        "target": target,
+        "name": _target_name(last) if target and target == avail.get(CORE) else "",
+        "kernel": avail.get(KERNEL, ""),
+        "restart": os.path.exists(REBOOT_FLAG),
+        "damaged": boot_damaged(),
+        "unsafe": bool(boot_unsafe()),
+        # As the home page has it: not after a deliberate Put back.
+        "boot_new": bool(boot.get("ok") and boot.get("differs") and not boot.get("rolled_back")),
     }
 
 
@@ -465,18 +553,175 @@ def set_auto_check(on):
 
 
 JOB_ACTIONS = ("check", "update", "sysupdate", "boot", "bootrollback")
+# Who asked, when it was not the owner on the settings page: recorded by the
+# job as origin=. "ha" is Home Assistant, which may only ask for a check.
+JOB_ORIGINS = ("", "setup", "retry", "ha")
 
 
-def start_job(action, packages=None):
+def start_job(action, packages=None, origin=""):
     """check | update | sysupdate | boot | bootrollback, detached. The caller
     reads the status file afterwards. sysupdate takes system packages, or none
-    for all of them; boot writes the boot image the installed kernel builds."""
+    for all of them; boot writes the boot image the installed kernel builds.
+    origin says who asked, when it was not the settings page; a job for Home
+    Assistant is a check or nothing (biscuit-pkgjob.sh refuses it too)."""
     if action not in JOB_ACTIONS:
         raise ValueError("unknown action")
+    if origin not in JOB_ORIGINS:
+        raise ValueError("unknown origin")
+    if origin == "ha" and action != "check":
+        raise ValueError("Home Assistant may only check for updates")
     args = list(packages or []) if action == "sysupdate" else [CORE]
+    env = {k: v for k, v in os.environ.items() if k != "BISCUIT_PKGJOB_ORIGIN"}
+    if origin:
+        env["BISCUIT_PKGJOB_ORIGIN"] = origin
     subprocess.Popen(["setsid", PKG_JOB, action] + args,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+                     stderr=subprocess.DEVNULL, start_new_session=True, env=env)
+
+
+# ---------------------------------------------------------------------------
+# The update entity in Home Assistant
+# ---------------------------------------------------------------------------
+#
+# With the voice assistant installed, biscuit-va-leds shows an update entity
+# (object id software_update) on its device in Home Assistant, so the Echo is
+# listed under Home Assistant's own Updates with its release notes. It covers
+# what the Updates page's Update covers: this Echo's own release. It is read
+# only: Home Assistant's connection (port 6053) has no password, and an
+# install there would also skip the settings page's sign-in. Its Install is
+# never turned into a job; its refresh asks for a check, at most once in
+# HA_CHECK_MIN_GAP seconds, which the settings server starts through its own
+# start lock like every other job.
+#
+# The agent does not compute the state. The settings server writes it to
+# HA_UPDATE_FILE every HA_UPDATE_EVERY seconds (biscuit-settings.py
+# ha_update_loop), when it changed, and the agent reads that file:
+#
+#   {"object_id": "software_update", "title": "Echo software",
+#    "current_version": "v1.1", "latest_version": "v1.2",
+#    "in_progress": false, "release_url": "https://...",
+#    "summary": "...", "notes": "...", "release_summary": "..."}
+#
+# summary is the lead (HA_INSTALL_HINT while an update waits, after "The
+# last update failed: ..." when it did), notes the release's own notes
+# (release_notes, at most NOTES_MAX_BYTES, uncut), release_summary the two
+# joined by a blank line. No time stamp: the file changes only when the state
+# does.
+
+HA_UPDATE_ID = "software_update"
+HA_UPDATE_FILE = os.path.join(PKG_RUNDIR, "ha-update.json")
+HA_INSTALL_HINT = "Install this from the Echo's settings page (Settings, Updates)."
+# Home Assistant can ask an entity to refresh whenever an automation or a
+# dashboard button likes, and a check is a minute of apk on this CPU.
+HA_CHECK_MIN_GAP = 300
+# A check Home Assistant asked for, left for the settings server, which takes
+# it within HA_UPDATE_EVERY seconds. One older than HA_CHECK_REQUEST_MAX_AGE
+# (the settings server was not running) is dropped.
+HA_CHECK_REQUEST = os.path.join(PKG_RUNDIR, "ha-check")
+HA_CHECK_REQUEST_MAX_AGE = 120
+
+
+def _job_record():
+    """The package job's status file as a dict, {} when there is none."""
+    out = {}
+    for line in _read_text(os.path.join(PKG_RUNDIR, "status")).splitlines():
+        key, _, value = line.partition("=")
+        out[key] = value
+    return out
+
+
+def ha_update_state():
+    """The update entity's state (see above). Home Assistant shows an update
+    when latest_version is newer than current_version, or differs from it in
+    a way it cannot compare: two builds under one release name are therefore
+    named with their builds too, "v1.1 (r352)" and "v1.1 (r353)"."""
+    mine = ours()
+    last = _kv(UPDATES_FILE)
+    avail, target = _available(mine, last)
+    core = mine.get(CORE, "")
+    current = display_version(core)
+    latest, url, notes = current, source_links(core)["release"], ""
+    if target:
+        name = _target_name(last) if target == avail.get(CORE) else ""
+        latest = display_version(target, name)
+        url = source_links(target, name)["release"]
+        notes = release_notes(name)
+        if latest == current and target != core:
+            current = "%s (%s)" % (current, release_tag(core) or core)
+            latest = "%s (%s)" % (latest, release_tag(target) or target)
+    elif avail.get(KERNEL):
+        # A kernel with no new release of ours: rare, and it still has to
+        # count as an update.
+        latest = "%s kernel %s" % (current, release_tag(avail[KERNEL]) or avail[KERNEL])
+    job = _job_record()
+    lead = []
+    if job.get("action") == "update" and job.get("state") == "failed":
+        lead.append(("The last update failed: %s" % job.get("message", "")).strip())
+    if latest != current:
+        lead.append(HA_INSTALL_HINT)
+    summary = " ".join(lead)
+    return {"object_id": HA_UPDATE_ID, "title": "Echo software",
+            "current_version": current, "latest_version": latest,
+            "in_progress": job.get("action") == "update" and job.get("state") == "running",
+            "release_url": url, "summary": summary, "notes": notes,
+            "release_summary": "\n\n".join(x for x in (summary, notes) if x)}
+
+
+_ha_written = [None]
+
+
+def write_ha_update_state():
+    """Write ha_update_state() to HA_UPDATE_FILE when it changed (or the file
+    went), as one rename. True when it wrote."""
+    text = json.dumps(ha_update_state(), sort_keys=True, ensure_ascii=False) + "\n"
+    if text == _ha_written[0] and os.path.exists(HA_UPDATE_FILE):
+        return False
+    os.makedirs(PKG_RUNDIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (HA_UPDATE_FILE, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, HA_UPDATE_FILE)
+    _ha_written[0] = text
+    return True
+
+
+def ha_check_allowed(now=None):
+    """Whether a check for Home Assistant may start: no package job running,
+    and none in the last HA_CHECK_MIN_GAP seconds, whoever made it."""
+    now = time.time() if now is None else now
+    if _job_record().get("state") == "running":
+        return False
+    checked = (_kv(UPDATES_FILE) or {}).get("checked", "")
+    return not (checked.isdigit() and 0 <= now - int(checked) < HA_CHECK_MIN_GAP)
+
+
+def ha_update_command(command, now=None):
+    """Home Assistant's Install ("install") or refresh ("check") on the update
+    entity, as biscuit-va-leds passes it on. Returns "check" when a check was
+    asked for, else "". Install is never turned into a job here or anywhere:
+    it returns "" and changes nothing. A check is left in HA_CHECK_REQUEST for
+    the settings server, which starts it through start_pkg_job (one start
+    lock for every job) after checking ha_check_allowed again."""
+    if command != "check" or not ha_check_allowed(now):
+        return ""
+    os.makedirs(PKG_RUNDIR, exist_ok=True)
+    tmp = "%s.%d.tmp" % (HA_CHECK_REQUEST, os.getpid())
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write("check\n")
+    os.replace(tmp, HA_CHECK_REQUEST)
+    return "check"
+
+
+def take_ha_check_request(now=None):
+    """True when Home Assistant asked for a check in the last
+    HA_CHECK_REQUEST_MAX_AGE seconds. The request is gone afterwards."""
+    now = time.time() if now is None else now
+    try:
+        age = now - os.path.getmtime(HA_CHECK_REQUEST)
+        os.unlink(HA_CHECK_REQUEST)
+    except OSError:
+        return False
+    return age <= HA_CHECK_REQUEST_MAX_AGE
 
 
 # ---------------------------------------------------------------------------
@@ -953,15 +1198,33 @@ def _ip(hexaddr, v6):
     return socket.inet_ntop(socket.AF_INET6, addr)
 
 
+def music_server_ports():
+    """The ports a connection to Music Assistant goes to: its Sendspin
+    port, 8927, and the port of the address the player uses now, which a
+    typed address can set to another."""
+    ports = {SENDSPIN_SERVER_PORT}
+    try:
+        with open(SENDSPIN_URL_IN_USE, "rb") as f:
+            line = f.read(300).split(b"\n", 1)[0].decode("ascii", "replace")
+    except OSError:
+        return ports
+    m = _SENDSPIN_URL_PORT.fullmatch(line)
+    if m and int(m.group(1)) <= 65535:
+        ports.add(int(m.group(1)))
+    return ports
+
+
 def connections():
     """Who is connected: Home Assistant to the assistant and the proxy, and
     this device to Music Assistant."""
     c = _connections()
     uniq = lambda xs: sorted(set(xs))
+    music = music_server_ports()
+    # Connected = any connection to one of these ports, whatever the host (spec 3.11).
     return {
         "voice_peers": uniq(ip for lp, ip, rp in c if lp == VOICE_PORT),
         "btproxy_peers": uniq(ip for lp, ip, rp in c if lp == BTPROXY_PORT),
-        "music_servers": uniq("%s:%d" % (ip, rp) for lp, ip, rp in c if rp == SENDSPIN_SERVER_PORT),
+        "music_servers": uniq("%s:%d" % (ip, rp) for lp, ip, rp in c if rp in music),
         "voice_port": VOICE_PORT,
     }
 

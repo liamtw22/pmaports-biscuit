@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: liamtw22 <31185529+liamtw22@users.noreply.github.com>
+Date: Tue, 29 Sep 2026 12:00:23 +0000
+Subject: [PATCH] mt8163 biscuit camtg parent order
+
+The patch file has no description; this subject is its file name.
+
+Source: liamtw22/pmaports-biscuit device/testing/linux-amazon-biscuit/0024-mt8163-biscuit-camtg-parent-order.patch (kernel r243)
+[k245: the CMMCLK bring-up messages (r243 patches 0023 and 0025) are
+ folded out of the 7.3.4 series, so this commit no longer moves them.]
+---
+ sound/soc/mediatek/mt8163/mt8163-biscuit.c | 8 +++-----
+ 1 file changed, 3 insertions(+), 5 deletions(-)
+
+diff --git a/sound/soc/mediatek/mt8163/mt8163-biscuit.c b/sound/soc/mediatek/mt8163/mt8163-biscuit.c
+index 707f599c6..518c13fd8 100644
+--- a/sound/soc/mediatek/mt8163/mt8163-biscuit.c
++++ b/sound/soc/mediatek/mt8163/mt8163-biscuit.c
+@@ -123,13 +123,13 @@ static int mt8163_biscuit_enable_mclk(struct mt8163_biscuit_priv *priv)
+     if (ret)
+         goto err_put_pm;
+ 
+-    ret = clk_prepare_enable(priv->camtg_sel);
++    ret = clk_set_parent(priv->camtg_sel, priv->univ_48m);
+     if (ret)
+         goto err_disable_img;
+ 
+-    ret = clk_set_parent(priv->camtg_sel, priv->univ_48m);
++    ret = clk_prepare_enable(priv->camtg_sel);
+     if (ret)
+-        goto err_disable_camtg;
++        goto err_disable_img;
+ 
+     /*
+      * Vendor Biscuit setup: use the 48 MHz camera timing source and
+@@ -153,8 +153,6 @@ static int mt8163_biscuit_enable_mclk(struct mt8163_biscuit_priv *priv)
+     priv->mclk_enabled = true;
+     return 0;
+ 
+-err_disable_camtg:
+-    clk_disable_unprepare(priv->camtg_sel);
+ err_disable_img:
+     clk_disable_unprepare(priv->img_sen_tg);
+ err_put_pm:
